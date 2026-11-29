@@ -1,0 +1,30 @@
+{
+  "domain": "{DOMAIN}",
+  "version": "2.0",
+  "required_patterns": [
+    {
+      "id": "G-{PREFIX}-01",
+      "description": "必须显式引用至少一条领域断言 ID",
+      "pattern": "KE-{PREFIX}-\\d+",
+      "fix": "在关键步骤或判断处标注所引用的 KE-{PREFIX}-NN 条目编号。"
+    },
+    {
+      "id": "G-{PREFIX}-02",
+      "description": "必须明确区分知识库条目与自身通用知识补充",
+      "pattern": "(?:通用知识|自身补充|世界知识|补充信息)",
+      "fix": "按『补充而非替换』原则标出哪些是 KE-{PREFIX} 条目、哪些是通用知识补充。"
+    }
+  ],
+  "forbidden_patterns": [],
+  "conditional_gates": [],
+  "soft_warnings": [],
+  "semantic_checks": [
+    {
+      "id": "S-{PREFIX}-01",
+      "severity": "warn",
+      "rule": "核实未把单一来源经验写成行业绝对规律，且未遗漏领域明确禁忌边界。",
+      "must_verify": "对照本域索引与高危断言，确认交付逻辑和适用市场/年份边界吻合。",
+      "failure_example": "正文中提到了某条法规或限制词，但实际操作建议依然违反该条款。"
+    }
+  ]
+}

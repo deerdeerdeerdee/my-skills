@@ -1,0 +1,61 @@
+---
+name: video2agent-cli
+description: Use the local `video2agent` CLI (`v2a`) to discover, triage, ingest, transcribe, run on-demand OCR, extract keyframes, compare videos, and retrieve timestamped evidence from Bilibili, Douyin, or local video files. Trigger whenever the user provides a video URL/ID, creator homepage/collection, local video path, or asks what happens or is shown in a video.
+---
+
+# Video2Agent CLI
+
+Operate the local `video2agent` (`v2a`) Python CLI directly with `--json` via shell commands so Antigravity, Codex, Claude Code, or any terminal agent shares the exact same video index (`~/.video2agent`) and ASR/OCR engine as DeepSeek Harness — without needing the DSH desktop host running.
+
+## Cross-OS Setup & Pre-flight
+
+`video2agent` is an Apache-2.0 Python CLI (`DSH-Video2Agent`). Install or verify on **Windows / macOS / Linux**:
+
+- **Windows**: `winget install Gyan.FFmpeg` + `uv tool install "video2agent[ocr,browser]"`
+- **macOS**: `brew install ffmpeg` + `uv tool install "video2agent[ocr,browser]"`
+- **Linux**: `sudo apt install -y ffmpeg` + `uv tool install "video2agent[ocr,browser]"`
+- **Optional**: `video2agent models download --model small` (offline ASR), `video2agent biliauth`, `video2agent douyin login`.
+
+Check readiness anytime with `video2agent doctor --json`.
+
+In Windows PowerShell 5.1, set UTF-8 encoding before capturing or parsing stdout:
+
+```powershell
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+```
+
+## Core CLI Subcommands (`--json`)
+
+| Stage | Command | Key Flags | Purpose |
+|---|---|---|---|
+| **Discover / Resolve** | `video2agent discover "<query>" --json` | `--platform {all,bilibili,douyin}`, `--uploader`, `--after`, `--before`, `--limit`, `--no-covers` | Search Bilibili/Douyin candidates without downloading |
+| | `video2agent resolve "<url>" --json` | — | Read video title, cover, duration without downloading |
+| | `video2agent douyin videos --url "<url-or-sec_uid>" --json` | `--tab {works,likes,favorites}`, `--limit` | List creator's Douyin works for pre-ingest triage |
+| | `video2agent account <action> --json` | `status`, `folders`, `favorites`, `history`, `--folder`, `--limit` | Read Bilibili account library |
+| **Ingest (Serial Only)** | `video2agent ingest "<source>" --json` | `--profile {auto,fast,standard,deep,source_only}`, `--language`, `--collection`, `--detach`, `--wait` | Download/index one video at a time (**never run concurrent ingests**) |
+| | `video2agent jobs --json` | `--id`, `--wait`, `--wait-for {ready,transcript}` | Check or wait for detached ingest jobs |
+| **Read & Search** | `video2agent list --json` | `--limit` | List already indexed videos in `~/.video2agent` |
+| | `video2agent overview <video_id> --json` | — | Metadata, chapters, segment/OCR counts, capabilities |
+| | `video2agent digest <video_id> --compact --json` | `--max-chars`, `--max-ocr`, `--frames` | Compact transcript + OCR + contact-sheet digest |
+| | `video2agent transcript <video_id> --compact --json` | `--start`, `--end`, `--max-chars` | Read timestamped transcript (`next_start_ms` paginates) |
+| | `video2agent search "<query>" --json` | `--video`, `--modalities transcript,ocr`, `--queries q1 q2`, `--compact` | Search inside indexed videos with synonym variants |
+| | `video2agent compare <id1> <id2> --compact --json` | `--aspects a,b`, `--per-video`, `--max-chars` | Compare 2–10 videos side-by-side |
+| **Evidence & Visuals** | `video2agent evidence <video_id> --at <time> --json` | `--images 0\|1\|2`, `--max-images`, `--detail {overview,read,zoom}`, `--ocr-tiles` | Retrieve exact transcript + on-demand OCR + frame(s) at timestamp |
+| | `video2agent ocr-window <video_id> --start <s> --end <e> --json` | `--fps 1..4`, `--max 1..15`, `--tiles` | Dense OCR across a changing-text window (slides, tables, UI) |
+| | `video2agent frames <video_id> --json` | `--at`, `--start`, `--end`, `--sheet`, `--windows`, `--crop`, `--out` | Extract exact frame or labelled montage sheet |
+| | `video2agent map <video_id> --json` | `--types`, `--start`, `--end`, `--limit` | Visual segment map |
+| | `video2agent candidates <video_id> --json` | `--query`, `--limit`, `--images` | Candidate shots for a query |
+| | `video2agent perceive <video_id> --brief --json` | `--start`, `--end`, `--fps` | Motion/cut/change numeric map (>10m requires window) |
+
+## Operating Rules
+
+1. **Triage before bulk ingest**: When given a creator URL or collection, list metadata first (`douyin videos` or `discover`), deduct already-indexed items (`list`), filter out irrelevant/out-of-scope videos, and only `ingest` selected items one by one.
+2. **Short vs. long video reading**:
+   - Clips under ~6 minutes: call `video2agent transcript <id> --compact --json` directly.
+   - Longer videos: call `video2agent digest <id> --compact --json` first, then paginate `transcript` with `--start` / `--end` or search with `--queries`.
+3. **`ingest` does NOT run full-video frame OCR**: On-screen text is read on demand unless `ocr-index` / `ocr-window` is used. Whenever a video shows tables, slides, chat logs, or UI screens, explicitly inspect with `evidence --at <t> --json` or `ocr-window --start <s> --end <e> --json`.
+4. **Read frames visually when needed**: Use `frames <id> --at <t> --out <scratch_path>` (or `--sheet`) and view the exported image with `read_file` if OCR confidence is low (`OCR_LOW_CONFIDENCE`).
+5. **Respect ASR noise**: Preserve raw ASR quotes in evidence notes and normalize proper nouns/brand names separately so speech errors and ASR mishearings stay distinguishable.
+6. **Never fabricate on error**: If any command outputs `{"ok": false, "error": ...}` or fails login/anti-bot checks, report the exact `code`, `message`, and `remedy` and stop. Never bypass login/CAPTCHA gates.
+7. **Knowledge distillation handoff**: When the user asks to retain video experience for future agent tasks, combine with `video-knowledge-ingest` (Agent semantic triage over metadata → `ingest` → cross-calibrate primary text → organic repo placement → `uv run ... knowledge_guard.py` guardrails).

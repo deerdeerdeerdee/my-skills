@@ -1,0 +1,4 @@
+interface:
+  display_name: "Video Knowledge Ingest"
+  short_description: "Agent-first video & primary-text learning with PEP 723 uv guardrails"
+  default_prompt: "Use $video-knowledge-ingest to inspect the current repo first, semantically triage videos with video2agent, cross-calibrate against primary texts, and verify with uv run scripts/knowledge_guard.py."

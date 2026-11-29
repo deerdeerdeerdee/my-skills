@@ -9,6 +9,9 @@ Reusable personal skills for Codex, Claude Code, Cursor and other agents that su
 | [agent-browser-local](./agent-browser-local) | Fixed local login profile and mode-selection conventions for the native agent-browser CLI |
 | [soho-opportunity-discovery](./soho-opportunity-discovery) | Sourcing opportunity research, including specified product-to-market validation, buyer/SKU evidence and outreach drafts, with on-demand search/browser routing |
 | [layered-documentation-governance](./layered-documentation-governance) | Converge repository docs with implementation in the same change and retire superseded content |
+| [video2agent-cli](./video2agent-cli) | Operate the local `video2agent` CLI (`--json`) for zero-download creator triage, transcription, on-demand OCR, and keyframes |
+| [video-knowledge-ingest](./video-knowledge-ingest) | Repo-aware video & primary-text learning pipeline with PEP 723 `uv run` guardrails (`knowledge_guard.py`) |
+| [knowledge-kit-bootstrap](./knowledge-kit-bootstrap) | Cross-OS bootstrap and distribution guide (`uv` + Python >=3.12 + `npx skills add`) without preset domain directories |
 
 ## Installation
 

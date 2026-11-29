@@ -1,0 +1,4 @@
+interface:
+  display_name: "Knowledge Kit Bootstrap"
+  short_description: "Bootstrap video2agent + uv run Python >=3.12 guardrails via npx skills add"
+  default_prompt: "Use $knowledge-kit-bootstrap to verify uv/Python >=3.12/video2agent readiness and install generic learning skills cleanly via npx skills add without preset repo folders."
