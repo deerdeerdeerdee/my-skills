@@ -13,6 +13,7 @@ Keep documentation coherent as part of the change that affects it. Prefer a smal
 2. Inspect the worktree and relevant diff or recent change. Preserve unrelated user changes.
 3. Respect the user's requested action. For an audit or explanation, report evidence without writing. For an authorized change or completed feature, execute documentation convergence and validation in the same turn.
 4. Use repository-specific authorities and checks when they exist. Do not impose the directory examples in this skill as a fixed taxonomy.
+5. Match the host repository's writing style, language, and banned-jargon rules (`AGENTS.md`); never inject engineering buzzwords into plain-language operational or business handbooks.
 
 ## Select The Scope
 
@@ -32,6 +33,8 @@ Do not use one global source-priority list for every fact. Adapt this ownership 
 | Current component responsibilities and integration semantics | Component and contract documents |
 | Executable deployment, upgrade, validation, and recovery procedures | Current scripts/config plus the owning runbook |
 | Current phase, queue, acceptance state, and evidence | One explicitly designated summary, queue, or ledger per concern |
+| Business ledgers, queues, and live runtime state | Tracked CSV/structured data files and local runtime DB/inbox; never duplicate volatile totals in indexes |
+| Execution-layer skills, automation registries, env templates, and CI | Project `.agents/skills/*/SKILL.md`, automation `registry.json`, `.env.example`, CI workflows, and agent guides |
 | Agent workflow, commands, durable constraints, and costly pitfalls | Nearest applicable `AGENTS.md` / `CLAUDE.md` quick reference |
 | Historical context | Deliberate archive or Git history, never a current authority |
 
@@ -53,8 +56,8 @@ A change may require both `update` and `retire`. "The fact is visible in code" d
 2. Map each durable fact to one owner. Identify other files that duplicate it, route to it, or will become stale.
 3. Update the existing owner's complete section in place. Replace old conclusions rather than appending dated notes, correction blocks, or follow-up sections.
 4. Remove superseded paragraphs, checklists, temporary specs/plans, stale examples, and patch documents after incorporating any still-valid facts.
-5. Update the nearest navigation index for added, renamed, moved, or removed authorities.
-6. Synchronize affected `AGENTS.md` / `CLAUDE.md` pairs in the same change when the repository requires equivalent pairs.
+5. Update the nearest navigation index for added, renamed, moved, or removed authorities without copying volatile counts or status numbers into indexes.
+6. Synchronize affected `AGENTS.md` / `CLAUDE.md` pairs, project `.agents/skills/`, automation registries, `.env.example`, and CI checks in the same change when affected, removing any hardcoded local filesystem paths.
 7. Re-read the changed sections and adjacent authorities for contradictions, duplication, mixed current/history state, and paths or commands that no longer work.
 8. Run repository-specific mechanical checks only after semantic review. Treat their success as evidence of syntax and linkage health, not proof of correctness.
 
@@ -78,7 +81,8 @@ Do not create `fix`, `follow-up`, `addendum`, `v2-current`, or date-suffixed cur
 - ADRs preserve accepted decisions and rationale. Amend or supersede them deliberately; do not use them as progress logs.
 - Contract docs own durable semantics. Prefer generated schemas and code references for exhaustive field-level truth when available.
 - Runbooks contain executable prerequisites, steps, decisions, rollback, and verification. Keep one-off command output and repeated smoke transcripts in evidence storage, not in the procedure.
-- Status, queue, and evidence are different concerns. Give each one owner and link between them instead of copying states everywhere.
+- Navigation indexes (`README.md`) describe directory scope, ownership, and links only. Never hardcode volatile row counts, warmup day numbers, or transient queue totals in indexes; query CSV/DB authorities or point to the single status authority.
+- Status, queue, and evidence are different concerns. Give each one owner and link between them instead of copying states everywhere. Keep dated operational snapshots in at most one designated status/review authority.
 - Agent guides are concise quick references. Keep navigation, daily commands, durable constraints, and non-obvious costly pitfalls; link to depth and avoid transient progress.
 - Archives require continuing audit, legal, protocol-version, or historical decision value. Git history is sufficient for ordinary superseded prose and completed plans.
 
@@ -109,7 +113,7 @@ File counts and line counts can describe the result, but they are not governance
 
 ## Report The Outcome
 
-For completed changes, include a concise final record:
+For completed changes, include a concise final record (adapt headings/language to match the repository and conversation):
 
 ```text
 Documentation impact: none | update | retire | update + retire
