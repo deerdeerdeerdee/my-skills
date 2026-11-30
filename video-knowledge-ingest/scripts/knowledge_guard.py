@@ -250,14 +250,18 @@ def _collect_doctor_status() -> tuple[bool, dict[str, Any], list[str]]:
     if not uv_bin:
         remedies.append("Install uv: https://docs.astral.sh/uv/getting-started/installation/")
     if not v2a_bin:
-        remedies.append('uv tool install "video2agent[ocr,browser]"')
+        remedies.append('uv tool install "video2agent[asr,ocr,browser]"')
         remedies.append(ffmpeg_cmd)
     elif v2a_report:
         checks = {c.get("name"): c for c in (v2a_report.get("checks") or []) if isinstance(c, dict)}
         if not (checks.get("ffmpeg") or {}).get("ok", True):
             remedies.append(ffmpeg_cmd)
-        if not (checks.get("rapidocr") or {}).get("ok", True) or not (checks.get("browser") or {}).get("ok", True):
-            remedies.append('uv tool install "video2agent[ocr,browser]" --force')
+        if (
+            not (checks.get("faster_whisper") or {}).get("ok", True)
+            or not (checks.get("rapidocr") or {}).get("ok", True)
+            or not (checks.get("browser") or {}).get("ok", True)
+        ):
+            remedies.append('uv tool install "video2agent[asr,ocr,browser]" --force')
         if not (checks.get("asr_model_cached") or {}).get("ok", True):
             remedies.append("video2agent models download --model small")
         if not (checks.get("bilibili_login") or {}).get("ok", True):

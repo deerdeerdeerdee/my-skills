@@ -1,6 +1,6 @@
 ---
 name: video2agent-cli
-description: Use the local `video2agent` CLI (`v2a`) to discover, triage, ingest, transcribe, run on-demand OCR, extract keyframes, compare videos, and retrieve timestamped evidence from Bilibili, Douyin, or local video files. Trigger whenever the user provides a video URL/ID, creator homepage/collection, local video path, or asks what happens or is shown in a video.
+description: Use the local `video2agent` CLI (`v2a`) to discover, triage, ingest, transcribe, run on-demand OCR, extract keyframes, compare videos, and retrieve timestamped evidence from YouTube, Bilibili, Douyin, or local video files. Trigger whenever the user provides a video URL/ID, creator homepage/collection, local video path, or asks what happens or is shown in a video.
 ---
 
 # Video2Agent CLI
@@ -9,12 +9,11 @@ Operate the local `video2agent` (`v2a`) Python CLI directly with `--json` via sh
 
 ## Cross-OS Setup & Pre-flight
 
-`video2agent` is an Apache-2.0 Python CLI (`DSH-Video2Agent`). Install or verify on **Windows / macOS / Linux**:
+`video2agent` is an Apache-2.0 Python CLI (`Harm0ny-AI/Video2Agent`, `v0.4.0+`). Install or upgrade official releases on **Windows / macOS / Linux**:
 
-- **Windows**: `winget install Gyan.FFmpeg` + `uv tool install "video2agent[ocr,browser]"`
-- **macOS**: `brew install ffmpeg` + `uv tool install "video2agent[ocr,browser]"`
-- **Linux**: `sudo apt install -y ffmpeg` + `uv tool install "video2agent[ocr,browser]"`
-- **Optional**: `video2agent models download --model small` (offline ASR), `video2agent biliauth`, `video2agent douyin login`.
+- **Install FFmpeg + CLI**: install FFmpeg (`winget install Gyan.FFmpeg` / `brew install ffmpeg` / `sudo apt install -y ffmpeg`), then `uv tool install "video2agent[asr,ocr,browser]"`
+- **Sync upstream updates**: `uv tool upgrade video2agent` (or from `main`: `uv tool install --python 3.12 "video2agent[asr,ocr,browser] @ https://github.com/Harm0ny-AI/Video2Agent/archive/refs/heads/main.zip" --force`)
+- **Optional / Settings UI**: `video2agent ui --no-open`, `video2agent models download --model small`, `video2agent biliauth`, `video2agent douyin login`
 
 Check readiness anytime with `video2agent doctor --json`.
 
@@ -29,7 +28,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 | Stage | Command | Key Flags | Purpose |
 |---|---|---|---|
-| **Discover / Resolve** | `video2agent discover "<query>" --json` | `--platform {all,bilibili,douyin}`, `--uploader`, `--after`, `--before`, `--limit`, `--no-covers` | Search Bilibili/Douyin candidates without downloading |
+| **Discover / Resolve** | `video2agent discover "<query>" --json` | `--platform {auto,all,bilibili,douyin,youtube,youtube_bilibili}`, `--uploader`, `--after`, `--before`, `--limit`, `--no-covers` | Search YouTube/Bilibili/Douyin candidates without downloading |
 | | `video2agent resolve "<url>" --json` | — | Read video title, cover, duration without downloading |
 | | `video2agent douyin videos --url "<url-or-sec_uid>" --json` | `--tab {works,likes,favorites}`, `--limit` | List creator's Douyin works for pre-ingest triage |
 | | `video2agent account <action> --json` | `status`, `folders`, `favorites`, `history`, `--folder`, `--limit` | Read Bilibili account library |
