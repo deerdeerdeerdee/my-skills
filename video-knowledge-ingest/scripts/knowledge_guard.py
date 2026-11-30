@@ -419,17 +419,30 @@ def _wire_gitignore(path: Path, dry_run: bool) -> str:
     return "created"
 
 
-def _heal_claude_skills(root: Path, dry_run: bool) -> list[str]:
-    healed: list[str] = []
+def _heal_claude_skills(root: Path, dry_run: bool, upgrade: bool = False) -> tuple[list[str], list[str]]:
+    healed_to_agents: list[str] = []
+    refreshed_claude: list[str] = []
     for name in ("video2agent-cli", "video-knowledge-ingest", "knowledge-kit-bootstrap"):
         src = root / ".claude" / "skills" / name
         dst = root / ".agents" / "skills" / name
         if (src / "SKILL.md").is_file() and not (dst / "SKILL.md").is_file():
             if not dry_run:
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(src, dst, dirs_exist_ok=True)
-            healed.append(name)
-    return healed
+                shutil.copytree(src, dst, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            healed_to_agents.append(name)
+        elif upgrade and (dst / "SKILL.md").is_file() and (src / "SKILL.md").is_file():
+            skill_diff = _read_utf8(dst / "SKILL.md") != _read_utf8(src / "SKILL.md")
+            guard_dst = dst / "scripts" / "knowledge_guard.py"
+            guard_src = src / "scripts" / "knowledge_guard.py"
+            guard_diff = guard_dst.is_file() and (
+                not guard_src.is_file() or _read_utf8(guard_dst) != _read_utf8(guard_src)
+            )
+            if skill_diff or guard_diff:
+                if not dry_run:
+                    shutil.rmtree(src)
+                    shutil.copytree(dst, src, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+                refreshed_claude.append(name)
+    return healed_to_agents, refreshed_claude
 
 
 def cmd_setup_repo(args: argparse.Namespace) -> int:
@@ -462,9 +475,11 @@ def cmd_setup_repo(args: argparse.Namespace) -> int:
         else:
             changes["CLAUDE.md"] = _wire_instruction_file(claude_md, rules_block, args.dry_run, upgrade=args.upgrade)
     changes[".gitignore"] = _wire_gitignore(root / ".gitignore", args.dry_run)
-    healed = _heal_claude_skills(root, args.dry_run)
+    healed, refreshed_claude = _heal_claude_skills(root, args.dry_run, upgrade=args.upgrade)
     if healed:
         changes["synced_from_claude"] = healed
+    if refreshed_claude:
+        changes["synced_to_claude"] = refreshed_claude
     native_checks = _detect_native_checks(root)
     changes["native_checks_detected"] = native_checks
 
@@ -534,6 +549,8 @@ def cmd_setup_repo(args: argparse.Namespace) -> int:
     ]
     if healed:
         lines.append(f"  synced_from_claude (.claude -> .agents/skills): {', '.join(healed)}")
+    if refreshed_claude:
+        lines.append(f"  synced_to_claude (.agents/skills -> .claude/skills): {', '.join(refreshed_claude)}")
     if native_checks:
         lines.append(f"  native_checks_detected: {', '.join(native_checks)}")
     if "commands" in changes:

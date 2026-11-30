@@ -48,11 +48,11 @@ uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-re
 ## 3. Iterate & Upgrade Existing Repositories (Zero Business Pollution)
 
 1. **Three-tier workflow**: Prototype in sandbox (`agent_daily_chat`) -> publish generic updates to `deerdeerdeerdee/my-skills` -> pull into business repos (`foreign-trade`, etc.). Never edit generic skills directly in a business repo.
-2. **Routine skill/guardrail upgrade** (95% of updates; zero Git diff in business repos):
+2. **Routine skill/guardrail upgrade** (refreshes both `.agents/skills/` and `.claude/skills/` with zero Git diff in business repos):
    ```bash
-   npx --yes skills update video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -p -y
-   # Or re-run `npx --yes skills add ... --copy -y` to force-refresh both .agents/ and .claude/
+   npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -a antigravity claude-code --copy -y
    ```
+   *(On Windows `--copy` mode, `npx skills update -p -y` only refreshes `.agents/skills/`; if used, follow with `setup-repo --upgrade` below to sync `.claude/skills/`.)*
 3. **Entry-rule or slash-command template upgrade**:
    ```bash
    uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-repo --root . --with-commands --upgrade

@@ -54,11 +54,11 @@ Keep generic capabilities decoupled from business workspaces using a three-tier 
 2. **Publish generic updates here** (`my-skills`), run `uv run video-knowledge-ingest/scripts/test_knowledge_guard.py -v` and `check-skill`, then push to GitHub.
 3. **Sync into target repositories** (from each target repo root):
    - **New repository (0 -> 1)**: Run the `npx skills add ... --copy -y` + `setup-repo --root . --with-commands` snippet above.
-   - **Already-onboarded repository — routine skill/guardrail update** (zero Git diff in the business repo):
+   - **Already-onboarded repository — routine skill/guardrail update** (refreshes both `.agents/skills/` and `.claude/skills/` with zero Git diff in the business repo):
      ```bash
-     npx --yes skills update video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -p -y
+     npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -a antigravity claude-code --copy -y
      ```
-     *(Re-run `npx --yes skills add ... --copy -y` if you also want to force-refresh `.claude/skills/` copies.)*
+     *(Under `--copy` mode, `npx --yes skills update ... -p -y` only updates `.agents/skills/`; if you run that instead, follow up with `setup-repo --upgrade` below to refresh `.claude/skills/`.)*
    - **Already-onboarded repository — entry rules or `.claude/commands/` update**:
      ```bash
      uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-repo --root . --with-commands --upgrade

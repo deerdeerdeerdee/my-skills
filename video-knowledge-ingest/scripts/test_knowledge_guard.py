@@ -132,6 +132,12 @@ class TestKnowledgeGuard(unittest.TestCase):
         cmd_dir = repo / ".claude" / "commands"
         cmd_dir.mkdir(parents=True)
         (cmd_dir / "learn-video.md").write_text("---\ndescription: outdated\n---\nold body\n", encoding="utf-8")
+        ag_boot = repo / ".agents" / "skills" / "knowledge-kit-bootstrap"
+        cl_boot = repo / ".claude" / "skills" / "knowledge-kit-bootstrap"
+        ag_boot.mkdir(parents=True)
+        cl_boot.mkdir(parents=True)
+        (ag_boot / "SKILL.md").write_text("---\nname: knowledge-kit-bootstrap\ndescription: new bootstrap instructions for testing.\n---\nNew body.\n", encoding="utf-8")
+        (cl_boot / "SKILL.md").write_text("---\nname: knowledge-kit-bootstrap\ndescription: old bootstrap instructions for testing.\n---\nOld body.\n", encoding="utf-8")
         cmd_src = Path(__file__).resolve().parents[2] / "knowledge-kit-bootstrap" / "commands"
 
         rc_no_upg, d_no_upg = self._run_json([
@@ -140,6 +146,7 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertEqual(rc_no_upg, 0)
         self.assertEqual(d_no_upg["changes"]["AGENTS.md"], "already_wired")
         self.assertEqual(d_no_upg["changes"]["commands"]["skipped_customized"], ["learn-video.md"])
+        self.assertNotIn("synced_to_claude", d_no_upg["changes"])
 
         rc_upg, d_upg = self._run_json([
             "setup-repo", "--root", str(repo), "--with-commands", "--commands-src", str(cmd_src), "--upgrade", "--skip-doctor",
@@ -147,6 +154,8 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertEqual(rc_upg, 0)
         self.assertEqual(d_upg["changes"]["AGENTS.md"], "upgraded")
         self.assertEqual(d_upg["changes"]["commands"]["upgraded"], ["learn-video.md"])
+        self.assertEqual(d_upg["changes"]["synced_to_claude"], ["knowledge-kit-bootstrap"])
+        self.assertEqual((cl_boot / "SKILL.md").read_text(encoding="utf-8"), (ag_boot / "SKILL.md").read_text(encoding="utf-8"))
         agents_txt = (repo / "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("## 1. 现有规则", agents_txt)
         self.assertIn("## 2. 视频与文档学习规则", agents_txt)
@@ -158,6 +167,7 @@ class TestKnowledgeGuard(unittest.TestCase):
         ])
         self.assertEqual(rc_again, 0)
         self.assertEqual(d_again["changes"]["AGENTS.md"], "already_wired")
+        self.assertNotIn("synced_to_claude", d_again["changes"])
         self.assertEqual(d_again["changes"]["commands"]["upgraded"], [])
         self.assertEqual(len(d_again["changes"]["commands"]["already_current"]), 3)
 
