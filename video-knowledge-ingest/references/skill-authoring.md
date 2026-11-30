@@ -18,6 +18,7 @@ Agent 启动时通常只扫描仓库根目录下的技能，切勿把可用技�
 
 - **写给大模型也写给偏小的快模型看**：指令直接写明**何时触发、按几步做、严禁做什么、做完跑什么检查**，少写抽象概念与内部黑话；单份 `SKILL.md` 控制在 160 行以内（硬上限 300 行），细枝末节放在 `references/` 按需读取。
 - **工具参数交给 CLI `--help`**：若配有脚本，只告诉 Agent 什么时候调哪个子命令，参数与修复提示交给 `--help` / `--json` 动态查看。
+- **高危门禁接缝规范**：若技能内调用 `verify-gates`，命令示例必须包含 `--emit-rubric`、`--semantic-report` 与 `--require-semantic`，并明确若当前处于子代理受限无法派审，须回传 `L2_PENDING_ROOT_REVIEW` 给主会话派发只读审校（`verdicts.json` 须带 `"reviewer": "readonly-subagent"`）。
 - **元数据与链接规范**：目录名和 frontmatter `name` 严格一致且为全小写 ASCII 短横线（≤64 字符），`description` ≥20 字符写清触发场景；所有相对链接必须真实存在；可配 `agents/openai.yaml`。
 
 ## 4. 新建或修改技能后必查

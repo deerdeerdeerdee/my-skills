@@ -60,6 +60,7 @@ _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 _KE_HEADING_RE = re.compile(r"^##\s+(KE-[A-Z]+-\d+)\b", re.MULTILINE)
 _KE_ID_RE = re.compile(r"\bKE-[A-Z]+-\d+\b")
 _KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_SELF_REVIEWERS = {"", "self", "drafter", "author", "same-agent", "same_agent", "writer", "auto", "none"}
 
 
 def _read_utf8(path: Path) -> str:
@@ -311,6 +312,7 @@ _PIPELINE_RULES_EN = """## Video & Primary-Text Knowledge Pipeline
 - Treat retained knowledge as a supplement, never replacing base world knowledge; cite `[TEXT <ID> § ... @ YYYY-MM-DD]` for policy/legal rules.
 - Guardrails via `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`, plus any native repo check scripts (on a fresh clone, restore local skills first with `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y`).
 - Place project-owned skills directly under `.agents/skills/<name>/` (allowlisted in `.gitignore`).
+- If a subagent returns `L2_PENDING_ROOT_REVIEW`, the Root Agent must dispatch an independent read-only L2 reviewer and pass `verify-gates --require-semantic` before release.
 - Treat `.dsh-project-memory/` as a local cache only; promote durable cross-Agent insights via `inspect-dsh-memory` into tracked repo files.
 """
 
@@ -320,6 +322,7 @@ _PIPELINE_RULES_ZH = """## 视频与文档学习规则
 - 跟着本仓原有大白话写，不套工程黑话。新经验直接写进现有手册或对应技能。
 - 与本仓现行铁律冲突时不擅自改动，列清依据发决策卡请人拍板。
 - 收尾用 `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` 复核，并跑通本仓既有校验。新克隆缺目录时先跑 `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y` 装回本地。
+- 子代理若回传 `L2_PENDING_ROOT_REVIEW`，必须由主会话派只读子代理审完并跑过 `verify-gates --require-semantic` 才算放行。
 - 项目自研技能放在根目录 `.agents/skills/<技能名>/`，由 `.gitignore` 白名单纳管。
 - `.dsh-project-memory/` 只作本地缓存。跨端通用经验用 `inspect-dsh-memory` 挑出后写进正文。
 """
@@ -819,15 +822,29 @@ def cmd_inspect_dsh_memory(args: argparse.Namespace) -> int:
     return _emit(payload, lines, args.json, 0)
 
 
-def _write_rubric(rubric_path: Path, gates: dict[str, Any], input_path: Path) -> None:
+def _build_root_dispatch_prompt(input_path: Path, rubric_path: Path | None, gates_path: Path) -> str:
+    rubric_ref = str(rubric_path) if rubric_path else "<rubric.md from --emit-rubric>"
+    return (
+        f"Root Agent: spawn an independent READ-ONLY reviewer subagent with ONLY draft `{input_path}` and rubric `{rubric_ref}` "
+        f"(isolate drafting context). Have it write verdicts JSON `{{\"reviewer\": \"readonly-subagent\", \"verdicts\": [...]}}`, "
+        f"then re-run `verify-gates --gates {gates_path} --input {input_path} --semantic-report <verdicts.json> --require-semantic`."
+    )
+
+
+def _write_rubric(rubric_path: Path, gates: dict[str, Any], input_path: Path, gates_path: Path) -> None:
     checks = gates.get("semantic_checks") or []
     domain = gates.get("domain") or gates.get("topic") or rubric_path.stem
+    dispatch_prompt = _build_root_dispatch_prompt(input_path, rubric_path, gates_path)
     rows = [
         f"# L2 Semantic Review Rubric — {domain}",
         "",
         f"- **Target draft**: `{input_path}`",
-        "- **Reviewer protocol**: Read the draft and the cited assertions independently. Do not rubber-stamp keyword hits.",
-        '- **Required JSON output schema**: `{"verdicts": [{"id": "...", "status": "pass|fail", "evidence": "...", "reason": "..."}]}`',
+        "- **Reviewer protocol**: Must be executed by an independent READ-ONLY reviewer spawned by the Root Agent (or a human). Do NOT rubber-stamp keyword hits, and never forge `'reviewer'` as a drafter self-review.",
+        '- **Required JSON output schema**: `{"reviewer": "readonly-subagent|human", "verdicts": [{"id": "...", "status": "pass|fail", "evidence": "...", "reason": "..."}]}`',
+        "",
+        "## Root Agent Dispatch Prompt",
+        "",
+        dispatch_prompt,
         "",
         "## Rules to Audit",
         "",
@@ -919,13 +936,26 @@ def cmd_verify_gates(args: argparse.Namespace) -> int:
             l1_warn += 1
             remedies.append(f"{rule['id']} (warn): {rule.get('tip') or rule.get('fix') or rule.get('description', '')}")
 
+    if "L2_PENDING_ROOT_REVIEW" in draft:
+        l1_fail += 1
+        results.append({
+            "layer": "L1",
+            "kind": "pending_marker",
+            "id": "L2_PENDING_MARKER",
+            "passed": False,
+            "description": "Draft still contains unresolved L2_PENDING_ROOT_REVIEW marker",
+        })
+        remedies.append("L2_PENDING_MARKER: Remove L2_PENDING_ROOT_REVIEW marker and complete Root-dispatched L2 review")
+
     semantic_checks = gates.get("semantic_checks") or []
     if args.emit_rubric:
-        _write_rubric(Path(args.emit_rubric), gates, input_path)
+        _write_rubric(Path(args.emit_rubric), gates, input_path, gates_path)
 
     l2_fail = 0
     l2_warn = 0
-    semantic_state = "none" if not semantic_checks else "pending"
+    semantic_state = "none" if not semantic_checks else "L2_PENDING_ROOT_REVIEW"
+    reviewer = ""
+    root_dispatch_prompt: str | None = None
     verdict_map: dict[str, dict[str, Any]] = {}
     if args.semantic_report:
         rep_path = Path(args.semantic_report)
@@ -945,45 +975,72 @@ def cmd_verify_gates(args: argparse.Namespace) -> int:
                 args.json,
                 2,
             )
+        reviewer = str(rep.get("reviewer") or "").strip()
         for v in rep.get("verdicts") or []:
             if isinstance(v, dict) and v.get("id"):
                 verdict_map[str(v["id"])] = v
 
     if semantic_checks:
-        if verdict_map:
-            for sc in semantic_checks:
-                sc_id = str(sc.get("id", ""))
-                sev = sc.get("severity", "hard")
-                v = verdict_map.get(sc_id)
-                if not v:
-                    if args.require_semantic and sev == "hard":
-                        l2_fail += 1
-                        remedies.append(f"{sc_id}: missing verdict in semantic report")
-                    else:
-                        l2_warn += 1
-                    results.append({"layer": "L2", "kind": sev, "id": sc_id, "passed": False, "status": "missing", "rule": sc.get("rule", "")})
-                    continue
-                status = str(v.get("status", "")).lower()
-                passed = status == "pass"
+        if args.semantic_report:
+            if reviewer.lower() in _SELF_REVIEWERS:
+                semantic_state = "self_review_rejected"
+                l2_fail += 1
                 results.append({
                     "layer": "L2",
-                    "kind": sev,
-                    "id": sc_id,
-                    "passed": passed,
-                    "status": status,
-                    "rule": sc.get("rule", ""),
-                    "reason": v.get("reason", ""),
+                    "kind": "hard",
+                    "id": "L2_REVIEWER_IDENTITY",
+                    "passed": False,
+                    "status": "rejected",
+                    "rule": "Independent reviewer provenance required",
+                    "reason": f"Missing or self-review 'reviewer' value: {reviewer!r}",
                 })
-                if not passed:
-                    if sev == "hard":
-                        l2_fail += 1
-                        remedies.append(f"{sc_id}: {v.get('reason', sc.get('rule', ''))}")
-                    else:
-                        l2_warn += 1
-            semantic_state = "failed" if l2_fail > 0 else "passed"
-        elif args.require_semantic:
-            l2_fail += len(semantic_checks)
-            remedies.append("Run independent L2 reviewer against --emit-rubric output and supply --semantic-report")
+                remedies.append(
+                    "SELF_REVIEW_FORBIDDEN: verdicts JSON must declare an independent 'reviewer' "
+                    "(e.g. 'readonly-subagent' or 'human'). Subagents unable to spawn a reviewer must return L2_PENDING_ROOT_REVIEW to Root."
+                )
+            else:
+                for sc in semantic_checks:
+                    sc_id = str(sc.get("id", ""))
+                    sev = sc.get("severity", "hard")
+                    v = verdict_map.get(sc_id)
+                    if not v:
+                        if args.require_semantic and sev == "hard":
+                            l2_fail += 1
+                            remedies.append(f"{sc_id}: missing verdict in semantic report")
+                        else:
+                            l2_warn += 1
+                        results.append({"layer": "L2", "kind": sev, "id": sc_id, "passed": False, "status": "missing", "rule": sc.get("rule", "")})
+                        continue
+                    status = str(v.get("status", "")).lower()
+                    passed = status == "pass"
+                    results.append({
+                        "layer": "L2",
+                        "kind": sev,
+                        "id": sc_id,
+                        "passed": passed,
+                        "status": status,
+                        "rule": sc.get("rule", ""),
+                        "reason": v.get("reason", ""),
+                    })
+                    if not passed:
+                        if sev == "hard":
+                            l2_fail += 1
+                            remedies.append(f"{sc_id}: {v.get('reason', sc.get('rule', ''))}")
+                        else:
+                            l2_warn += 1
+                semantic_state = "failed" if l2_fail > 0 else "passed"
+        else:
+            root_dispatch_prompt = _build_root_dispatch_prompt(
+                input_path,
+                Path(args.emit_rubric) if args.emit_rubric else None,
+                gates_path,
+            )
+            if args.require_semantic:
+                l2_fail += len(semantic_checks)
+                remedies.append(
+                    "L2_PENDING_ROOT_REVIEW: Subagents unable to spawn a child reviewer must STOP and return "
+                    f"L2_PENDING_ROOT_REVIEW to Root (never self-review). {root_dispatch_prompt}"
+                )
 
     ok = l1_fail == 0 and l2_fail == 0
     payload = {
@@ -993,6 +1050,8 @@ def cmd_verify_gates(args: argparse.Namespace) -> int:
         "l1_failures": l1_fail,
         "l1_warnings": l1_warn,
         "semantic_state": semantic_state,
+        "reviewer": reviewer or None,
+        "root_dispatch_prompt": root_dispatch_prompt,
         "l2_failures": l2_fail,
         "l2_warnings": l2_warn,
         "checks": results,
@@ -1009,8 +1068,12 @@ def cmd_verify_gates(args: argparse.Namespace) -> int:
         else:
             tag = "PASS" if r["passed"] else ("FAIL" if r["kind"] == "hard" else "WARN")
             lines.append(f"  [L2:{tag}] {r['id']} ({r['kind']}): {r.get('reason') or r.get('rule')}")
-    if semantic_state == "pending" and semantic_checks:
-        lines.append(f"  [L2:PEND] {len(semantic_checks)} semantic check(s) await --semantic-report.")
+    if semantic_state == "L2_PENDING_ROOT_REVIEW" and semantic_checks:
+        lines.append(
+            f"  [L2:L2_PENDING_ROOT_REVIEW] {len(semantic_checks)} semantic check(s) await independent review. Subagents: return L2_PENDING_ROOT_REVIEW to Root (never self-review)."
+        )
+        if root_dispatch_prompt:
+            lines.append(f"  [L2:DISPATCH] {root_dispatch_prompt}")
     return _emit(payload, lines, args.json, 0 if ok else 1)
 
 

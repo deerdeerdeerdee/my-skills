@@ -261,28 +261,50 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertEqual(d_l1["l1_warnings"], 2)
         self.assertIn("G-4 (warn): mention follow-up", d_l1["remedies"])
         self.assertIn("G-5 (warn): include evidence", d_l1["remedies"])
-        self.assertEqual(d_l1["semantic_state"], "pending")
+        self.assertEqual(d_l1["semantic_state"], "L2_PENDING_ROOT_REVIEW")
+        self.assertTrue(d_l1["root_dispatch_prompt"])
         self.assertTrue(rubric.is_file())
+        self.assertIn("Root Agent Dispatch Prompt", rubric.read_text(encoding="utf-8"))
 
         bad_sw = self.tmp / "bad_sw_gates.json"
         bad_sw.write_text(json.dumps({"soft_warnings": [{"id": "G-BAD", "when_pattern": "x"}]}), encoding="utf-8")
         rc_sw_err, _ = self._run_json(["verify-gates", "--gates", str(bad_sw), "--input", str(draft)])
         self.assertEqual(rc_sw_err, 2)
 
-        rc_req, _ = self._run_json(["verify-gates", "--gates", str(gates_file), "--input", str(draft), "--require-semantic"])
+        rc_req, d_req = self._run_json(["verify-gates", "--gates", str(gates_file), "--input", str(draft), "--require-semantic"])
         self.assertEqual(rc_req, 1)
+        self.assertEqual(d_req["semantic_state"], "L2_PENDING_ROOT_REVIEW")
+
+        rep_no_rev = self.tmp / "verdict_no_rev.json"
+        rep_no_rev.write_text(json.dumps({"verdicts": [{"id": "S-1", "status": "pass"}]}), encoding="utf-8")
+        rc_no_rev, d_no_rev = self._run_json(["verify-gates", "--gates", str(gates_file), "--input", str(draft), "--semantic-report", str(rep_no_rev), "--require-semantic"])
+        self.assertEqual(rc_no_rev, 1)
+        self.assertEqual(d_no_rev["semantic_state"], "self_review_rejected")
+
+        rep_self = self.tmp / "verdict_self.json"
+        rep_self.write_text(json.dumps({"reviewer": "self", "verdicts": [{"id": "S-1", "status": "pass"}]}), encoding="utf-8")
+        rc_self, d_self = self._run_json(["verify-gates", "--gates", str(gates_file), "--input", str(draft), "--semantic-report", str(rep_self), "--require-semantic"])
+        self.assertEqual(rc_self, 1)
+        self.assertEqual(d_self["semantic_state"], "self_review_rejected")
+
+        pending_draft = self.tmp / "pending_draft.md"
+        pending_draft.write_text("Germany outreach KE-EX-01 UWG\nL2_PENDING_ROOT_REVIEW\n", encoding="utf-8")
+        rc_pend, d_pend = self._run_json(["verify-gates", "--gates", str(gates_file), "--input", str(pending_draft)])
+        self.assertEqual(rc_pend, 1)
+        self.assertGreaterEqual(d_pend["l1_failures"], 1)
 
         rep_fail = self.tmp / "verdict_fail.json"
-        rep_fail.write_text(json.dumps({"verdicts": [{"id": "S-1", "status": "fail", "reason": "Cold email allowed incorrectly"}]}), encoding="utf-8")
+        rep_fail.write_text(json.dumps({"reviewer": "readonly-subagent", "verdicts": [{"id": "S-1", "status": "fail", "reason": "Cold email allowed incorrectly"}]}), encoding="utf-8")
         rc_fail, d_fail = self._run_json(["verify-gates", "--gates", str(gates_file), "--input", str(draft), "--semantic-report", str(rep_fail), "--require-semantic"])
         self.assertEqual(rc_fail, 1)
         self.assertEqual(d_fail["l2_failures"], 1)
 
         rep_pass = self.tmp / "verdict_pass.json"
-        rep_pass.write_text(json.dumps({"verdicts": [{"id": "S-1", "status": "pass", "reason": "Explicit consent required first"}]}), encoding="utf-8")
+        rep_pass.write_text(json.dumps({"reviewer": "readonly-subagent", "verdicts": [{"id": "S-1", "status": "pass", "reason": "Explicit consent required first"}]}), encoding="utf-8")
         rc_pass, d_pass = self._run_json(["verify-gates", "--gates", str(gates_file), "--input", str(draft), "--semantic-report", str(rep_pass), "--require-semantic"])
         self.assertEqual(rc_pass, 0)
         self.assertEqual(d_pass["semantic_state"], "passed")
+        self.assertEqual(d_pass["reviewer"], "readonly-subagent")
 
     def test_check_feedback_window_and_two_batches(self) -> None:
         log_file = self.tmp / "feedback.md"
