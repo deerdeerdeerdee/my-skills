@@ -17,7 +17,15 @@
   ],
   "forbidden_patterns": [],
   "conditional_gates": [],
-  "soft_warnings": [],
+  "soft_warnings": [
+    {
+      "id": "G-{PREFIX}-03",
+      "description": "触发首轮动作时建议同步附上后续跟进或核验提示",
+      "when_pattern": "首轮|第一步",
+      "prefer_pattern": "跟进|复核",
+      "tip": "补充后续跟进节奏或复核检查点。"
+    }
+  ],
   "semantic_checks": [
     {
       "id": "S-{PREFIX}-01",

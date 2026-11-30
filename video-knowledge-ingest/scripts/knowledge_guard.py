@@ -305,7 +305,7 @@ _PIPELINE_RULES_EN = """## Video & Primary-Text Knowledge Pipeline
 - Distilling videos/primary texts: load `video-knowledge-ingest` first; inspect repo docs and execution skills before writing.
 - Match the repository's plain writing style (never inject framework jargon), keep existing workflows/skills updated, and present conflicts via a clear decision card for owner sign-off.
 - Treat retained knowledge as a supplement, never replacing base world knowledge; cite `[TEXT <ID> § ... @ YYYY-MM-DD]` for policy/legal rules.
-- Guardrails via `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`, plus any native repo check scripts.
+- Guardrails via `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`, plus any native repo check scripts (on a fresh clone, restore local skills first with `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y`).
 - Place project-owned skills directly under `.agents/skills/<name>/` (allowlisted in `.gitignore`).
 - Treat `.dsh-project-memory/` as a local cache only; promote durable cross-Agent insights via `inspect-dsh-memory` into tracked repo files.
 """
@@ -315,7 +315,7 @@ _PIPELINE_RULES_ZH = """## 视频与文档学习规则
 - 学视频或外部文章前先加载 `video-knowledge-ingest`，看懂本仓目录再动笔。
 - 跟着本仓原有大白话写，不套工程黑话。新经验直接写进现有手册或对应技能。
 - 与本仓现行铁律冲突时不擅自改动，列清依据发决策卡请人拍板。
-- 收尾用 `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` 复核，并跑通本仓既有校验。
+- 收尾用 `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` 复核，并跑通本仓既有校验。新克隆缺目录时先跑 `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y` 装回本地。
 - 项目自研技能放在根目录 `.agents/skills/<技能名>/`，由 `.gitignore` 白名单纳管。
 - `.dsh-project-memory/` 只作本地缓存。跨端通用经验用 `inspect-dsh-memory` 挑出后写进正文。
 """
@@ -896,12 +896,24 @@ def cmd_verify_gates(args: argparse.Namespace) -> int:
             remedies.append(f"{rule['id']}: {rule.get('fix', rule.get('description', ''))}")
 
     for rule in gates.get("soft_warnings") or []:
+        pat = rule.get("prefer_pattern") or rule.get("suggest_pattern")
+        if not pat:
+            return _emit(
+                {
+                    "ok": False,
+                    "error": f"soft_warnings rule {rule.get('id', '<unnamed>')} missing 'prefer_pattern' or 'suggest_pattern'",
+                    "remedies": ["Add 'prefer_pattern' (or 'suggest_pattern') to every soft_warnings entry in gates.json"],
+                },
+                [f"[ERROR] Invalid soft_warnings rule {rule.get('id', '<unnamed>')}: missing prefer_pattern/suggest_pattern"],
+                args.json,
+                2,
+            )
         triggered = bool(re.search(rule["when_pattern"], draft, re.MULTILINE))
-        passed = (not triggered) or bool(re.search(rule["suggest_pattern"], draft, re.MULTILINE))
-        results.append({"layer": "L1", "kind": "soft_warn", "id": rule["id"], "passed": passed, "description": rule.get("description", "")})
+        passed = (not triggered) or bool(re.search(pat, draft, re.MULTILINE))
+        results.append({"layer": "L1", "kind": "soft_warn", "id": rule["id"], "triggered": triggered, "passed": passed, "description": rule.get("description", "")})
         if triggered and not passed:
             l1_warn += 1
-            remedies.append(f"{rule['id']} (warn): {rule.get('fix', rule.get('description', ''))}")
+            remedies.append(f"{rule['id']} (warn): {rule.get('tip') or rule.get('fix') or rule.get('description', '')}")
 
     semantic_checks = gates.get("semantic_checks") or []
     if args.emit_rubric:
@@ -1238,6 +1250,7 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
     video_anchors = 0
     text_anchors = 0
     stale_hits = 0
+    stale_locations: list[dict[str, Any]] = []
 
     try:
         today_val = date.fromisoformat(args.today) if args.today else datetime.now(timezone.utc).date()
@@ -1255,7 +1268,11 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
         video_anchors += len(_VIDEO_ANCHOR_RE.findall(txt))
         valid_matches = list(_TEXT_VALID_RE.finditer(txt))
         text_anchors += len(valid_matches)
-        stale_hits += len(_STALE_RE.findall(txt))
+        for line_no, line_txt in enumerate(txt.splitlines(), 1):
+            hits_in_line = len(_STALE_RE.findall(line_txt))
+            if hits_in_line > 0:
+                stale_hits += hits_in_line
+                stale_locations.append({"file": rel, "line": line_no, "snippet": line_txt.strip()[:120]})
         errors.extend(_find_hygiene_issues(txt, rel))
         if args.stale_days > 0:
             for vm in valid_matches:
@@ -1301,6 +1318,9 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
         lines.append(f"  [ERROR] ({e['code']}) {e['location']}: {e['detail']}")
     for w in warnings:
         lines.append(f"  [WARN ] ({w['code']}) {w['location']}: {w['detail']}")
+    if args.list_stale:
+        for loc in stale_locations:
+            lines.append(f"  [STALE] {loc['file']}:{loc['line']}: {loc['snippet']}")
 
     return _emit(
         {
@@ -1309,6 +1329,7 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
             "video_anchors": video_anchors,
             "text_anchors": text_anchors,
             "stale_mentions": stale_hits,
+            "stale_locations": stale_locations,
             "index_stats": index_stats,
             "errors": errors,
             "warnings": warnings,
@@ -1430,6 +1451,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--check-index", help="Optional opt-in index.md path for bidirectional KE-* coverage")
     p_an.add_argument("--stale-days", type=int, default=180, help="Warn on [TEXT ...] anchors older than N days (0 disables, default: 180)")
     p_an.add_argument("--today", help="Override YYYY-MM-DD reference date for --stale-days")
+    p_an.add_argument("--list-stale", action="store_true", help="List file:line locations for all stale markers found")
     p_an.add_argument("--json", action="store_true", help="Emit JSON output")
     p_an.set_defaults(func=cmd_check_anchors)
 

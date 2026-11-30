@@ -244,19 +244,30 @@ class TestKnowledgeGuard(unittest.TestCase):
             "required_patterns": [{"id": "G-1", "description": "cite ID", "pattern": r"KE-EX-\d+", "fix": "add ID"}],
             "forbidden_patterns": [{"id": "G-2", "description": "no spam", "pattern": "dear sir/madam", "fix": "remove"}],
             "conditional_gates": [{"id": "G-3", "description": "DE rule", "when_pattern": "Germany", "must_match_pattern": "UWG", "fix": "add UWG"}],
-            "soft_warnings": [],
+            "soft_warnings": [
+                {"id": "G-4", "description": "prefer follow-up", "when_pattern": "outreach", "prefer_pattern": "follow-up", "tip": "mention follow-up"},
+                {"id": "G-5", "description": "suggest evidence", "when_pattern": "Germany", "suggest_pattern": "evidence", "fix": "include evidence"},
+            ],
             "semantic_checks": [{"id": "S-1", "severity": "hard", "rule": "No cold email via Impressum", "must_verify": "Explicit consent first", "failure_example": "Cites UWG yet cold emails"}],
         }
         gates_file = self.tmp / "gates.json"
         gates_file.write_text(json.dumps(gates), encoding="utf-8")
         draft = self.tmp / "draft.md"
-        draft.write_text("Germany plan using KE-EX-01 and UWG § 7.", encoding="utf-8")
+        draft.write_text("Germany outreach plan using KE-EX-01 and UWG § 7.", encoding="utf-8")
         rubric = self.tmp / "rubric.md"
 
         rc_l1, d_l1 = self._run_json(["verify-gates", "--gates", str(gates_file), "--input", str(draft), "--emit-rubric", str(rubric)])
         self.assertEqual(rc_l1, 0)
+        self.assertEqual(d_l1["l1_warnings"], 2)
+        self.assertIn("G-4 (warn): mention follow-up", d_l1["remedies"])
+        self.assertIn("G-5 (warn): include evidence", d_l1["remedies"])
         self.assertEqual(d_l1["semantic_state"], "pending")
         self.assertTrue(rubric.is_file())
+
+        bad_sw = self.tmp / "bad_sw_gates.json"
+        bad_sw.write_text(json.dumps({"soft_warnings": [{"id": "G-BAD", "when_pattern": "x"}]}), encoding="utf-8")
+        rc_sw_err, _ = self._run_json(["verify-gates", "--gates", str(bad_sw), "--input", str(draft)])
+        self.assertEqual(rc_sw_err, 2)
 
         rc_req, _ = self._run_json(["verify-gates", "--gates", str(gates_file), "--input", str(draft), "--require-semantic"])
         self.assertEqual(rc_req, 1)
@@ -344,12 +355,16 @@ class TestKnowledgeGuard(unittest.TestCase):
 
         old_md = self.tmp / "aged"
         old_md.mkdir()
-        (old_md / "old.md").write_text("Rule `[TEXT UWG-7 § 7 @ 2025-01-01]`.\n", encoding="utf-8")
+        (old_md / "old.md").write_text("Rule `[TEXT UWG-7 § 7 @ 2025-01-01]` is marked stale here.\n", encoding="utf-8")
         rc_age, d_age = self._run_json([
-            "check-anchors", "--path", str(old_md), "--stale-days", "180", "--today", "2026-11-30",
+            "check-anchors", "--path", str(old_md), "--stale-days", "180", "--today", "2026-11-30", "--list-stale",
         ])
         self.assertEqual(rc_age, 0)
         self.assertEqual({w["code"] for w in d_age["warnings"]}, {"ANCHOR_AGE_REVIEW"})
+        self.assertEqual(d_age["stale_mentions"], 1)
+        self.assertEqual(len(d_age["stale_locations"]), 1)
+        self.assertEqual(d_age["stale_locations"][0]["file"], "old.md")
+        self.assertEqual(d_age["stale_locations"][0]["line"], 1)
 
         bad_md = notes / "bad.md"
         leaked_path = "C:" + "\\Users\\" + "alice" + "\\secret.txt"
