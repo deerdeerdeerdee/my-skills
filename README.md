@@ -21,10 +21,17 @@ Reusable personal skills for Codex, Claude Code, Cursor and other agents that su
 npx skills add deerdeerdeerdee/my-skills@<skill-name>
 ```
 
-Example:
+Example (install into current project):
 
 ```bash
 npx skills add deerdeerdeerdee/my-skills@layered-documentation-governance
+```
+
+Install the Video & Text Knowledge Engineering toolkit into a target repo (one command; `--copy` prevents Windows symlink issues, `-g` optional):
+
+```bash
+npx skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y
+uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-repo --root .
 ```
 
 ### Local browser setup

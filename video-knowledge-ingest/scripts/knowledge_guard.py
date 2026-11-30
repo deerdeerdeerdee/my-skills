@@ -22,7 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -51,8 +51,10 @@ _REDIRECT_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _TEXT_TAG_RE = re.compile(r"\[TEXT\b[^\]]*\]")
-_TEXT_VALID_RE = re.compile(r"\[TEXT\s+[A-Za-z0-9_.-]+\s+§\s+.+?@\s+\d{4}-\d{2}-\d{2}\]")
+_TEXT_VALID_RE = re.compile(r"\[TEXT\s+[A-Za-z0-9_.-]+\s+§\s+.+?@\s+(\d{4}-\d{2}-\d{2})\]")
 _VIDEO_ANCHOR_RE = re.compile(r"\[[^\]]+@\s*\d{1,2}:\d{2}(?::\d{2})?\]")
+_NATIVE_CHECK_RE = re.compile(r"\b(?:node|python|uv run|npm|pnpm|pytest)\s+[^\n\r`'\";|]+")
+_SOURCE_TOKEN_RE = re.compile(r"(?:BV[0-9A-Za-z]{6,}|(?<!\d)\d{15,22}(?!\d))")
 _STALE_RE = re.compile(r"\bstale\b", re.IGNORECASE)
 _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 _KE_HEADING_RE = re.compile(r"^##\s+(KE-[A-Z]+-\d+)\b", re.MULTILINE)
@@ -167,6 +169,21 @@ def cmd_guide(args: argparse.Namespace) -> int:
                 "example": "uv run <skill>/scripts/knowledge_guard.py doctor --json",
             },
             {
+                "name": "setup-repo",
+                "when": "Idempotently wire AGENTS.md (matching repo language), CLAUDE.md, .gitignore allowlist, and .agents/skills mirror without creating blank folders",
+                "example": "uv run <skill>/scripts/knowledge_guard.py setup-repo --root .",
+            },
+            {
+                "name": "triage-ledger",
+                "when": "Record/filter/prune already-seen, skipped, rejected_rule, or retired videos in .agents/.video-triage-ledger.json",
+                "example": "uv run <skill>/scripts/knowledge_guard.py triage-ledger --action filter --ids 7711320421387518955 BV1STumzxEfN",
+            },
+            {
+                "name": "inspect-dsh-memory",
+                "when": "Read only .dsh-project-memory/insights.json (never shards/) with strict hit/confidence/length caps to promote durable rules across Agents",
+                "example": "uv run <skill>/scripts/knowledge_guard.py inspect-dsh-memory --root .",
+            },
+            {
                 "name": "verify-gates",
                 "when": "Before delivering work governed by an explicit gates.json (L1 regex + L2 semantic rubric/report)",
                 "example": "uv run <skill>/scripts/knowledge_guard.py verify-gates --gates path/to/gates.json --input draft.md --emit-rubric rubric.md",
@@ -183,8 +200,8 @@ def cmd_guide(args: argparse.Namespace) -> int:
             },
             {
                 "name": "check-anchors",
-                "when": "Scan any Markdown knowledge file/folder for redirect URLs, broken text anchors, or privacy leaks (opt-in --check-index for indexed folders)",
-                "example": "uv run <skill>/scripts/knowledge_guard.py check-anchors --path path/to/knowledge",
+                "when": "Scan Markdown files for redirect URLs, broken/aged text anchors (--stale-days), or privacy leaks (opt-in --check-index)",
+                "example": "uv run <skill>/scripts/knowledge_guard.py check-anchors --path path/to/notes",
             },
         ],
         "graduation_path": (
@@ -197,13 +214,13 @@ def cmd_guide(args: argparse.Namespace) -> int:
     lines = [
         "[knowledge-guard] Agent-first PEP 723 guardrails (Python >= 3.12 via uv run)",
         "Exit codes: 0=pass | 1=guardrail failed | 2=usage/input error",
-        "Subcommands: guide | doctor | verify-gates | check-feedback | check-skill | check-anchors",
+        "Subcommands: guide | doctor | setup-repo | triage-ledger | inspect-dsh-memory | verify-gates | check-feedback | check-skill | check-anchors",
         "Run `<subcommand> --help` for exact flags, or pass `--json` for machine output.",
     ]
     return _emit(payload, lines, args.json, 0)
 
 
-def cmd_doctor(args: argparse.Namespace) -> int:
+def _collect_doctor_status() -> tuple[bool, dict[str, Any], list[str]]:
     os_name = platform.system()
     py_ver = platform.python_version()
     uv_bin = shutil.which("uv")
@@ -275,7 +292,492 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ]
     if remedies:
         lines.append(f"  remedies: {'; '.join(remedies)}")
+    return ok, payload, lines
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    ok, payload, lines = _collect_doctor_status()
     return _emit(payload, lines, args.json, 0 if ok else 1)
+
+
+_PIPELINE_RULES_EN = """## Video & Primary-Text Knowledge Pipeline
+
+- Distilling videos/primary texts: load `video-knowledge-ingest` first; inspect repo docs and execution skills before writing.
+- Match the repository's plain writing style (never inject framework jargon), keep existing workflows/skills updated, and present conflicts via a clear decision card for owner sign-off.
+- Treat retained knowledge as a supplement, never replacing base world knowledge; cite `[TEXT <ID> § ... @ YYYY-MM-DD]` for policy/legal rules.
+- Guardrails via `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`, plus any native repo check scripts.
+- Place project-owned skills directly under `.agents/skills/<name>/` (allowlisted in `.gitignore`).
+- Treat `.dsh-project-memory/` as a local cache only; promote durable cross-Agent insights via `inspect-dsh-memory` into tracked repo files.
+"""
+
+_PIPELINE_RULES_ZH = """## 视频与文档学习规则
+
+- 学视频或外部文章前先加载 `video-knowledge-ingest`，看懂本仓目录再动笔。
+- 跟着本仓原有大白话写，不套工程黑话。新经验直接写进现有手册或对应技能。
+- 与本仓现行铁律冲突时不擅自改动，列清依据发决策卡请人拍板。
+- 收尾用 `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` 复核，并跑通本仓既有校验。
+- 项目自研技能放在根目录 `.agents/skills/<技能名>/`，由 `.gitignore` 白名单纳管。
+- `.dsh-project-memory/` 只作本地缓存。跨端通用经验用 `inspect-dsh-memory` 挑出后写进正文。
+"""
+
+_GITIGNORE_ALLOWLIST_BLOCK = (
+    "# Local agent/tooling state (keep project-owned workspace skills tracked)\n"
+    ".agents/*\n"
+    "!.agents/skills/\n"
+    ".agents/skills/*\n"
+    "# Add project-owned skills below, e.g.: !.agents/skills/<your-skill>/\n"
+    "skills-lock.json"
+)
+
+
+def _prefers_chinese(root: Path) -> bool:
+    for candidate in (root / "AGENTS.md", root / "README.md"):
+        if candidate.is_file() and re.search(r"[\u4e00-\u9fff]", _read_utf8(candidate)):
+            return True
+    return False
+
+
+def _detect_native_checks(root: Path) -> list[str]:
+    detected: list[str] = []
+    seen: set[str] = set()
+    for candidate in (root / "AGENTS.md", root / "README.md"):
+        if not candidate.is_file():
+            continue
+        for match in _NATIVE_CHECK_RE.finditer(_read_utf8(candidate)):
+            cmd = match.group(0).strip().rstrip(".,;:")
+            if "knowledge_guard.py" in cmd or "skills add" in cmd or "uv tool" in cmd:
+                continue
+            if cmd not in seen:
+                seen.add(cmd)
+                detected.append(cmd)
+    return detected
+
+
+def _wire_instruction_file(path: Path, rules_block: str, dry_run: bool) -> str:
+    if path.is_file():
+        text = _read_utf8(path)
+        if (
+            "knowledge_guard.py" in text
+            or re.search(
+                r"^## (?:\d+\.\s+)?(?:Video & Primary-Text Knowledge Pipeline|视频与文档学习规则)\b",
+                text,
+                re.MULTILINE,
+            )
+        ):
+            return "already_wired"
+        nums = [int(m.group(1)) for m in re.finditer(r"^## (\d+)\.\s+", text, re.MULTILINE)]
+        effective_block = (
+            re.sub(r"^## ", f"## {max(nums) + 1}. ", rules_block, count=1) if nums else rules_block
+        )
+        sep = "\n\n" if text.strip() else ""
+        new_text = f"{text.rstrip()}{sep}{effective_block}" if text.strip() else f"# Agent Notes\n\n{effective_block}"
+        if not dry_run:
+            path.write_text(new_text, encoding="utf-8")
+        return "updated"
+    if not dry_run:
+        path.write_text(f"# Agent Notes\n\n{rules_block}", encoding="utf-8")
+    return "created"
+
+
+def _wire_gitignore(path: Path, dry_run: bool) -> str:
+    if path.is_file():
+        text = _read_utf8(path)
+        if "!.agents/skills/" in text:
+            if "skills-lock.json" not in text:
+                new_text = f"{text.rstrip()}\nskills-lock.json\n"
+                if not dry_run:
+                    path.write_text(new_text, encoding="utf-8")
+                return "added_skills_lock"
+            return "already_configured"
+        plain_agent_re = re.compile(r"^[ \t]*\.agents/?[ \t]*$", re.MULTILINE)
+        if plain_agent_re.search(text):
+            new_text = plain_agent_re.sub(_GITIGNORE_ALLOWLIST_BLOCK, text, count=1)
+            status = "upgraded"
+        else:
+            sep = "\n\n" if text.strip() else ""
+            new_text = f"{text.rstrip()}{sep}{_GITIGNORE_ALLOWLIST_BLOCK}\n"
+            status = "appended"
+        if "skills-lock.json" not in new_text:
+            new_text = f"{new_text.rstrip()}\nskills-lock.json\n"
+        if not dry_run:
+            path.write_text(new_text, encoding="utf-8")
+        return status
+    if not dry_run:
+        path.write_text(f"{_GITIGNORE_ALLOWLIST_BLOCK}\n", encoding="utf-8")
+    return "created"
+
+
+def _heal_claude_skills(root: Path, dry_run: bool) -> list[str]:
+    healed: list[str] = []
+    for name in ("video2agent-cli", "video-knowledge-ingest", "knowledge-kit-bootstrap"):
+        src = root / ".claude" / "skills" / name
+        dst = root / ".agents" / "skills" / name
+        if (src / "SKILL.md").is_file() and not (dst / "SKILL.md").is_file():
+            if not dry_run:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            healed.append(name)
+    return healed
+
+
+def cmd_setup_repo(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    if not root.is_dir():
+        return _emit(
+            {"ok": False, "error": f"Root directory not found: {root}", "remedies": ["Pass an existing repository root"]},
+            [f"[ERROR] Root directory not found: {root}"],
+            args.json,
+            2,
+        )
+
+    lang = "zh" if _prefers_chinese(root) else "en"
+    rules_block = _PIPELINE_RULES_ZH if lang == "zh" else _PIPELINE_RULES_EN
+    changes: dict[str, Any] = {}
+    changes["language"] = lang
+    agents_md = root / "AGENTS.md"
+    orig_agents = _read_utf8(agents_md) if agents_md.is_file() else None
+    changes["AGENTS.md"] = _wire_instruction_file(agents_md, rules_block, args.dry_run)
+    claude_md = root / "CLAUDE.md"
+    if claude_md.is_file():
+        claude_txt = _read_utf8(claude_md)
+        if (
+            orig_agents is not None
+            and claude_txt != orig_agents
+            and "AGENTS.md" in claude_txt
+            and "knowledge_guard.py" not in claude_txt
+        ):
+            changes["CLAUDE.md"] = "delegates_to_AGENTS.md"
+        else:
+            changes["CLAUDE.md"] = _wire_instruction_file(claude_md, rules_block, args.dry_run)
+    changes[".gitignore"] = _wire_gitignore(root / ".gitignore", args.dry_run)
+    healed = _heal_claude_skills(root, args.dry_run)
+    if healed:
+        changes["synced_from_claude"] = healed
+    native_checks = _detect_native_checks(root)
+    changes["native_checks_detected"] = native_checks
+
+    remedies: list[str] = []
+    if args.with_commands:
+        cmd_src = (
+            Path(args.commands_src).resolve()
+            if args.commands_src
+            else Path(__file__).resolve().parents[2] / "knowledge-kit-bootstrap" / "commands"
+        )
+        if not cmd_src.is_dir():
+            remedies.append(
+                "Bundled commands not found; install knowledge-kit-bootstrap or pass --commands-src."
+            )
+            changes["commands"] = {"status": "missing_source", "source": str(cmd_src)}
+        else:
+            cmd_dst = root / ".claude" / "commands"
+            copied: list[str] = []
+            current: list[str] = []
+            skipped: list[str] = []
+            if not args.dry_run:
+                cmd_dst.mkdir(parents=True, exist_ok=True)
+            for md in sorted(cmd_src.glob("*.md")):
+                target_file = cmd_dst / md.name
+                src_txt = _read_utf8(md)
+                if target_file.is_file():
+                    if _read_utf8(target_file) == src_txt:
+                        current.append(md.name)
+                    else:
+                        skipped.append(md.name)
+                else:
+                    if not args.dry_run:
+                        target_file.write_text(src_txt, encoding="utf-8")
+                    copied.append(md.name)
+            changes["commands"] = {
+                "target": ".claude/commands",
+                "copied": copied,
+                "already_current": current,
+                "skipped_customized": skipped,
+            }
+
+    doctor_payload: dict[str, Any] | None = None
+    doc_ok = True
+    if not args.skip_doctor:
+        doc_ok, doctor_payload, _ = _collect_doctor_status()
+        remedies.extend(doctor_payload.get("remedies") or [])
+
+    ok = doc_ok and changes.get("commands", {}).get("status") != "missing_source"
+    payload = {
+        "ok": ok,
+        "root": str(root),
+        "dry_run": args.dry_run,
+        "changes": changes,
+        "doctor": doctor_payload,
+        "remedies": remedies,
+    }
+    mode = "DRY-RUN" if args.dry_run else ("OK" if ok else "WARN")
+    lines = [
+        f"[setup-repo] {mode} | lang={lang} | root={root} | AGENTS.md={changes['AGENTS.md']} | .gitignore={changes['.gitignore']}"
+        + (f" | CLAUDE.md={changes['CLAUDE.md']}" if "CLAUDE.md" in changes else "")
+    ]
+    if healed:
+        lines.append(f"  synced_from_claude (.claude -> .agents/skills): {', '.join(healed)}")
+    if native_checks:
+        lines.append(f"  native_checks_detected: {', '.join(native_checks)}")
+    if "commands" in changes:
+        cmd_info = changes["commands"]
+        if cmd_info.get("status") == "missing_source":
+            lines.append(f"  commands: MISSING source ({cmd_info.get('source')})")
+        else:
+            lines.append(
+                f"  commands (.claude/commands): copied={cmd_info['copied']} | current={cmd_info['already_current']} | skipped={cmd_info['skipped_customized']}"
+            )
+    if doctor_payload is not None:
+        lines.append(f"  doctor: python={doctor_payload['python']} | video2agent_ok={doctor_payload['ok']}")
+    return _emit(payload, lines, args.json, 0 if ok else 1)
+
+
+def _extract_source_tokens(raw_value: str) -> set[str]:
+    val = raw_value.strip()
+    tokens = {val} if val else set()
+    for m in _SOURCE_TOKEN_RE.finditer(val):
+        tokens.add(m.group(0))
+    return tokens
+
+
+def cmd_triage_ledger(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    ledger_path = root / ".agents" / ".video-triage-ledger.json"
+    entries: dict[str, dict[str, Any]] = {}
+    if ledger_path.is_file():
+        try:
+            loaded = json.loads(_read_utf8(ledger_path))
+            raw_entries = loaded.get("entries") if isinstance(loaded, dict) else {}
+            if isinstance(raw_entries, dict):
+                entries = raw_entries
+        except json.JSONDecodeError as exc:
+            return _emit(
+                {"ok": False, "error": f"Corrupt triage ledger JSON: {exc}", "remedies": [f"Inspect or reset {ledger_path}"]},
+                [f"[ERROR] Invalid JSON in {ledger_path}: {exc}"],
+                args.json,
+                2,
+            )
+
+    today_val = date.fromisoformat(args.today) if args.today else datetime.now(timezone.utc).date()
+
+    if args.action == "record":
+        if not args.source_id or not args.status:
+            return _emit(
+                {"ok": False, "error": "--source-id and --status are required for record", "remedies": ["Pass --source-id <id> --status ingested|skipped|rejected_rule|retired"]},
+                ["[ERROR] record requires --source-id and --status"],
+                args.json,
+                2,
+            )
+        key = args.source_id.strip()
+        entries[key] = {
+            "status": args.status,
+            "title": (args.title or "").strip(),
+            "reason": (args.reason or "").strip(),
+            "updated_at": today_val.isoformat(),
+        }
+        if not args.dry_run:
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            ledger_path.write_text(
+                json.dumps({"version": 1, "entries": entries}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        payload = {"ok": True, "action": "record", "source_id": key, "entry": entries[key], "ledger": str(ledger_path), "dry_run": args.dry_run}
+        return _emit(payload, [f"[triage-ledger] recorded {key} status={args.status} ({today_val.isoformat()})"], args.json, 0)
+
+    if args.action == "filter":
+        token_index: dict[str, str] = {}
+        for k in entries:
+            for tok in _extract_source_tokens(k):
+                token_index.setdefault(tok, k)
+        unseen: list[str] = []
+        already_seen: list[dict[str, Any]] = []
+        for raw_id in args.ids or []:
+            matched_key = next((token_index[tok] for tok in _extract_source_tokens(raw_id) if tok in token_index), None)
+            if matched_key:
+                ent = entries[matched_key]
+                already_seen.append({
+                    "id": raw_id,
+                    "matched_key": matched_key,
+                    "status": ent.get("status"),
+                    "title": ent.get("title", ""),
+                    "reason": ent.get("reason", ""),
+                    "updated_at": ent.get("updated_at", ""),
+                })
+            else:
+                unseen.append(raw_id)
+        payload = {"ok": True, "action": "filter", "unseen": unseen, "already_seen": already_seen, "ledger": str(ledger_path)}
+        lines = [f"[triage-ledger] unseen={len(unseen)} | already_seen={len(already_seen)}"]
+        for hit in already_seen:
+            lines.append(f"  - SKIP {hit['id']} ({hit['status']} @ {hit['updated_at']}): {hit['reason'] or hit['title']}")
+        return _emit(payload, lines, args.json, 0)
+
+    if args.action == "list":
+        rows = [
+            {"source_id": k, **v}
+            for k, v in entries.items()
+            if not args.status or v.get("status") == args.status
+        ]
+        rows.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
+        shown = rows[: max(1, args.limit)]
+        payload = {"ok": True, "action": "list", "total": len(rows), "items": shown, "ledger": str(ledger_path)}
+        lines = [f"[triage-ledger] total={len(rows)} | shown={len(shown)}"]
+        for row in shown:
+            lines.append(f"  - {row['source_id']} [{row.get('status')} @ {row.get('updated_at')}]: {row.get('title') or row.get('reason')}")
+        return _emit(payload, lines, args.json, 0)
+
+    # prune: remove old 'skipped' items older than --older-than-days
+    pruned: list[str] = []
+    kept: dict[str, dict[str, Any]] = {}
+    for k, v in entries.items():
+        if v.get("status") == "skipped":
+            try:
+                dt = date.fromisoformat(str(v.get("updated_at") or ""))
+                if (today_val - dt).days > args.older_than_days:
+                    pruned.append(k)
+                    continue
+            except ValueError:
+                pass
+        kept[k] = v
+    if pruned and not args.dry_run:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        ledger_path.write_text(json.dumps({"version": 1, "entries": kept}, ensure_ascii=False, indent=2), encoding="utf-8")
+    payload = {"ok": True, "action": "prune", "pruned_count": len(pruned), "pruned": pruned, "remaining": len(kept), "dry_run": args.dry_run}
+    return _emit(payload, [f"[triage-ledger] pruned={len(pruned)} (skipped > {args.older_than_days}d) | remaining={len(kept)}"], args.json, 0)
+
+
+def _extract_dsh_digest(item: dict[str, Any], max_chars: int | None) -> str:
+    kind = str(item.get("kind", "")).lower()
+    if item.get("steps"):
+        raw = " ; ".join(str(s).strip() for s in item["steps"][:3] if str(s).strip())
+    elif kind in {"decision", "lesson"} and (item.get("choice") or item.get("reason")):
+        parts = []
+        if item.get("choice"):
+            parts.append(f"[{item['choice']}]")
+        if item.get("reason"):
+            parts.append(str(item["reason"]).strip())
+        raw = " ".join(parts)
+    elif item.get("problem") or item.get("solution"):
+        raw = f"{item.get('problem', '')} -> {item.get('solution', '')}".strip(" ->")
+    else:
+        raw = str(item.get("trigger") or "").strip()
+    raw = re.sub(r"\s+", " ", raw).strip()
+    if max_chars is not None and max_chars > 3 and len(raw) > max_chars:
+        return raw[: max_chars - 3].rstrip() + "..."
+    return raw
+
+
+def _collect_repo_md_corpus(root: Path) -> list[tuple[str, str]]:
+    skip_dirs = {".git", ".dsh-project-memory", "node_modules", ".uv-cache", ".uv-tools", ".venv", "venv", "dist", ".astro", "__pycache__"}
+    docs: list[tuple[str, str]] = []
+    for f in sorted(root.rglob("*.md")):
+        rel_parts = f.relative_to(root).parts
+        if any(part in skip_dirs or part == "video-knowledge-ingest" or part == "knowledge-kit-bootstrap" for part in rel_parts):
+            continue
+        try:
+            docs.append((str(f.relative_to(root)).replace("\\", "/"), _read_utf8(f).lower()))
+        except OSError:
+            continue
+    return docs
+
+
+def _check_repo_overlap(item: dict[str, Any], corpus: list[tuple[str, str]]) -> str:
+    if not corpus:
+        return "candidate_for_promotion"
+    title = str(item.get("title") or "")
+    ref_files = [str(f).replace("\\", "/").lower() for f in (item.get("files") or []) if f]
+    all_paths = {p.lower() for p, _ in corpus}
+    for rf in ref_files:
+        if any(rf in ap or Path(rf).name == Path(ap).name for ap in all_paths):
+            return "likely_covered"
+    tokens = [t.lower() for t in re.split(r"[\s：:，,、/（）()—→\-]+", title) if len(t.strip()) >= 3]
+    if not tokens:
+        return "candidate_for_promotion"
+    for _, content in corpus:
+        hits = sum(1 for tok in tokens if tok in content)
+        if hits >= min(2, len(tokens)):
+            return "likely_covered"
+    return "candidate_for_promotion"
+
+
+def cmd_inspect_dsh_memory(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    insights_path = root / ".dsh-project-memory" / "insights.json"
+    if not insights_path.is_file():
+        payload = {
+            "ok": True,
+            "found": False,
+            "root": str(root),
+            "total_raw": 0,
+            "items": [],
+            "remedies": [],
+        }
+        return _emit(
+            payload,
+            [f"[inspect-dsh-memory] No .dsh-project-memory/insights.json found under {root} (nothing to sync)."],
+            args.json,
+            0,
+        )
+    try:
+        raw_obj = json.loads(_read_utf8(insights_path))
+    except json.JSONDecodeError as exc:
+        return _emit(
+            {"ok": False, "error": f"Invalid JSON in {insights_path}: {exc}", "remedies": ["Fix or inspect insights.json"]},
+            [f"[ERROR] Invalid JSON in {insights_path}: {exc}"],
+            args.json,
+            2,
+        )
+
+    raw_items = [it for it in (raw_obj.get("items") or []) if isinstance(it, dict)]
+    filtered: list[dict[str, Any]] = []
+    for it in raw_items:
+        if it.get("draft") and not args.include_drafts:
+            continue
+        hits = int(it.get("hitCount") or 0)
+        conf = float(it.get("confidence") or 0.0)
+        if hits < args.min_hits or conf < args.min_confidence:
+            continue
+        filtered.append(it)
+
+    filtered.sort(
+        key=lambda x: (-int(x.get("hitCount") or 0), -float(x.get("confidence") or 0.0), str(x.get("updatedAt") or "")),
+    )
+    selected = filtered[: max(1, args.limit)]
+    corpus = _collect_repo_md_corpus(root)
+    max_chars = None if args.full else args.max_chars
+
+    out_items: list[dict[str, Any]] = []
+    for it in selected:
+        out_items.append({
+            "id": it.get("id"),
+            "kind": it.get("kind"),
+            "hitCount": int(it.get("hitCount") or 0),
+            "confidence": float(it.get("confidence") or 0.0),
+            "title": str(it.get("title") or "").strip(),
+            "digest": _extract_dsh_digest(it, max_chars),
+            "files": list(it.get("files") or [])[:5],
+            "repo_overlap_hint": _check_repo_overlap(it, corpus),
+        })
+
+    payload = {
+        "ok": True,
+        "found": True,
+        "root": str(root),
+        "total_raw": len(raw_items),
+        "matched_count": len(filtered),
+        "returned_count": len(out_items),
+        "shards_read": False,
+        "items": out_items,
+        "remedies": [],
+    }
+    lines = [
+        f"[inspect-dsh-memory] raw={len(raw_items)} | matched={len(filtered)} | shown={len(out_items)} (min_hits={args.min_hits}, min_conf={args.min_confidence}, shards_read=False)"
+    ]
+    for idx, entry in enumerate(out_items, start=1):
+        lines.append(
+            f"  {idx}. [{entry['kind']} | hits={entry['hitCount']} | conf={entry['confidence']} | {entry['repo_overlap_hint']}] {entry['title']}"
+        )
+        if entry["digest"]:
+            lines.append(f"     -> {entry['digest']}")
+    return _emit(payload, lines, args.json, 0)
 
 
 def _write_rubric(rubric_path: Path, gates: dict[str, Any], input_path: Path) -> None:
@@ -702,13 +1204,40 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
     text_anchors = 0
     stale_hits = 0
 
+    try:
+        today_val = date.fromisoformat(args.today) if args.today else datetime.now(timezone.utc).date()
+    except ValueError as exc:
+        return _emit(
+            {"ok": False, "error": f"Invalid --today date: {exc}", "remedies": ["Pass --today YYYY-MM-DD"]},
+            [f"[ERROR] Invalid --today date: {exc}"],
+            args.json,
+            2,
+        )
+
     for md in md_files:
         rel = md.name if target.is_file() else str(md.relative_to(target)).replace("\\", "/")
         txt = _read_utf8(md)
         video_anchors += len(_VIDEO_ANCHOR_RE.findall(txt))
-        text_anchors += len(_TEXT_VALID_RE.findall(txt))
+        valid_matches = list(_TEXT_VALID_RE.finditer(txt))
+        text_anchors += len(valid_matches)
         stale_hits += len(_STALE_RE.findall(txt))
         errors.extend(_find_hygiene_issues(txt, rel))
+        if args.stale_days > 0:
+            for vm in valid_matches:
+                try:
+                    anchor_dt = date.fromisoformat(vm.group(1))
+                    if (today_val - anchor_dt).days > args.stale_days:
+                        warnings.append({
+                            "code": "ANCHOR_AGE_REVIEW",
+                            "location": rel,
+                            "detail": f"Anchor older than {args.stale_days}d ({vm.group(0)}): verify, refresh date, or retire.",
+                        })
+                except ValueError:
+                    errors.append({
+                        "code": "MALFORMED_TEXT_ANCHOR",
+                        "location": rel,
+                        "detail": f"Invalid calendar date in primary text anchor: {vm.group(0)}",
+                    })
 
     index_stats: dict[str, int] | None = None
     if args.check_index:
@@ -784,6 +1313,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--json", action="store_true", help="Emit JSON output")
     p_doc.set_defaults(func=cmd_doctor)
 
+    p_set = sub.add_parser(
+        "setup-repo",
+        help="Idempotently wire AGENTS.md, CLAUDE.md, .gitignore allowlist, and .claude->.agents sync without blank folders",
+    )
+    p_set.add_argument("--root", default=".", help="Target repository root directory (default: .)")
+    p_set.add_argument("--with-commands", action="store_true", help="Copy bundled thin slash commands into .claude/commands/")
+    p_set.add_argument("--commands-src", help="Optional custom source folder for command .md files")
+    p_set.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
+    p_set.add_argument("--skip-doctor", action="store_true", help="Skip host doctor check during setup")
+    p_set.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_set.set_defaults(func=cmd_setup_repo)
+
+    p_tr = sub.add_parser(
+        "triage-ledger",
+        help="Record, filter, list, or prune already-seen/skipped/rejected_rule sources in .agents/.video-triage-ledger.json",
+    )
+    p_tr.add_argument("--root", default=".", help="Repository root (default: .)")
+    p_tr.add_argument("--action", required=True, choices=["record", "filter", "list", "prune"], help="Ledger action")
+    p_tr.add_argument("--source-id", help="Video ID, Bilibili BV, or URL (required for record)")
+    p_tr.add_argument("--status", choices=["ingested", "skipped", "rejected_rule", "retired"], help="Entry status")
+    p_tr.add_argument("--title", default="", help="Optional video/source title")
+    p_tr.add_argument("--reason", default="", help="Short reason for skip, rejection, or retirement")
+    p_tr.add_argument("--ids", nargs="*", help="Candidate IDs or URLs to filter against the ledger")
+    p_tr.add_argument("--older-than-days", type=int, default=365, help="Prune 'skipped' records older than N days")
+    p_tr.add_argument("--limit", type=int, default=20, help="Max entries to show in list (default: 20)")
+    p_tr.add_argument("--today", help="Override YYYY-MM-DD date for deterministic pruning/recording")
+    p_tr.add_argument("--dry-run", action="store_true", help="Preview changes without modifying ledger")
+    p_tr.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_tr.set_defaults(func=cmd_triage_ledger)
+
+    p_dsh = sub.add_parser(
+        "inspect-dsh-memory",
+        help="Read filtered insights from .dsh-project-memory/insights.json only (never reads shards/) for cross-Agent sync",
+    )
+    p_dsh.add_argument("--root", default=".", help="Repository root containing .dsh-project-memory/ (default: .)")
+    p_dsh.add_argument("--min-hits", type=int, default=2, help="Minimum hitCount threshold (default: 2)")
+    p_dsh.add_argument("--min-confidence", type=float, default=0.6, help="Minimum confidence threshold (default: 0.6)")
+    p_dsh.add_argument("--include-drafts", action="store_true", help="Include draft insights")
+    p_dsh.add_argument("--limit", type=int, default=8, help="Max items to return (default: 8)")
+    p_dsh.add_argument("--max-chars", type=int, default=220, help="Truncate each digest to N chars (default: 220)")
+    p_dsh.add_argument("--full", action="store_true", help="Do not truncate insight digests")
+    p_dsh.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_dsh.set_defaults(func=cmd_inspect_dsh_memory)
+
     p_ver = sub.add_parser("verify-gates", help="Run L1 regex + L2 semantic audit checks against an explicit gates.json")
     p_ver.add_argument("--gates", required=True, help="Path to gates.json")
     p_ver.add_argument("--input", required=True, help="Path to draft deliverable Markdown")
@@ -816,9 +1389,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk.add_argument("--json", action="store_true", help="Emit JSON output")
     p_sk.set_defaults(func=cmd_check_skill)
 
-    p_an = sub.add_parser("check-anchors", help="Scan Markdown files for redirect URLs, bad anchors, or privacy leaks")
+    p_an = sub.add_parser("check-anchors", help="Scan Markdown files for redirect URLs, bad/stale anchors, or privacy leaks")
     p_an.add_argument("--path", required=True, help="Markdown file or directory to inspect")
     p_an.add_argument("--check-index", help="Optional opt-in index.md path for bidirectional KE-* coverage")
+    p_an.add_argument("--stale-days", type=int, default=180, help="Warn on [TEXT ...] anchors older than N days (0 disables, default: 180)")
+    p_an.add_argument("--today", help="Override YYYY-MM-DD reference date for --stale-days")
     p_an.add_argument("--json", action="store_true", help="Emit JSON output")
     p_an.set_defaults(func=cmd_check_anchors)
 

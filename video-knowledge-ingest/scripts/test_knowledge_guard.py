@@ -38,8 +38,156 @@ class TestKnowledgeGuard(unittest.TestCase):
         names = {s["name"] for s in data["subcommands"]}
         self.assertEqual(
             names,
-            {"guide", "doctor", "verify-gates", "check-feedback", "check-skill", "check-anchors"},
+            {
+                "guide",
+                "doctor",
+                "setup-repo",
+                "triage-ledger",
+                "inspect-dsh-memory",
+                "verify-gates",
+                "check-feedback",
+                "check-skill",
+                "check-anchors",
+            },
         )
+
+    def test_setup_repo_idempotent_and_commands(self) -> None:
+        repo = self.tmp / "work_repo"
+        repo.mkdir()
+        (repo / "README.md").write_text("# 外贸测试仓\n\n跑 `node scripts/check-docs.mjs` 与 `python scripts/check-csv.py` 检查。\n", encoding="utf-8")
+        (repo / "CLAUDE.md").write_text("# 协作规范\n", encoding="utf-8")
+        (repo / ".gitignore").write_text(".agents/\nnode_modules/\n", encoding="utf-8")
+        # Simulate npx skills add installing only into .claude/skills
+        cl_skill = repo / ".claude" / "skills" / "video-knowledge-ingest"
+        cl_skill.mkdir(parents=True)
+        (cl_skill / "SKILL.md").write_text("---\nname: video-knowledge-ingest\ndescription: Test copied skill healing.\n---\n", encoding="utf-8")
+
+        cmd_src = Path(__file__).resolve().parents[2] / "knowledge-kit-bootstrap" / "commands"
+
+        rc_dry, d_dry = self._run_json([
+            "setup-repo", "--root", str(repo), "--with-commands",
+            "--commands-src", str(cmd_src), "--dry-run", "--skip-doctor",
+        ])
+        self.assertEqual(rc_dry, 0)
+        self.assertEqual(d_dry["changes"]["language"], "zh")
+        self.assertEqual(d_dry["changes"]["AGENTS.md"], "created")
+        self.assertEqual(d_dry["changes"][".gitignore"], "upgraded")
+        self.assertEqual(d_dry["changes"]["synced_from_claude"], ["video-knowledge-ingest"])
+        self.assertFalse((repo / "AGENTS.md").exists())
+        self.assertFalse((repo / ".agents" / "skills" / "video-knowledge-ingest" / "SKILL.md").exists())
+
+        rc_1, d_1 = self._run_json([
+            "setup-repo", "--root", str(repo), "--with-commands",
+            "--commands-src", str(cmd_src), "--skip-doctor",
+        ])
+        self.assertEqual(rc_1, 0)
+        agents_txt = (repo / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("## 视频与文档学习规则", agents_txt)
+        self.assertIn("inspect-dsh-memory", (repo / "CLAUDE.md").read_text(encoding="utf-8"))
+        gi_txt = (repo / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("!.agents/skills/", gi_txt)
+        self.assertIn("skills-lock.json", gi_txt)
+        self.assertIn("node_modules/", gi_txt)
+        self.assertTrue((repo / ".agents" / "skills" / "video-knowledge-ingest" / "SKILL.md").is_file())
+        self.assertIn("node scripts/check-docs.mjs", d_1["changes"]["native_checks_detected"])
+        self.assertEqual(len(d_1["changes"]["commands"]["copied"]), 3)
+
+        rc_2, d_2 = self._run_json([
+            "setup-repo", "--root", str(repo), "--with-commands",
+            "--commands-src", str(cmd_src), "--skip-doctor",
+        ])
+        self.assertEqual(rc_2, 0)
+        self.assertEqual(d_2["changes"]["AGENTS.md"], "already_wired")
+        self.assertEqual(d_2["changes"]["CLAUDE.md"], "already_wired")
+        self.assertEqual(d_2["changes"][".gitignore"], "already_configured")
+        self.assertEqual(len(d_2["changes"]["commands"]["already_current"]), 3)
+
+    def test_setup_repo_numbered_headings_and_router_claude(self) -> None:
+        repo = self.tmp / "router_repo"
+        repo.mkdir()
+        (repo / "AGENTS.md").write_text("# 协作规范\n\n## 1. 现有规则\n\n- 保持短句。\n", encoding="utf-8")
+        (repo / "CLAUDE.md").write_text("# 入口\n\n先看 [AGENTS.md](AGENTS.md)。\n", encoding="utf-8")
+
+        rc_1, d_1 = self._run_json(["setup-repo", "--root", str(repo), "--skip-doctor"])
+        self.assertEqual(rc_1, 0)
+        self.assertEqual(d_1["changes"]["AGENTS.md"], "updated")
+        self.assertEqual(d_1["changes"]["CLAUDE.md"], "delegates_to_AGENTS.md")
+        agents_txt = (repo / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("## 2. 视频与文档学习规则", agents_txt)
+        self.assertNotIn("；", agents_txt)
+        self.assertEqual((repo / "CLAUDE.md").read_text(encoding="utf-8"), "# 入口\n\n先看 [AGENTS.md](AGENTS.md)。\n")
+
+        rc_2, d_2 = self._run_json(["setup-repo", "--root", str(repo), "--skip-doctor"])
+        self.assertEqual(rc_2, 0)
+        self.assertEqual(d_2["changes"]["AGENTS.md"], "already_wired")
+        self.assertEqual(d_2["changes"]["CLAUDE.md"], "delegates_to_AGENTS.md")
+
+    def test_triage_ledger_lifecycle(self) -> None:
+        repo = self.tmp / "ledger_repo"
+        repo.mkdir()
+        rc1, _ = self._run_json([
+            "triage-ledger", "--root", str(repo), "--action", "record",
+            "--source-id", "7711320421387518955", "--status", "skipped",
+            "--title", "Daily vlog", "--reason", "unrelated", "--today", "2025-01-01",
+        ])
+        self.assertEqual(rc1, 0)
+        rc2, _ = self._run_json([
+            "triage-ledger", "--root", str(repo), "--action", "record",
+            "--source-id", "BV1STumzxEfN", "--status", "rejected_rule",
+            "--title", "Old rule", "--reason", "boss rejected", "--today", "2026-11-30",
+        ])
+        self.assertEqual(rc2, 0)
+
+        rc_f, d_f = self._run_json([
+            "triage-ledger", "--root", str(repo), "--action", "filter",
+            "--ids", "https://www.douyin.com/video/7711320421387518955", "BV1STumzxEfN", "BV999NEW999",
+        ])
+        self.assertEqual(rc_f, 0)
+        self.assertEqual(d_f["unseen"], ["BV999NEW999"])
+        self.assertEqual(len(d_f["already_seen"]), 2)
+
+        rc_l, d_l = self._run_json(["triage-ledger", "--root", str(repo), "--action", "list", "--status", "rejected_rule"])
+        self.assertEqual(rc_l, 0)
+        self.assertEqual(d_l["total"], 1)
+
+        rc_p, d_p = self._run_json([
+            "triage-ledger", "--root", str(repo), "--action", "prune",
+            "--older-than-days", "365", "--today", "2026-11-30",
+        ])
+        self.assertEqual(rc_p, 0)
+        self.assertEqual(d_p["pruned_count"], 1)
+        self.assertEqual(d_p["remaining"], 1)
+
+    def test_inspect_dsh_memory_filtering_and_budget(self) -> None:
+        empty_repo = self.tmp / "no_dsh"
+        empty_repo.mkdir()
+        rc_none, d_none = self._run_json(["inspect-dsh-memory", "--root", str(empty_repo)])
+        self.assertEqual(rc_none, 0)
+        self.assertFalse(d_none["found"])
+
+        dsh_repo = self.tmp / "with_dsh"
+        (dsh_repo / ".dsh-project-memory").mkdir(parents=True)
+        (dsh_repo / "workflow.md").write_text("# 德国合规\n遵循 UWG 第7条与事前明确同意规则。\n", encoding="utf-8")
+        insights = {
+            "version": 3,
+            "items": [
+                {"id": "1", "kind": "procedure", "draft": True, "hitCount": 9, "confidence": 0.9, "title": "Draft only", "steps": ["skip"]},
+                {"id": "2", "kind": "lesson", "draft": False, "hitCount": 1, "confidence": 0.9, "title": "Low hit", "choice": "c", "reason": "r"},
+                {"id": "3", "kind": "decision", "draft": False, "hitCount": 4, "confidence": 0.85, "title": "德国合规 事前明确同意", "choice": "先电话获许", "reason": "UWG 第7条禁冷邮件"},
+                {"id": "4", "kind": "experience", "draft": False, "hitCount": 5, "confidence": 0.95, "title": "定制报价拆分策略", "problem": "长列表不回", "solution": "A" * 300, "updatedAt": "2026-11-30T00:00:00Z"},
+            ],
+        }
+        (dsh_repo / ".dsh-project-memory" / "insights.json").write_text(json.dumps(insights, ensure_ascii=False), encoding="utf-8")
+
+        rc, data = self._run_json(["inspect-dsh-memory", "--root", str(dsh_repo), "--max-chars", "100"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(data["found"])
+        self.assertEqual(data["matched_count"], 2)
+        self.assertEqual([x["id"] for x in data["items"]], ["4", "3"])
+        self.assertLessEqual(len(data["items"][0]["digest"]), 100)
+        self.assertTrue(data["items"][0]["digest"].endswith("..."))
+        self.assertEqual(data["items"][0]["repo_overlap_hint"], "candidate_for_promotion")
+        self.assertEqual(data["items"][1]["repo_overlap_hint"], "likely_covered")
 
     def test_verify_gates_l1_and_l2(self) -> None:
         gates = {
@@ -139,10 +287,20 @@ class TestKnowledgeGuard(unittest.TestCase):
             "Official source: https://www.gesetze-im-internet.de/uwg_2004/__7.html\n",
             encoding="utf-8",
         )
-        rc_ok, d_ok = self._run_json(["check-anchors", "--path", str(notes)])
+        rc_ok, d_ok = self._run_json(["check-anchors", "--path", str(notes), "--today", "2026-11-30"])
         self.assertEqual(rc_ok, 0)
         self.assertEqual(d_ok["video_anchors"], 1)
         self.assertEqual(d_ok["text_anchors"], 1)
+        self.assertEqual(len(d_ok["warnings"]), 0)
+
+        old_md = self.tmp / "aged"
+        old_md.mkdir()
+        (old_md / "old.md").write_text("Rule `[TEXT UWG-7 § 7 @ 2025-01-01]`.\n", encoding="utf-8")
+        rc_age, d_age = self._run_json([
+            "check-anchors", "--path", str(old_md), "--stale-days", "180", "--today", "2026-11-30",
+        ])
+        self.assertEqual(rc_age, 0)
+        self.assertEqual({w["code"] for w in d_age["warnings"]}, {"ANCHOR_AGE_REVIEW"})
 
         bad_md = notes / "bad.md"
         leaked_path = "C:" + "\\Users\\" + "alice" + "\\secret.txt"

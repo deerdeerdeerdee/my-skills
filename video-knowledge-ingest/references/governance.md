@@ -1,42 +1,35 @@
-# 持续治理与防膨胀原则（Governance）
+# 持续治理、退役删除与上下文防膨胀
 
-仓库随学习深入而增长时，既需要 **Agent 主导文档聚合、重构与删旧**，也需要轻量脚本在关键底线上把关。
+知识工程跑久了最怕三件事：**找不着、删不掉、越积越重把 Agent 搞笨**。靠以下四项机制保持全库轻量与高信噪比。
 
-## 1. 仓库感知与文档治理（Agent 智能主导）
+## 1. 仓库感知写作与“1 跳可达”检查
 
-- **融入优先于新建**：先看仓库现有导航（`README.md`、`AGENTS.md`）与主题目录。已有对应文件时直接补充并标注锚点；确实出现全新且持续增长的主题时，再由 Agent 自然演进出新目录与索引。
-- **合并与冲突并存**：同类规则合并表达，写清各自生效条件；遇到互相对立的新结论或实证数据，严禁静默覆盖旧内容，应并排保留并注明 `disputed_with` 与来源/年份。
-- **状态识别**：对平台界面变动、费用阈值等强时效内容标明 `stale` 警示或待复验日期；长期不再命中且无保留价值的内容归档或退场，保持导航清爽。
+- **文风跟随目标仓**：禁把 `4+1`、`Delta`、`A/B/C 类`、`原位更新` 这类内部方法论黑话写进业务仓库。一律用短句、大白话写清具体动作，句末挂简洁出处锚点。
+- **1 跳可达**：每次把新知识写入某篇子文档或技能后，从仓库根目录 `AGENTS.md`（或主 `README.md` 任务路由表 / 现有项目技能）出发检查一次：**顺着主入口 1 跳内能不能点到它？** 否则就在对应入口补一行直链。
 
-## 2. 轻量底线扫描（`check-anchors`）
+## 2. 四层退役与删除机制（新陈代谢，防止废话堆积）
 
-在任何仓库目录随时运行，**不强求必须有 `索引.md` 或特定目录名**：
-
-```bash
-# 任意知识目录或单文件：检查重定向链、规范 [TEXT ...] 日期格式、本机路径/密钥泄漏
-uv run <技能目录>/scripts/knowledge_guard.py check-anchors --path <目标目录或文件>
-
-# 可选：若某些成熟专题维护了结构化 索引.md，可显式加 --check-index 核对双向覆盖与 100 行体量上限
-uv run <技能目录>/scripts/knowledge_guard.py check-anchors --path <专题目录> --check-index <专题目录>/索引.md
-```
+| 层级 | 清理 / 退役触发条件 | 操作方式 |
+|---|---|---|
+| **1. 本机视频缓存（`~/.video2agent`）** | 磁盘占用偏高或已提取完文字、暂不需保留原视频 | 先看统计 `video2agent stats --json`，日常清媒体保留文字索引用 `video2agent gc --sources --older-than-days 30 --max-gb 10 --json`；连索引一起彻底删除用 `video2agent gc --purge ...` |
+| **2. 已筛账本（`.agents/.video-triage-ledger.json`）** | 早期跳过的日常水片记录超过 1 年无用 | `uv run <技能目录>/scripts/knowledge_guard.py triage-ledger --root . --action prune --older-than-days 365` |
+| **3. 业务文档、来源记录与过期锚点** | 旧规律被后续实战推翻或已被新版取代 | **废止即删**：直接从现行工作流与索引里删除或覆盖失效内容（Git 历史天然保留旧版，不要在现行正文里同时保留一堆废话误导大模型）；整块过时探索可整体移入仓库历史归档目录并摘掉主路由。定期用 `check-anchors --stale-days 180` 扫出超半年未复核的文本锚点决定刷新还是删除 |
+| **4. 失效项目技能** | 某项目级 Skill 长期不用或流程已并入主技能 | 从根目录 `.agents/skills/` 与 `.gitignore` 白名单中移除 |
 
 ## 3. 执行回流护栏（`check-feedback`）
 
-真实业务效果回流必须经由 `check-feedback` 挡住“小样本急躁改库”：
-
-- **强制门槛**：必须提供明确分母 `sample-size > 0` 与足够长的观察窗（`window-days >= 14`），未达标直接拒收（退出码 `1`）。
-- **单批不证伪**：单批负反馈（`weak_counter`）只记录观察与降级警示，**禁止立刻改写原规则正文**；若存在未控制混杂变量，应记为 `inconclusive`。
-- **连续两批触发修订**：传入 `--log-file <回流记录.md>` 时，脚本自动统计同一条规则的历史反例批数，只有同方向 `weak_counter` 累计 **`>= 2` 批** 才返回 `revision_eligible: true`，提示 Agent 拆分条件边界或重构条目。
+真实业务反馈必须通过回流守门防止小样本误杀好规则：
+- 分母 `sample-size > 0` 且观察窗 `window-days >= 14`（否则拒收退出 1）；
+- 单批不佳只作警示不立刻推翻；同方向反例累计 **`>= 2` 批**才允许提出修订或发决策卡重选：
 
 ```bash
 uv run <技能目录>/scripts/knowledge_guard.py check-feedback \
-  --assertion <条目或规则名> --market <市场> --stage <环节> \
-  --batch <批次> --groups "<对照组>" --sample-size 20 --window-days 14 \
+  --assertion "<规则>" --market <市场> --stage <环节> \
+  --batch <批次> --groups "<对比组>" --sample-size 20 --window-days 14 \
   --result "<指标结果>" --verdict weak_counter --log-file <回流记录.md>
 ```
 
-## 4. 上下文预算与防注意力退化守则
+## 4. 跨 Agent 记忆桥接与上下文预算守则
 
-- **学习会话与重执行会话隔离**：批量拉取长视频字幕/OCR 极易吃满上下文，提炼落盘完成后**新开会话或运行 `/compact`**，不要带着几万字原始转写直接去写业务代码或发客户开发信。
-- **路由优先、按需深读**：执行任务时先读精简 `索引.md`（≤100 行）或 `README.md`，只按命中场景加载对应章节，禁止一次把整套研究目录全读进上下文。
-- **薄壳与控制数量**：`SKILL.md` 保持精简，具体 CLI 参数靠 `--help` 按需取用；合并优先于乱建新 Skill，避免常驻 `description` 清单膨胀稀释模型注意力。
+- **DSH 记忆按需抽取**：严禁读取 `.dsh-project-memory/shards/`、`.jsonl` 或 `vectors.json`。需跨端同步时只运行 `uv run <技能目录>/scripts/knowledge_guard.py inspect-dsh-memory --root .`，把筛选出的 `candidate_for_promotion` 写入仓库明文文档 / `.agents/skills/` / `AGENTS.md`。
+- **学、做分离**：批量读长视频转写非常吃上下文，提炼落盘完**必须新开会话或执行 `/compact`**，再在新上下文里做代码开发或外贸发信。

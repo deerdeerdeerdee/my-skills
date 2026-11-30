@@ -47,6 +47,8 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 | | `video2agent map <video_id> --json` | `--types`, `--start`, `--end`, `--limit` | Visual segment map |
 | | `video2agent candidates <video_id> --json` | `--query`, `--limit`, `--images` | Candidate shots for a query |
 | | `video2agent perceive <video_id> --brief --json` | `--start`, `--end`, `--fps` | Motion/cut/change numeric map (>10m requires window) |
+| **Cache & Cleanup** | `video2agent stats --json` | — | Inspect local `~/.video2agent` storage usage and counts |
+| | `video2agent gc --json` | `--sources --older-than-days 30 --max-gb 10`, `--purge`, `--dry-run` | Free cached video media (keeping index) or `--purge` retired records completely |
 
 ## Operating Rules
 
@@ -58,4 +60,4 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 4. **Read frames visually when needed**: Use `frames <id> --at <t> --out <scratch_path>` (or `--sheet`) and view the exported image with `read_file` if OCR confidence is low (`OCR_LOW_CONFIDENCE`).
 5. **Respect ASR noise**: Preserve raw ASR quotes in evidence notes and normalize proper nouns/brand names separately so speech errors and ASR mishearings stay distinguishable.
 6. **Never fabricate on error**: If any command outputs `{"ok": false, "error": ...}` or fails login/anti-bot checks, report the exact `code`, `message`, and `remedy` and stop. Never bypass login/CAPTCHA gates.
-7. **Knowledge distillation handoff**: When the user asks to retain video experience for future agent tasks, combine with `video-knowledge-ingest` (Agent semantic triage over metadata → `ingest` → cross-calibrate primary text → organic repo placement → `uv run ... knowledge_guard.py` guardrails).
+7. **Knowledge distillation handoff**: When the user asks to retain video experience for future agent tasks, combine with `video-knowledge-ingest` (filter via `triage-ledger` → `ingest` → verify primary texts → write in repo's plain language & update execution skills → `uv run ... knowledge_guard.py` + native repo checks).
