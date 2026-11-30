@@ -27,28 +27,40 @@ Install missing system components per OS (never into bare system Python):
 Optional offline/login steps (never bypass CAPTCHA/login checks):
 - `video2agent models download --model small` · `video2agent biliauth` · `video2agent douyin login`
 
-## 2. Install & One-Step Setup Into a Target Repository
+## 2. First-Time Install Into a Target Repository (Run Inside Target Root)
 
-**Default (project-level install with `--copy` — avoids Windows symlink issues and leaves software repos untouched)**:
-
-```bash
-npx skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y
-```
-
-> **Windows / Multi-Agent Pitfall Guardrails**:
-> - Always include `--copy` on Windows (prevents symlink permission issues across agents).
-> - If `npx skills add` only populates `.claude/skills/` instead of `.agents/skills/`, `setup-repo` automatically copies those skills into `.agents/skills/` and appends `skills-lock.json` to `.gitignore`.
-> - Global `-g` remains strictly optional for users who use video learning in almost every repo.
-
-Then run the idempotent repo wiring command (auto-detects Chinese vs English `AGENTS.md`, heals `.claude -> .agents/skills/`, updates `.gitignore` + `skills-lock.json`, detects native repo check scripts, never creates blank folders, and checks `doctor`):
+**Default (project-level install with `--copy` — avoids Windows symlink issues and leaves dev repos untouched)**:
 
 ```bash
-uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-repo --root .
-# Optional: add --with-commands to copy bundled shortcuts (commands/*.md) into project .claude/commands/
+cd <target-repo>
+npx skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -a antigravity claude-code --copy -y
 ```
 
-## 3. Keep `my-skills` Clean & CLI Graduation Path
+> - Always include `--copy` on Windows; `-g` global install is strictly optional.
+> - If `.claude/skills/` exists without `.agents/skills/`, `setup-repo` copies it across and ignores `skills-lock.json`.
 
-- Maintain only cross-repo generic skills in `my-skills` (`video2agent-cli`, `video-knowledge-ingest`, `knowledge-kit-bootstrap`). Never commit domain notes, `.video2agent/`, cookies, `.dsh-project-memory/`, or local machine paths.
+`setup-repo` is a **script subcommand bundled in `video-knowledge-ingest`**, run from `<target-repo>` (or ask an Agent *"用 `knowledge-kit-bootstrap` 初始化当前仓库"* / run `/knowledge-setup`):
+
+```bash
+uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-repo --root . --with-commands
+```
+
+## 3. Iterate & Upgrade Existing Repositories (Zero Business Pollution)
+
+1. **Three-tier workflow**: Prototype in sandbox (`agent_daily_chat`) -> publish generic updates to `deerdeerdeerdee/my-skills` -> pull into business repos (`foreign-trade`, etc.). Never edit generic skills directly in a business repo.
+2. **Routine skill/guardrail upgrade** (95% of updates; zero Git diff in business repos):
+   ```bash
+   npx --yes skills update video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -p -y
+   # Or re-run `npx --yes skills add ... --copy -y` to force-refresh both .agents/ and .claude/
+   ```
+3. **Entry-rule or slash-command template upgrade**:
+   ```bash
+   uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-repo --root . --with-commands --upgrade
+   ```
+   *(If `video2agent-cli/SKILL.md` changed, refresh any global IDE plugin copy separately.)*
+
+## 4. Keep `my-skills` Clean & CLI Graduation Path
+
+- Maintain only cross-repo generic skills in `my-skills`. Never commit domain notes, `.video2agent/`, cookies, `.dsh-project-memory/`, or local paths.
 - Before pushing: run `uv run video-knowledge-ingest/scripts/test_knowledge_guard.py -v` and `check-skill` (`ERROR=0`).
-- **CLI graduation**: `knowledge_guard.py` is currently a PEP 723 single-file script. When subcommands grow, add `pyproject.toml` (`[project.scripts]`) for `uv tool install` / `uvx` without changing CLI flags or `SKILL.md` thin shells.
+- **CLI graduation**: When `knowledge_guard.py` subcommands grow, wrap them with `pyproject.toml` (`[project.scripts]`) for `uv tool install` / `uvx` without changing CLI flags or `SKILL.md`.

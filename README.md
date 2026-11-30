@@ -27,11 +27,12 @@ Example (install into current project):
 npx skills add deerdeerdeerdee/my-skills@layered-documentation-governance
 ```
 
-Install the Video & Text Knowledge Engineering toolkit into a target repo (one command; `--copy` prevents Windows symlink issues, `-g` optional):
+Install the Video & Text Knowledge Engineering toolkit into a target repo root (`--copy` prevents Windows symlink issues, `-g` optional):
 
 ```bash
-npx skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y
-uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-repo --root .
+cd <target-repo>
+npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -a antigravity claude-code --copy -y
+uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-repo --root . --with-commands
 ```
 
 ### Local browser setup
@@ -45,13 +46,26 @@ git clone https://github.com/deerdeerdeerdee/my-skills.git
 cp -r my-skills/<skill-name> ~/.claude/skills/
 ```
 
-## Maintenance
+## Iterating & Upgrading Installed Repositories
 
-Keep one directory per skill. Each `SKILL.md` owns agent instructions; references and scripts live alongside it. Update the root index when adding or renaming a skill.
+Keep generic capabilities decoupled from business workspaces using a three-tier loop:
 
-For skill updates, edit this repository and synchronize the installed skill instructions. Never copy profiles, credentials, machine configuration, logs, backups or runtime state into Git. Each computer maintains its own login data.
+1. **Prototype & verify** new workflows in your sandbox repo (`agent_daily_chat`), never inside a production business repo (`foreign-trade`, etc.).
+2. **Publish generic updates here** (`my-skills`), run `uv run video-knowledge-ingest/scripts/test_knowledge_guard.py -v` and `check-skill`, then push to GitHub.
+3. **Sync into target repositories** (from each target repo root):
+   - **New repository (0 -> 1)**: Run the `npx skills add ... --copy -y` + `setup-repo --root . --with-commands` snippet above.
+   - **Already-onboarded repository — routine skill/guardrail update** (zero Git diff in the business repo):
+     ```bash
+     npx --yes skills update video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -p -y
+     ```
+     *(Re-run `npx --yes skills add ... --copy -y` if you also want to force-refresh `.claude/skills/` copies.)*
+   - **Already-onboarded repository — entry rules or `.claude/commands/` update**:
+     ```bash
+     uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-repo --root . --with-commands --upgrade
+     ```
+   - **Global plugin note**: If `video2agent-cli/SKILL.md` changed, sync any machine-global IDE plugin copy (such as `~/.gemini/config/plugins/video2agent/`).
 
-Validate skill metadata after changes. Browser commands and feature documentation come from the installed upstream CLI.
+Keep one directory per skill and update the index above when adding or renaming skills. Never commit profiles, credentials, machine configuration, logs, backups, or runtime state into Git.
 
 ## Contributing
 

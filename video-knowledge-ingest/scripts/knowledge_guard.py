@@ -353,19 +353,31 @@ def _detect_native_checks(root: Path) -> list[str]:
     return detected
 
 
-def _wire_instruction_file(path: Path, rules_block: str, dry_run: bool) -> str:
+def _wire_instruction_file(path: Path, rules_block: str, dry_run: bool, upgrade: bool = False) -> str:
     if path.is_file():
         text = _read_utf8(path)
-        if (
-            "knowledge_guard.py" in text
-            or re.search(
-                r"^## (?:\d+\.\s+)?(?:Video & Primary-Text Knowledge Pipeline|视频与文档学习规则)\b",
-                text,
-                re.MULTILINE,
+        sec_re = re.compile(
+            r"^(## (?:(\d+)\.\s+)?(?:Video & Primary-Text Knowledge Pipeline|视频与文档学习规则)\b.*?)(?=^## |\Z)",
+            re.MULTILINE | re.DOTALL,
+        )
+        m = sec_re.search(text)
+        if m or "knowledge_guard.py" in text:
+            if not upgrade or not m:
+                return "already_wired"
+            existing_num = m.group(2)
+            upgraded_block = (
+                re.sub(r"^## ", f"## {existing_num}. ", rules_block.strip(), count=1)
+                if existing_num
+                else rules_block.strip()
             )
-        ):
-            return "already_wired"
-        nums = [int(m.group(1)) for m in re.finditer(r"^## (\d+)\.\s+", text, re.MULTILINE)]
+            tail_ws = "\n\n" if m.end() < len(text) else "\n"
+            candidate = text[: m.start()] + upgraded_block + tail_ws + text[m.end() :]
+            if candidate.rstrip() == text.rstrip():
+                return "already_wired"
+            if not dry_run:
+                path.write_text(candidate.rstrip() + "\n", encoding="utf-8")
+            return "upgraded"
+        nums = [int(match.group(1)) for match in re.finditer(r"^## (\d+)\.\s+", text, re.MULTILINE)]
         effective_block = (
             re.sub(r"^## ", f"## {max(nums) + 1}. ", rules_block, count=1) if nums else rules_block
         )
@@ -436,7 +448,7 @@ def cmd_setup_repo(args: argparse.Namespace) -> int:
     changes["language"] = lang
     agents_md = root / "AGENTS.md"
     orig_agents = _read_utf8(agents_md) if agents_md.is_file() else None
-    changes["AGENTS.md"] = _wire_instruction_file(agents_md, rules_block, args.dry_run)
+    changes["AGENTS.md"] = _wire_instruction_file(agents_md, rules_block, args.dry_run, upgrade=args.upgrade)
     claude_md = root / "CLAUDE.md"
     if claude_md.is_file():
         claude_txt = _read_utf8(claude_md)
@@ -448,7 +460,7 @@ def cmd_setup_repo(args: argparse.Namespace) -> int:
         ):
             changes["CLAUDE.md"] = "delegates_to_AGENTS.md"
         else:
-            changes["CLAUDE.md"] = _wire_instruction_file(claude_md, rules_block, args.dry_run)
+            changes["CLAUDE.md"] = _wire_instruction_file(claude_md, rules_block, args.dry_run, upgrade=args.upgrade)
     changes[".gitignore"] = _wire_gitignore(root / ".gitignore", args.dry_run)
     healed = _heal_claude_skills(root, args.dry_run)
     if healed:
@@ -472,6 +484,7 @@ def cmd_setup_repo(args: argparse.Namespace) -> int:
             cmd_dst = root / ".claude" / "commands"
             copied: list[str] = []
             current: list[str] = []
+            upgraded_cmds: list[str] = []
             skipped: list[str] = []
             if not args.dry_run:
                 cmd_dst.mkdir(parents=True, exist_ok=True)
@@ -481,6 +494,10 @@ def cmd_setup_repo(args: argparse.Namespace) -> int:
                 if target_file.is_file():
                     if _read_utf8(target_file) == src_txt:
                         current.append(md.name)
+                    elif args.upgrade:
+                        if not args.dry_run:
+                            target_file.write_text(src_txt, encoding="utf-8")
+                        upgraded_cmds.append(md.name)
                     else:
                         skipped.append(md.name)
                 else:
@@ -490,6 +507,7 @@ def cmd_setup_repo(args: argparse.Namespace) -> int:
             changes["commands"] = {
                 "target": ".claude/commands",
                 "copied": copied,
+                "upgraded": upgraded_cmds,
                 "already_current": current,
                 "skipped_customized": skipped,
             }
@@ -524,7 +542,7 @@ def cmd_setup_repo(args: argparse.Namespace) -> int:
             lines.append(f"  commands: MISSING source ({cmd_info.get('source')})")
         else:
             lines.append(
-                f"  commands (.claude/commands): copied={cmd_info['copied']} | current={cmd_info['already_current']} | skipped={cmd_info['skipped_customized']}"
+                f"  commands (.claude/commands): copied={cmd_info['copied']} | upgraded={cmd_info['upgraded']} | current={cmd_info['already_current']} | skipped={cmd_info['skipped_customized']}"
             )
     if doctor_payload is not None:
         lines.append(f"  doctor: python={doctor_payload['python']} | video2agent_ok={doctor_payload['ok']}")
@@ -1320,6 +1338,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("--root", default=".", help="Target repository root directory (default: .)")
     p_set.add_argument("--with-commands", action="store_true", help="Copy bundled thin slash commands into .claude/commands/")
     p_set.add_argument("--commands-src", help="Optional custom source folder for command .md files")
+    p_set.add_argument("--upgrade", action="store_true", help="Refresh existing wired rules block and bundled .claude/commands/*.md in place")
     p_set.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
     p_set.add_argument("--skip-doctor", action="store_true", help="Skip host doctor check during setup")
     p_set.add_argument("--json", action="store_true", help="Emit JSON output")

@@ -122,6 +122,45 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertEqual(d_2["changes"]["AGENTS.md"], "already_wired")
         self.assertEqual(d_2["changes"]["CLAUDE.md"], "delegates_to_AGENTS.md")
 
+    def test_setup_repo_upgrade_flag(self) -> None:
+        repo = self.tmp / "upgrade_repo"
+        repo.mkdir()
+        (repo / "AGENTS.md").write_text(
+            "# 协作规范\n\n## 1. 现有规则\n\n- 保持短句。\n\n## 2. 视频与文档学习规则\n\n- 旧版本规则。\n",
+            encoding="utf-8",
+        )
+        cmd_dir = repo / ".claude" / "commands"
+        cmd_dir.mkdir(parents=True)
+        (cmd_dir / "learn-video.md").write_text("---\ndescription: outdated\n---\nold body\n", encoding="utf-8")
+        cmd_src = Path(__file__).resolve().parents[2] / "knowledge-kit-bootstrap" / "commands"
+
+        rc_no_upg, d_no_upg = self._run_json([
+            "setup-repo", "--root", str(repo), "--with-commands", "--commands-src", str(cmd_src), "--skip-doctor",
+        ])
+        self.assertEqual(rc_no_upg, 0)
+        self.assertEqual(d_no_upg["changes"]["AGENTS.md"], "already_wired")
+        self.assertEqual(d_no_upg["changes"]["commands"]["skipped_customized"], ["learn-video.md"])
+
+        rc_upg, d_upg = self._run_json([
+            "setup-repo", "--root", str(repo), "--with-commands", "--commands-src", str(cmd_src), "--upgrade", "--skip-doctor",
+        ])
+        self.assertEqual(rc_upg, 0)
+        self.assertEqual(d_upg["changes"]["AGENTS.md"], "upgraded")
+        self.assertEqual(d_upg["changes"]["commands"]["upgraded"], ["learn-video.md"])
+        agents_txt = (repo / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("## 1. 现有规则", agents_txt)
+        self.assertIn("## 2. 视频与文档学习规则", agents_txt)
+        self.assertIn("inspect-dsh-memory", agents_txt)
+        self.assertNotIn("旧版本规则", agents_txt)
+
+        rc_again, d_again = self._run_json([
+            "setup-repo", "--root", str(repo), "--with-commands", "--commands-src", str(cmd_src), "--upgrade", "--skip-doctor",
+        ])
+        self.assertEqual(rc_again, 0)
+        self.assertEqual(d_again["changes"]["AGENTS.md"], "already_wired")
+        self.assertEqual(d_again["changes"]["commands"]["upgraded"], [])
+        self.assertEqual(len(d_again["changes"]["commands"]["already_current"]), 3)
+
     def test_triage_ledger_lifecycle(self) -> None:
         repo = self.tmp / "ledger_repo"
         repo.mkdir()
