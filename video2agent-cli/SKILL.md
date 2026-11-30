@@ -28,11 +28,11 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 | Stage | Command | Key Flags | Purpose |
 |---|---|---|---|
-| **Discover / Resolve** | `video2agent discover "<query>" --json` | `--platform {auto,all,bilibili,douyin,youtube,youtube_bilibili}`, `--uploader`, `--after`, `--before`, `--limit`, `--no-covers` | Search YouTube/Bilibili/Douyin candidates without downloading |
+| **Discover / Resolve** | `video2agent discover "<query>" --json` | `--platform {auto,all,bilibili,douyin,youtube,youtube_bilibili}`, `--uploader`, `--after`, `--before`, `--limit`, `--cookies`, `--no-covers` | Search YouTube/Bilibili/Douyin candidates without downloading |
 | | `video2agent resolve "<url>" --json` | — | Read video title, cover, duration without downloading |
 | | `video2agent douyin videos --url "<url-or-sec_uid>" --json` | `--tab {works,likes,favorites}`, `--limit` | List creator's Douyin works for pre-ingest triage |
 | | `video2agent account <action> --json` | `status`, `folders`, `favorites`, `history`, `--folder`, `--limit` | Read Bilibili account library |
-| **Ingest (Serial Only)** | `video2agent ingest "<source>" --json` | `--profile {auto,fast,standard,deep,source_only}`, `--language`, `--collection`, `--detach`, `--wait` | Download/index one video at a time (**never run concurrent ingests**) |
+| **Ingest (Serial Only)** | `video2agent ingest "<source>" --json` | `--profile {auto,fast,standard,deep,source_only}`, `--media {auto,lazy,full}`, `--cookies`, `--language`, `--collection`, `--detach`, `--wait` | Download/index one video at a time (**never run concurrent ingests**) |
 | | `video2agent jobs --json` | `--id`, `--wait`, `--wait-for {ready,transcript}` | Check or wait for detached ingest jobs |
 | **Read & Search** | `video2agent list --json` | `--limit` | List already indexed videos in `~/.video2agent` |
 | | `video2agent overview <video_id> --json` | — | Metadata, chapters, segment/OCR counts, capabilities |
