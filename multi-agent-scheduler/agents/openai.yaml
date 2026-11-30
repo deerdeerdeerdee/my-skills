@@ -1,0 +1,3 @@
+interface:
+  display_name: "Multi-Agent Scheduler"
+  short_description: "Repo-hosted UTC/DST cron scheduler with agy->dsh->codex->claude failover"
