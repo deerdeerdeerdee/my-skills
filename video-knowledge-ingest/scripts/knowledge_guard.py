@@ -61,6 +61,7 @@ _KE_HEADING_RE = re.compile(r"^##\s+(KE-[A-Z]+-\d+)\b", re.MULTILINE)
 _KE_ID_RE = re.compile(r"\bKE-[A-Z]+-\d+\b")
 _KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _SELF_REVIEWERS = {"", "self", "drafter", "author", "same-agent", "same_agent", "writer", "auto", "none"}
+_IGNORED_SCAN_DIRS = frozenset({"node_modules", "dist", "build", "releases", "__pycache__", "venv", "target", "vendor", "coverage"})
 
 
 def _read_utf8(path: Path) -> str:
@@ -1307,10 +1308,15 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
     if target.is_file():
         md_files = [target]
     else:
-        md_files = [
-            f for f in sorted(target.rglob("*.md"))
-            if not any(part.startswith(".") for part in f.relative_to(target).parts)
-        ]
+        md_files = []
+        for dirpath, dirnames, filenames in os.walk(target):
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and d not in _IGNORED_SCAN_DIRS
+            )
+            for fn in sorted(filenames):
+                if fn.endswith(".md") and not fn.startswith("."):
+                    md_files.append(Path(dirpath) / fn)
+        md_files.sort()
 
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []

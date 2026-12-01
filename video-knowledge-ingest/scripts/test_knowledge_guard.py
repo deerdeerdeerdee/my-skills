@@ -424,6 +424,23 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertEqual(rc_idx_fail, 1)
         self.assertEqual({e["code"] for e in d_idx_fail["errors"]}, {"UNINDEXED_ASSERTION"})
 
+    def test_check_anchors_skips_dependency_and_build_dirs(self) -> None:
+        repo = self.tmp / "repo_with_deps"
+        repo.mkdir()
+        (repo / "README.md").write_text("# Clean Repo\n", encoding="utf-8")
+        nm_dir = repo / "node_modules" / "pkg"
+        nm_dir.mkdir(parents=True)
+        leaked_posix = "/Users/" + "alice" + "/secret.txt"
+        (nm_dir / "README.md").write_text(f"Leaked path: {leaked_posix}\n", encoding="utf-8")
+        dist_dir = repo / "dist"
+        dist_dir.mkdir()
+        (dist_dir / "README.md").write_text(f"Leaked build path: {leaked_posix}\n", encoding="utf-8")
+
+        rc, data = self._run_json(["check-anchors", "--path", str(repo)])
+        self.assertEqual(rc, 0, msg=f"Unexpected failure: {data}")
+        self.assertEqual(data["files_scanned"], 1)
+        self.assertEqual(data["errors"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
