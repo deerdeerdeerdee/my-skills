@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -186,11 +187,11 @@ class TestMultiAgentScheduler(unittest.TestCase):
             dest = Path(tmp) / "plugin-out"
             res = ctl.export_plugin(dest)
             self.assertTrue(res["ok"])
-            self.assertEqual(res["version"], "1.1.0")
+            self.assertEqual(res["version"], "1.1.1")
             self.assertTrue(res["config_json_untouched"])
             manifest = json.loads((dest / "plugin.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["name"], "multi-agent-scheduler")
-            self.assertEqual(manifest["version"], "1.1.0")
+            self.assertEqual(manifest["version"], "1.1.1")
             self.assertTrue((dest / "rules" / "AGENTS.md").is_file())
             self.assertTrue((dest / "skills" / "multi-agent-scheduler" / "SKILL.md").is_file())
 
@@ -579,6 +580,105 @@ class TestMultiAgentScheduler(unittest.TestCase):
                     ),
                 )
             self.assertTrue(smoke["ok"])
+
+    def test_windows_silent_pythonw_bypasses_cui_shim_and_suppresses_child_windows(self) -> None:
+        def _make_minimal_pe(subsystem: int) -> bytes:
+            buf = bytearray(0x200)
+            buf[0:2] = b"MZ"
+            pe_off = 0x80
+            struct.pack_into("<I", buf, 0x3C, pe_off)
+            buf[pe_off : pe_off + 4] = b"PE\x00\x00"
+            opt_off = pe_off + 24
+            struct.pack_into("<H", buf, opt_off, 0x20B)
+            struct.pack_into("<H", buf, opt_off + 68, subsystem)
+            return bytes(buf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            state = root / "state"
+            fake_venv = root / "ephemeral-venv"
+            fake_base = root / "uv-base"
+            (fake_venv / "Scripts").mkdir(parents=True, exist_ok=True)
+            fake_base.mkdir(parents=True, exist_ok=True)
+            repo.mkdir(parents=True, exist_ok=True)
+
+            fake_py = fake_venv / "Scripts" / "python.exe"
+            fake_py.write_bytes(_make_minimal_pe(3))
+            cui_pyw = fake_venv / "Scripts" / "pythonw.exe"
+            cui_pyw.write_bytes(_make_minimal_pe(3))
+            gui_pyw = fake_base / "pythonw.exe"
+            gui_pyw.write_bytes(_make_minimal_pe(2))
+            (fake_venv / "pyvenv.cfg").write_text(f"home = {fake_base}\n", encoding="utf-8")
+            empty_exe = root / "empty.exe"
+            empty_exe.write_bytes(b"")
+
+            self.assertIs(ctl.is_windows_gui_pe(cui_pyw), False)
+            self.assertIs(ctl.is_windows_gui_pe(gui_pyw), True)
+            self.assertIsNone(ctl.is_windows_gui_pe(empty_exe))
+
+            ctl.init_workspace(repo_root=repo, state_dir=state)
+            seen_schtasks: list[list[str]] = []
+
+            def fake_schtasks(cmd, **_kwargs):
+                seen_schtasks.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, "SUCCESS", "")
+
+            with mock.patch.object(ctl.sys, "executable", str(fake_py)), \
+                 mock.patch.object(ctl.sys, "base_prefix", str(fake_base)), \
+                 mock.patch.object(ctl.sys, "platform", "win32"), \
+                 mock.patch.object(ctl.shutil, "which", return_value=None):
+                resolved = ctl.resolve_windows_pythonw(repo_root=repo)
+                self.assertEqual(Path(resolved), gui_pyw)
+
+                inst = ctl.install_scheduler(
+                    repo_root=repo,
+                    state_dir=state,
+                    interval_minutes=5,
+                    platform="windows",
+                    cmd_runner=fake_schtasks,
+                )
+                self.assertTrue(inst["ok"], inst)
+                self.assertEqual(Path(inst["tick_python"]), gui_pyw)
+                self.assertIs(inst["tick_python_gui"], True)
+                self.assertIn(f'"{gui_pyw}"', seen_schtasks[-1][-1])
+
+                wrapper_txt = (state / "bin" / "tick-hidden.pyw").read_text(encoding="utf-8")
+                self.assertIn("CREATE_NO_WINDOW", wrapper_txt)
+                self.assertIn("STARTF_USESHOWWINDOW", wrapper_txt)
+
+                doc = ctl.build_doctor_report(repo_root=repo, state_dir=state, platform="windows")
+                self.assertEqual(Path(doc["tick_python"]), gui_pyw)
+                self.assertIs(doc["tick_python_gui"], True)
+
+                precheck_calls: list[dict] = []
+
+                def fake_run(cmd, **kwargs):
+                    precheck_calls.append({"cmd": cmd, "kwargs": dict(kwargs)})
+                    return subprocess.CompletedProcess(cmd, 10, "skip", "")
+
+                with mock.patch.object(ctl.subprocess, "run", side_effect=fake_run):
+                    should_run, _ = ctl._run_precheck("echo check", repo)
+                self.assertFalse(should_run)
+                self.assertTrue(int(precheck_calls[0]["kwargs"]["creationflags"]) & 0x08000000)
+
+                spawn_calls: list[dict] = []
+
+                def fake_popen(cmd, **kwargs):
+                    spawn_calls.append({"cmd": list(cmd), "kwargs": dict(kwargs)})
+                    return mock.MagicMock(pid=54321)
+
+                with mock.patch.object(ctl.subprocess, "Popen", side_effect=fake_popen):
+                    pid = ctl._spawn_detached_task(
+                        task_id="job-1",
+                        slot_key="2026-12-01T12:00Z",
+                        repo_root=repo,
+                        state_dir=state,
+                    )
+                self.assertEqual(pid, 54321)
+                p_flags = int(spawn_calls[0]["kwargs"]["creationflags"])
+                self.assertTrue(p_flags & 0x08000000)  # CREATE_NO_WINDOW
+                self.assertFalse(p_flags & 0x00000008)  # DETACHED_PROCESS must not be combined
 
 
 if __name__ == "__main__":

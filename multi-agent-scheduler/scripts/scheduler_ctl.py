@@ -21,6 +21,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -84,6 +85,100 @@ def configure_utf8_stdio() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except OSError:
                 pass
+
+
+def is_windows_gui_pe(exe_path: Path) -> bool | None:
+    """Return True for Windows GUI subsystem (2), False for CUI/other PE, None if unreadable/non-PE."""
+    try:
+        with exe_path.open("rb") as f:
+            dos = f.read(0x40)
+            if len(dos) < 0x40 or dos[:2] != b"MZ":
+                return None
+            pe_off = struct.unpack_from("<I", dos, 0x3C)[0]
+            f.seek(pe_off)
+            pe = f.read(96)
+            if len(pe) < 94 or pe[:4] != b"PE\x00\x00":
+                return None
+            magic = struct.unpack_from("<H", pe, 24)[0]
+            if magic not in (0x10B, 0x20B):
+                return None
+            subsystem = struct.unpack_from("<H", pe, 24 + 68)[0]
+            return subsystem == 2
+    except (OSError, struct.error, ValueError):
+        return None
+
+
+def _read_pyvenv_home(venv_dir: Path) -> Path | None:
+    cfg_path = venv_dir / "pyvenv.cfg"
+    if not cfg_path.is_file():
+        return None
+    try:
+        for line in cfg_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            if key.strip().lower() == "home" and val.strip():
+                return Path(val.strip())
+    except OSError:
+        return None
+    return None
+
+
+def resolve_windows_pythonw(repo_root: Path | None = None) -> str:
+    """Resolve a real Windows GUI pythonw.exe, bypassing uv's CUI pythonw.exe shim."""
+    raw_candidates: list[Path] = []
+    if repo_root is not None:
+        repo_venv = repo_root / ".venv"
+        raw_candidates.append(repo_venv / "Scripts" / "pythonw.exe")
+        repo_home = _read_pyvenv_home(repo_venv)
+        if repo_home is not None:
+            raw_candidates.append(repo_home / "pythonw.exe")
+
+    exe_path = Path(sys.executable)
+    raw_candidates.append(exe_path.with_name("pythonw.exe"))
+    exe_home = _read_pyvenv_home(exe_path.parent.parent)
+    if exe_home is not None:
+        raw_candidates.append(exe_home / "pythonw.exe")
+    raw_candidates.append(Path(sys.base_prefix) / "pythonw.exe")
+    which_pyw = shutil.which("pythonw")
+    if which_pyw:
+        raw_candidates.append(Path(which_pyw))
+
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    for cand in raw_candidates:
+        key = os.path.normcase(str(cand))
+        if key not in seen:
+            seen.add(key)
+            candidates.append(cand)
+
+    for cand in candidates:
+        if cand.is_file() and is_windows_gui_pe(cand) is True:
+            return str(cand)
+    for cand in candidates:
+        if cand.is_file() and is_windows_gui_pe(cand) is None:
+            return str(cand)
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return sys.executable
+
+
+def windows_no_window_kwargs(enabled: bool = True, *, new_process_group: bool = False) -> dict[str, Any]:
+    """Return subprocess kwargs that suppress console windows on Windows."""
+    if sys.platform != "win32" or not enabled:
+        return {}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    if new_process_group:
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    kwargs: dict[str, Any] = {"creationflags": flags}
+    startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+    if startupinfo_cls is not None:
+        si = startupinfo_cls()
+        si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+        si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        kwargs["startupinfo"] = si
+    return kwargs
 
 
 def utc_now() -> dt.datetime:
@@ -1335,9 +1430,6 @@ def _parse_runner_output(
 
 
 def _default_subprocess_runner(cmd: list[str], stdin_text: str, cwd: Path, timeout_s: int) -> subprocess.CompletedProcess[str]:
-    kwargs: dict[str, Any] = {}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     return subprocess.run(
         cmd,
         input=stdin_text,
@@ -1347,14 +1439,25 @@ def _default_subprocess_runner(cmd: list[str], stdin_text: str, cwd: Path, timeo
         encoding="utf-8",
         errors="replace",
         timeout=max(30, timeout_s),
-        **kwargs,
+        **windows_no_window_kwargs(True),
     )
 
 
 def _run_precheck(cmd_str: str, cwd: Path) -> tuple[bool, str]:
     if not cmd_str:
         return True, ""
-    proc = subprocess.run(cmd_str, shell=True, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    proc = subprocess.run(
+        cmd_str,
+        shell=True,
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        **windows_no_window_kwargs(True),
+    )
     if proc.returncode == 10:
         return False, (proc.stdout or proc.stderr or "precheck returned exit 10 (skip)").strip()
     out = (proc.stdout or "").strip()
@@ -1708,7 +1811,7 @@ def _spawn_detached_task(*, task_id: str, slot_key: str, repo_root: Path, state_
         "close_fds": True,
     }
     if sys.platform == "win32":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        kwargs.update(windows_no_window_kwargs(True, new_process_group=True))
     else:
         kwargs["start_new_session"] = True
     proc = subprocess.Popen(cmd, **kwargs)
@@ -1787,10 +1890,15 @@ def _repo_slug(repo_root: Path) -> str:
 
 
 def _default_cmd_runner(cmd: list[str], *, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
-    kwargs: dict[str, Any] = {}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, encoding="utf-8", errors="replace", **kwargs)
+    return subprocess.run(
+        cmd,
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **windows_no_window_kwargs(True),
+    )
 
 
 def _target_platform(platform: str) -> str:
@@ -1819,9 +1927,12 @@ def install_scheduler(
     runner = cmd_runner or _default_cmd_runner
     launcher_py = Path(__file__).resolve()
 
+    tick_python = ""
     if plat == "windows":
         task_name = rf"\AgentScheduler\{slug}"
         pyw = state_dir / "bin" / "tick-hidden.pyw"
+        exe = resolve_windows_pythonw(repo_root=repo_root)
+        tick_python = exe
         if not dry_run:
             pyw.parent.mkdir(parents=True, exist_ok=True)
             pyw.write_text(
@@ -1831,13 +1942,18 @@ def install_scheduler(
                 f"sdir = pathlib.Path({str(state_dir.resolve())!r})\n"
                 "uv_bin = shutil.which('uv')\n"
                 "base = [uv_bin, 'run', str(ctl)] if uv_bin else [sys.executable, str(ctl)]\n"
-                "subprocess.run([*base, '--root', str(repo), '--state-dir', str(sdir), 'tick', '--async'], "
-                "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), stdin=subprocess.DEVNULL)\n",
+                "kwargs = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL}\n"
+                "if sys.platform == 'win32':\n"
+                "    kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)\n"
+                "    si_cls = getattr(subprocess, 'STARTUPINFO', None)\n"
+                "    if si_cls is not None:\n"
+                "        si = si_cls()\n"
+                "        si.dwFlags |= getattr(subprocess, 'STARTF_USESHOWWINDOW', 1)\n"
+                "        si.wShowWindow = getattr(subprocess, 'SW_HIDE', 0)\n"
+                "        kwargs['startupinfo'] = si\n"
+                "subprocess.run([*base, '--root', str(repo), '--state-dir', str(sdir), 'tick', '--async'], **kwargs)\n",
                 encoding="utf-8",
             )
-            exe = str(Path(sys.executable).with_name("pythonw.exe"))
-            if not Path(exe).is_file():
-                exe = sys.executable
             proc = runner(["schtasks", "/Create", "/F", "/SC", "MINUTE", "/MO", str(interval_minutes), "/TN", task_name, "/TR", f'"{exe}" "{pyw}"'])
             if proc.returncode != 0:
                 return {"ok": False, "platform": plat, "identifier": task_name, "error": proc.stderr or proc.stdout}
@@ -1877,8 +1993,14 @@ def install_scheduler(
         cfg["scheduler_installed"] = True
         cfg["scheduler_platform"] = plat
         cfg["scheduler_id"] = task_name
+        if tick_python:
+            cfg["scheduler_python"] = tick_python
         _write_json_atomic(state_dir / "config.json", cfg)
-    return {"ok": True, "dry_run": dry_run, "platform": plat, "identifier": task_name, "interval_minutes": interval_minutes}
+    res: dict[str, Any] = {"ok": True, "dry_run": dry_run, "platform": plat, "identifier": task_name, "interval_minutes": interval_minutes}
+    if plat == "windows":
+        res["tick_python"] = tick_python
+        res["tick_python_gui"] = is_windows_gui_pe(Path(tick_python)) if tick_python else None
+    return res
 
 
 def uninstall_scheduler(
@@ -1991,11 +2113,12 @@ def build_doctor_report(
         with _open_db(state_dir) as conn:
             open_reviews = int(conn.execute("SELECT COUNT(*) FROM review_items WHERE status = 'open'").fetchone()[0])
 
-    return {
+    plat = _target_platform(platform)
+    rep: dict[str, Any] = {
         "ok": True,
         "utc": to_utc_iso(ref),
         "operator_time": format_operator_time(ref, op_tz),
-        "platform": _target_platform(platform),
+        "platform": plat,
         "scheduler_installed": bool(cfg.get("scheduler_installed")),
         "paused_all": bool(cfg.get("paused_all")),
         "active_tasks": len(reg.get("automations", [])),
@@ -2003,6 +2126,12 @@ def build_doctor_report(
         "open_review_items": open_reviews,
         "runners": runners,
     }
+    if plat == "windows":
+        saved_py = str(cfg.get("scheduler_python") or "").strip()
+        tick_py = saved_py if (saved_py and Path(saved_py).is_file()) else resolve_windows_pythonw(repo_root=repo_root)
+        rep["tick_python"] = tick_py
+        rep["tick_python_gui"] = is_windows_gui_pe(Path(tick_py))
+    return rep
 
 
 def parse_dsh_routes_spec(
@@ -2113,7 +2242,7 @@ def export_plugin(dest: Path, *, overwrite: bool = False) -> dict[str, Any]:
     target.mkdir(parents=True, exist_ok=True)
     manifest = {
         "name": "multi-agent-scheduler",
-        "version": "1.1.0",
+        "version": "1.1.1",
         "description": "Repo-hosted deterministic cron scheduler, per-runner model/effort profiles, dynamic dsh routing, and headless multi-agent failover.",
         "skills": ["skills/multi-agent-scheduler"],
         "rules": ["rules/AGENTS.md"],
@@ -2131,7 +2260,7 @@ def export_plugin(dest: Path, *, overwrite: bool = False) -> dict[str, Any]:
     if skill_dest.exists() and overwrite:
         shutil.rmtree(skill_dest)
     shutil.copytree(SKILL_ROOT, skill_dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".venv"))
-    return {"ok": True, "plugin_dir": str(target), "version": "1.1.0", "config_json_untouched": True}
+    return {"ok": True, "plugin_dir": str(target), "version": "1.1.1", "config_json_untouched": True}
 
 
 def main() -> int:
@@ -2268,7 +2397,8 @@ def main() -> int:
     sdir = state_dir_for(repo_root, args.state_dir or None)
 
     def _emit(payload: dict[str, Any]) -> int:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        if sys.stdout is not None:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if payload.get("ok", True) else 1
 
     if cmd == "init":

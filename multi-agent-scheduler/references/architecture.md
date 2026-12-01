@@ -45,7 +45,7 @@ Every prompt runs with an injected UTC + operator-TZ header instructing the head
 
 ## 5. OS Tick & Host Migration
 
-- **Windows**: `schtasks /Create /F /SC MINUTE /MO <N> /TN \AgentScheduler\<repo-slug>` launching `pythonw.exe` silently (`CREATE_NO_WINDOW`) to run `tick --async` (preferring `uv run` when available).
+- **Windows**: `schtasks /Create /F /SC MINUTE /MO <N> /TN \AgentScheduler\<repo-slug>` resolves a verified GUI PE (`Subsystem=2`) `pythonw.exe` (bypassing `uv` CUI shims) and applies `CREATE_NO_WINDOW` + `SW_HIDE` across the hidden tick wrapper (`tick-hidden.pyw`), detached async workers, `--precheck-cmd` checks, and headless runner subprocesses.
 - **Linux**: User `crontab` entry marked `# AGENT_SCHEDULER_<repo-slug>` running `tick --async`.
 - **macOS**: User `~/Library/LaunchAgents/io.agent-scheduler.<repo-slug>.plist` loaded via `launchctl` running `tick --async`.
 - **Clean retirement & migration**: `retire <id>` moves a task to `retired_automations` while keeping historical `slot_leases` rows; `uninstall` removes the OS tick with zero-residual check; `decommission` creates a portable `.zip` state archive and prints `.env` key names (never secret values) before uninstalling.
