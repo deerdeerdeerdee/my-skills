@@ -11,11 +11,11 @@ Operate the local `video2agent` (`v2a`) Python CLI directly with `--json` via sh
 
 `video2agent` is an Apache-2.0 Python CLI (`Harm0ny-AI/Video2Agent`, `v0.4.0+`). Install or upgrade official releases on **Windows / macOS / Linux**:
 
-- **Install FFmpeg + CLI**: install FFmpeg (`winget install Gyan.FFmpeg` / `brew install ffmpeg` / `sudo apt install -y ffmpeg`), then `uv tool install "video2agent[asr,ocr,browser]"`
-- **Sync upstream updates**: `uv tool upgrade video2agent` (or from `main`: `uv tool install --python 3.12 "video2agent[asr,ocr,browser] @ https://github.com/Harm0ny-AI/Video2Agent/archive/refs/heads/main.zip" --force`)
+- **Install FFmpeg + CLI**: install FFmpeg (`winget install Gyan.FFmpeg` / `brew install ffmpeg` / `sudo apt install -y ffmpeg`), then `uv tool install --with "av<17" "video2agent[asr,ocr,browser]"`
+- **Sync upstream updates**: `uv tool upgrade video2agent` (or from `main`: `uv tool install --python 3.12 --with "av<17" "video2agent[asr,ocr,browser] @ https://github.com/Harm0ny-AI/Video2Agent/archive/refs/heads/main.zip" --force`)
 - **Optional / Settings UI**: `video2agent ui --no-open`, `video2agent models download --model small`, `video2agent biliauth`, `video2agent douyin login`
 
-Check readiness anytime with `video2agent doctor --json`.
+Check readiness anytime with `video2agent doctor --json`. If local ASR fallback fails with `E_ASR: Local speech recognition failed.` while PyAV `>=17` is installed, pin `av<17` in the tool venv (`uv pip install --python <v2a-python> "av<17"`).
 
 In Windows PowerShell 5.1, set UTF-8 encoding before capturing or parsing stdout:
 

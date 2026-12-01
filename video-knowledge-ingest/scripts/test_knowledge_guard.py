@@ -441,6 +441,94 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertEqual(data["files_scanned"], 1)
         self.assertEqual(data["errors"], [])
 
+    def test_check_anchors_local_images(self) -> None:
+        topic = self.tmp / "img_topic"
+        assets = topic / "源文档" / "assets" / "BV1demo"
+        assets.mkdir(parents=True)
+        good_img = assets / "01m00s-ok.jpg"
+        good_img.write_bytes(b"\xff\xd8\xff" + b"0" * 1024)
+
+        doc = topic / "源文档" / "BV1demo-demo.md"
+        doc.write_text(
+            "# Demo\n\n"
+            "![ok](assets/BV1demo/01m00s-ok.jpg)\n\n"
+            "Inline example `![ex](assets/<id>/missing.jpg)` should be ignored.\n\n"
+            "```markdown\n"
+            "![fenced](assets/nonexistent.jpg)\n"
+            "```\n",
+            encoding="utf-8",
+        )
+        rc_ok, d_ok = self._run_json(["check-anchors", "--path", str(topic)])
+        self.assertEqual(rc_ok, 0, msg=f"Valid image failed: {d_ok}")
+        self.assertEqual(d_ok["local_images"], 1)
+        self.assertEqual(d_ok["errors"], [])
+        self.assertEqual(d_ok["warnings"], [])
+
+        broken_doc = topic / "源文档" / "broken.md"
+        broken_doc.write_text("![missing](assets/BV1demo/nope.jpg)\n", encoding="utf-8")
+        rc_brk, d_brk = self._run_json(["check-anchors", "--path", str(broken_doc)])
+        self.assertEqual(rc_brk, 1)
+        self.assertEqual({e["code"] for e in d_brk["errors"]}, {"BROKEN_IMAGE_LINK"})
+        broken_doc.unlink()
+
+        abs_doc = topic / "源文档" / "abs.md"
+        abs_doc.write_text(
+            "![fileurl](file:///tmp/demo.jpg)\n![posix](/tmp/demo.jpg)\n",
+            encoding="utf-8",
+        )
+        rc_abs, d_abs = self._run_json(["check-anchors", "--path", str(abs_doc)])
+        self.assertEqual(rc_abs, 1)
+        self.assertEqual({e["code"] for e in d_abs["errors"]}, {"LOCAL_IMAGE_ABSOLUTE_PATH"})
+        abs_doc.unlink()
+
+        large_dir = self.tmp / "large_imgs"
+        large_assets = large_dir / "assets"
+        large_assets.mkdir(parents=True)
+        for i in range(4):
+            (large_assets / f"big_{i}.jpg").write_bytes(b"0" * 600_000)
+        large_doc = large_dir / "heavy.md"
+        large_doc.write_text(
+            "\n".join(f"![b{i}](assets/big_{i}.jpg)" for i in range(4)) + "\n",
+            encoding="utf-8",
+        )
+        rc_warn, d_warn = self._run_json(["check-anchors", "--path", str(large_doc)])
+        self.assertEqual(rc_warn, 0)
+        warn_codes = {w["code"] for w in d_warn["warnings"]}
+        self.assertEqual(warn_codes, {"LARGE_IMAGE_ASSET", "DOC_IMAGE_BUDGET_WARN"})
+
+    def test_v2a_local_asr_compat_probe(self) -> None:
+        from unittest import mock
+
+        fake_report = {
+            "required_ok": True,
+            "checks": [{"name": "faster_whisper", "ok": True}],
+            "python": {"executable": "python-fake"},
+        }
+        with mock.patch.object(
+            kg,
+            "_run_cmd",
+            return_value=(0, json.dumps({"ok": False, "av_version": "19.0.2", "supports_metadata_errors": False}), ""),
+        ):
+            res_bad = kg._check_v2a_local_asr_compat(fake_report)
+        self.assertIsNotNone(res_bad)
+        self.assertFalse(res_bad["ok"])
+        self.assertEqual(res_bad["av_version"], "19.0.2")
+
+        with mock.patch.object(
+            kg,
+            "_run_cmd",
+            return_value=(0, json.dumps({"ok": True, "av_version": "16.1.0", "supports_metadata_errors": True}), ""),
+        ):
+            res_ok = kg._check_v2a_local_asr_compat(fake_report)
+        self.assertIsNotNone(res_ok)
+        self.assertTrue(res_ok["ok"])
+
+    def test_pipeline_rules_include_action_list_and_source_docs(self) -> None:
+        self.assertIn("立即启动项", kg._PIPELINE_RULES_ZH)
+        self.assertIn("源文档/", kg._PIPELINE_RULES_ZH)
+        self.assertNotIn("；", kg._PIPELINE_RULES_ZH)
+        self.assertIn("Immediate Actions vs. Deferred Reserve", kg._PIPELINE_RULES_EN)
+
 
 if __name__ == "__main__":
     unittest.main()

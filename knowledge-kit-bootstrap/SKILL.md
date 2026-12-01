@@ -22,7 +22,9 @@ Install missing system components per OS (never into bare system Python):
 | **uv** | `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 \| iex"` | `curl -LsSf https://astral.sh/uv/install.sh \| sh` | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
 | **Python >=3.12** | `uv python install 3.12` | `uv python install 3.12` | `uv python install 3.12` |
 | **FFmpeg** | `winget install Gyan.FFmpeg` | `brew install ffmpeg` | `sudo apt install -y ffmpeg` |
-| **Video2Agent** | `uv tool install "video2agent[asr,ocr,browser]"` | `uv tool install "video2agent[asr,ocr,browser]"` | `uv tool install "video2agent[asr,ocr,browser]"` |
+| **Video2Agent** | `uv tool install --with "av<17" "video2agent[asr,ocr,browser]"` | `uv tool install --with "av<17" "video2agent[asr,ocr,browser]"` | `uv tool install --with "av<17" "video2agent[asr,ocr,browser]"` |
+
+*(Pinning `av<17` avoids PyAV 17+/19 breaking `faster-whisper`'s `av.open(..., metadata_errors="ignore")` local fallback; repair an existing install via `uv pip install --python <v2a-python> "av<17"`.)*
 
 Optional offline/login steps (never bypass CAPTCHA/login checks):
 - `video2agent models download --model small` · `video2agent biliauth` · `video2agent douyin login`

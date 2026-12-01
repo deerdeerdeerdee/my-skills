@@ -25,6 +25,7 @@ import sys
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 if sys.version_info < (3, 12):
     sys.stderr.write(
@@ -57,6 +58,11 @@ _NATIVE_CHECK_RE = re.compile(r"\b(?:node|python|uv run|npm|pnpm|pytest)\s+[^\n\
 _SOURCE_TOKEN_RE = re.compile(r"(?:BV[0-9A-Za-z]{6,}|(?<!\d)\d{15,22}(?!\d))")
 _STALE_RE = re.compile(r"\bstale\b", re.IGNORECASE)
 _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_FENCED_CODE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_IMAGE_SINGLE_WARN_BYTES = 512_000
+_IMAGE_DOC_WARN_BYTES = 2_097_152
 _KE_HEADING_RE = re.compile(r"^##\s+(KE-[A-Z]+-\d+)\b", re.MULTILINE)
 _KE_ID_RE = re.compile(r"\bKE-[A-Z]+-\d+\b")
 _KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -222,6 +228,45 @@ def cmd_guide(args: argparse.Namespace) -> int:
     return _emit(payload, lines, args.json, 0)
 
 
+def _check_v2a_local_asr_compat(v2a_report: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Detect PyAV >=17 vs faster-whisper metadata_errors incompatibility in video2agent venv."""
+    if not v2a_report:
+        return None
+    checks = {c.get("name"): c for c in (v2a_report.get("checks") or []) if isinstance(c, dict)}
+    if not (checks.get("faster_whisper") or {}).get("ok"):
+        return None
+    v2a_py = ((v2a_report.get("python") or {}).get("executable") or "").strip()
+    if not v2a_py:
+        return None
+    probe = (
+        "import inspect, io, json, av, faster_whisper, faster_whisper.audio\n"
+        "needs_kw = 'metadata_errors' in inspect.getsource(faster_whisper.audio.decode_audio)\n"
+        "supports_kw = True\n"
+        "if needs_kw:\n"
+        "    try:\n"
+        "        with av.open(io.BytesIO(b''), mode='r', metadata_errors='ignore'):\n"
+        "            pass\n"
+        "    except TypeError as exc:\n"
+        "        if 'metadata_errors' in str(exc):\n"
+        "            supports_kw = False\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "print(json.dumps({'ok': (not needs_kw) or supports_kw, "
+        "'av_version': getattr(av, '__version__', '?'), "
+        "'faster_whisper_version': getattr(faster_whisper, '__version__', '?'), "
+        "'supports_metadata_errors': supports_kw}))\n"
+    )
+    rc, out, err = _run_cmd([v2a_py, "-c", probe])
+    if rc == 0 and out:
+        try:
+            data = json.loads(out.splitlines()[-1])
+            data["python"] = v2a_py
+            return data
+        except json.JSONDecodeError:
+            pass
+    return {"ok": True, "skipped": True, "detail": err or f"probe_rc={rc}", "python": v2a_py}
+
+
 def _collect_doctor_status() -> tuple[bool, dict[str, Any], list[str]]:
     os_name = platform.system()
     py_ver = platform.python_version()
@@ -252,7 +297,7 @@ def _collect_doctor_status() -> tuple[bool, dict[str, Any], list[str]]:
     if not uv_bin:
         remedies.append("Install uv: https://docs.astral.sh/uv/getting-started/installation/")
     if not v2a_bin:
-        remedies.append('uv tool install "video2agent[asr,ocr,browser]"')
+        remedies.append('uv tool install --with "av<17" "video2agent[asr,ocr,browser]"')
         remedies.append(ffmpeg_cmd)
     elif v2a_report:
         checks = {c.get("name"): c for c in (v2a_report.get("checks") or []) if isinstance(c, dict)}
@@ -263,7 +308,7 @@ def _collect_doctor_status() -> tuple[bool, dict[str, Any], list[str]]:
             or not (checks.get("rapidocr") or {}).get("ok", True)
             or not (checks.get("browser") or {}).get("ok", True)
         ):
-            remedies.append('uv tool install "video2agent[asr,ocr,browser]" --force')
+            remedies.append('uv tool install --with "av<17" "video2agent[asr,ocr,browser]" --force')
         if not (checks.get("asr_model_cached") or {}).get("ok", True):
             remedies.append("video2agent models download --model small")
         if not (checks.get("bilibili_login") or {}).get("ok", True):
@@ -272,8 +317,13 @@ def _collect_doctor_status() -> tuple[bool, dict[str, Any], list[str]]:
         if not douyin_auth_path.is_file():
             remedies.append("video2agent douyin login  # optional for Douyin profile discovery")
 
+    local_asr_compat = _check_v2a_local_asr_compat(v2a_report)
+    if local_asr_compat and not local_asr_compat.get("ok", True):
+        remedies.append(f'uv pip install --python "{local_asr_compat.get("python", "")}" "av<17"')
+
     v2a_ok = bool(v2a_bin and v2a_report and v2a_report.get("required_ok", False))
-    ok = bool(uv_bin and v2a_ok)
+    compat_ok = True if local_asr_compat is None else bool(local_asr_compat.get("ok", True))
+    ok = bool(uv_bin and v2a_ok and compat_ok)
     payload: dict[str, Any] = {
         "ok": ok,
         "os": os_name,
@@ -282,6 +332,7 @@ def _collect_doctor_status() -> tuple[bool, dict[str, Any], list[str]]:
         "video2agent_cli": v2a_bin,
         "video2agent_doctor": v2a_report,
         "video2agent_error": v2a_err,
+        "local_asr_compat": local_asr_compat,
         "remedies": remedies,
     }
     comp_str = "unavailable"
@@ -291,9 +342,11 @@ def _collect_doctor_status() -> tuple[bool, dict[str, Any], list[str]]:
             for c in v2a_report["checks"]
             if isinstance(c, dict)
         )
+    if local_asr_compat and not local_asr_compat.get("skipped"):
+        comp_str += f" | pyav_compat={'OK' if compat_ok else 'MISMATCH'}(av={local_asr_compat.get('av_version', '?')})"
     lines = [
         f"[doctor] OS={os_name} | Python={py_ver} (>=3.12 OK) | uv={uv_ver or 'MISSING'}",
-        f"  video2agent={v2a_bin or 'MISSING'} | required_ok={v2a_ok}",
+        f"  video2agent={v2a_bin or 'MISSING'} | required_ok={v2a_ok} | local_asr_compat={compat_ok}",
         f"  components: {comp_str}",
     ]
     if remedies:
@@ -309,7 +362,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 _PIPELINE_RULES_EN = """## Video & Primary-Text Knowledge Pipeline
 
 - Distilling videos/primary texts: load `video-knowledge-ingest` first; inspect repo docs and execution skills before writing.
-- Match the repository's plain writing style (never inject framework jargon), keep existing workflows/skills updated, and present conflicts via a clear decision card for owner sign-off.
+- Generate human-reading illustrated source docs under `<topic>/源文档/` (excluded from default Agent execution context), keep execution rules in plain repository language (no framework jargon), and present rule conflicts via a 5-part decision card.
+- After distilling into the repository, check live project status/queues and output a concrete **Immediate Actions vs. Deferred Reserve** checklist so insights translate into action immediately.
 - Treat retained knowledge as a supplement, never replacing base world knowledge; cite `[TEXT <ID> § ... @ YYYY-MM-DD]` for policy/legal rules.
 - Guardrails via `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`, plus any native repo check scripts (on a fresh clone, restore local skills first with `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y`).
 - Place project-owned skills directly under `.agents/skills/<name>/` (allowlisted in `.gitignore`).
@@ -320,7 +374,8 @@ _PIPELINE_RULES_EN = """## Video & Primary-Text Knowledge Pipeline
 _PIPELINE_RULES_ZH = """## 视频与文档学习规则
 
 - 学视频或外部文章前先加载 `video-knowledge-ingest`，看懂本仓目录再动笔。
-- 跟着本仓原有大白话写，不套工程黑话。新经验直接写进现有手册或对应技能。
+- 给人类阅读的图文源文档放入 `<专题>/源文档/`（不进日常执行上下文），执行正文跟着本仓原有大白话写，不套工程黑话。
+- 每次视频或外部资料学习落仓后，必须结合项目现状与在途队列，区分“立即启动项”与“后置储备项”，直接给出可马上执行的行动清单。
 - 与本仓现行铁律冲突时不擅自改动，列清依据发决策卡请人拍板。
 - 收尾用 `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` 复核，并跑通本仓既有校验。新克隆缺目录时先跑 `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y` 装回本地。
 - 子代理若回传 `L2_PENDING_ROOT_REVIEW`，必须由主会话派只读子代理审完并跑过 `verify-gates --require-semantic` 才算放行。
@@ -1296,6 +1351,79 @@ def _check_index_coverage(index_path: Path, knowledge_dir: Path) -> tuple[list[d
     return errors, warnings, stats
 
 
+def _check_local_images(
+    md_path: Path, text: str, rel_label: str
+) -> tuple[list[dict[str, str]], list[dict[str, str]], int]:
+    """Validate relative image links and per-image / per-doc asset size budgets."""
+    errors: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+    local_images = 0
+    seen_paths: dict[Path, int] = {}
+
+    stripped = _FENCED_CODE_RE.sub("", text)
+    stripped = _INLINE_CODE_RE.sub("", stripped)
+
+    for match in _MD_IMAGE_RE.finditer(stripped):
+        raw_target = match.group(1).strip()
+        clean_target = (
+            raw_target[1:-1].strip()
+            if raw_target.startswith("<") and raw_target.endswith(">")
+            else raw_target
+        )
+        if not clean_target:
+            continue
+        lower_target = clean_target.lower()
+        if lower_target.startswith(("http://", "https://", "data:")):
+            continue
+        if "<" in clean_target or ">" in clean_target or "..." in clean_target:
+            continue
+        if lower_target.startswith("file://"):
+            errors.append({
+                "code": "LOCAL_IMAGE_ABSOLUTE_PATH",
+                "location": rel_label,
+                "detail": f"Use relative asset path instead of file:// URL: {clean_target}",
+            })
+            continue
+        unquoted = unquote(clean_target)
+        if Path(unquoted).is_absolute() or unquoted.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", unquoted):
+            errors.append({
+                "code": "LOCAL_IMAGE_ABSOLUTE_PATH",
+                "location": rel_label,
+                "detail": f"Use relative asset path instead of absolute path: {clean_target}",
+            })
+            continue
+
+        local_images += 1
+        img_path = (md_path.parent / unquoted).resolve()
+        if not img_path.is_file():
+            errors.append({
+                "code": "BROKEN_IMAGE_LINK",
+                "location": rel_label,
+                "detail": f"Referenced local image not found: {clean_target}",
+            })
+            continue
+
+        if img_path not in seen_paths:
+            size = img_path.stat().st_size
+            seen_paths[img_path] = size
+            if size > _IMAGE_SINGLE_WARN_BYTES:
+                warnings.append({
+                    "code": "LARGE_IMAGE_ASSET",
+                    "location": rel_label,
+                    "detail": f"Image `{clean_target}` is {size / 1024:.1f} KB (>500 KB); compress or narrow --width.",
+                })
+
+    total_bytes = sum(seen_paths.values())
+    if total_bytes > _IMAGE_DOC_WARN_BYTES:
+        warnings.append({
+            "code": "DOC_IMAGE_BUDGET_WARN",
+            "location": rel_label,
+            "detail": f"Total referenced image size in doc is {total_bytes / (1024 * 1024):.2f} MB (>2.00 MB).",
+        })
+
+    return errors, warnings, local_images
+
+
 def cmd_check_anchors(args: argparse.Namespace) -> int:
     target = Path(args.path)
     if not target.exists():
@@ -1322,6 +1450,7 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
     warnings: list[dict[str, str]] = []
     video_anchors = 0
     text_anchors = 0
+    local_images = 0
     stale_hits = 0
     stale_locations: list[dict[str, Any]] = []
 
@@ -1347,6 +1476,10 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
                 stale_hits += hits_in_line
                 stale_locations.append({"file": rel, "line": line_no, "snippet": line_txt.strip()[:120]})
         errors.extend(_find_hygiene_issues(txt, rel))
+        img_err, img_warn, img_count = _check_local_images(md, txt, rel)
+        errors.extend(img_err)
+        warnings.extend(img_warn)
+        local_images += img_count
         if args.stale_days > 0:
             for vm in valid_matches:
                 try:
@@ -1381,7 +1514,7 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
     ok = len(errors) == 0
     remedies = [f"{e['location']}: {e['detail']}" for e in errors]
     lines = [
-        f"[check-anchors] files={len(md_files)} | video_anchors={video_anchors} | text_anchors={text_anchors} | stale_mentions={stale_hits} | ERROR={len(errors)} | WARN={len(warnings)}"
+        f"[check-anchors] files={len(md_files)} | video_anchors={video_anchors} | text_anchors={text_anchors} | local_images={local_images} | stale_mentions={stale_hits} | ERROR={len(errors)} | WARN={len(warnings)}"
     ]
     if index_stats:
         lines.append(
@@ -1401,6 +1534,7 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
             "files_scanned": len(md_files),
             "video_anchors": video_anchors,
             "text_anchors": text_anchors,
+            "local_images": local_images,
             "stale_mentions": stale_hits,
             "stale_locations": stale_locations,
             "index_stats": index_stats,
