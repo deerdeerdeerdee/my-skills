@@ -2,6 +2,7 @@
 # requires-python = ">=3.12"
 # dependencies = [
 #   "tzdata>=2024.1",
+#   "pyyaml>=6.0",
 # ]
 # ///
 """Unit tests for portable multi-agent-scheduler."""
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scheduler_ctl as ctl  # noqa: E402
@@ -184,10 +186,399 @@ class TestMultiAgentScheduler(unittest.TestCase):
             dest = Path(tmp) / "plugin-out"
             res = ctl.export_plugin(dest)
             self.assertTrue(res["ok"])
+            self.assertEqual(res["version"], "1.1.0")
+            self.assertTrue(res["config_json_untouched"])
             manifest = json.loads((dest / "plugin.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["name"], "multi-agent-scheduler")
+            self.assertEqual(manifest["version"], "1.1.0")
             self.assertTrue((dest / "rules" / "AGENTS.md").is_file())
             self.assertTrue((dest / "skills" / "multi-agent-scheduler" / "SKILL.md").is_file())
+
+    def test_runner_profiles_and_output_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            last_msg = root / "codex_last.txt"
+            overlay = root / "overlay.yaml"
+            overlay.write_text('[{"id": "agent-default-model", "config": {}}]', encoding="utf-8")
+
+            agy_cmd, agy_stdin, _ = ctl.build_runner_invocation(
+                "agy",
+                "agy",
+                "say hi",
+                repo,
+                profile_cfg={"mode": "accept-edits", "skip_permissions": True},
+            )
+            self.assertIn("--mode", agy_cmd)
+            self.assertIn("accept-edits", agy_cmd)
+            self.assertIn("--dangerously-skip-permissions", agy_cmd)
+            self.assertEqual(json.loads(agy_stdin), {"event": "user", "message": {"content": "say hi"}})
+
+            codex_cmd, codex_stdin, _ = ctl.build_runner_invocation(
+                "codex",
+                "codex",
+                "run check",
+                repo,
+                profile_cfg={
+                    "model": "gpt-custom",
+                    "reasoning_effort": "high",
+                    "approve_for_me": True,
+                },
+                output_last_path=last_msg,
+            )
+            self.assertIn("-m", codex_cmd)
+            self.assertIn("gpt-custom", codex_cmd)
+            self.assertIn('model_reasoning_effort="high"', codex_cmd)
+            self.assertNotIn("-s", codex_cmd)
+            self.assertIn("--approve-for-me", codex_cmd)
+            self.assertEqual(codex_stdin, "run check")
+
+            claude_cmd, _, _ = ctl.build_runner_invocation(
+                "claude",
+                "claude",
+                "summarize",
+                repo,
+                profile_cfg={
+                    "model": "sonnet-custom",
+                    "effort": "max",
+                    "permission_mode": "bypassPermissions",
+                    "allowed_tools": "Read,Write",
+                },
+            )
+            self.assertIn("--model", claude_cmd)
+            self.assertIn("sonnet-custom", claude_cmd)
+            self.assertIn("--effort", claude_cmd)
+            self.assertIn("max", claude_cmd)
+            self.assertIn("--permission-mode", claude_cmd)
+            self.assertIn("bypassPermissions", claude_cmd)
+            self.assertIn("--allowedTools", claude_cmd)
+
+            dsh_cmd, _, _ = ctl.build_runner_invocation(
+                "dsh",
+                "dsh",
+                "run task",
+                repo,
+                overlay_path=overlay,
+            )
+            self.assertIn("--patch", dsh_cmd)
+            self.assertIn(str(overlay.resolve()), dsh_cmd)
+
+            dsh_parsed = ctl._parse_runner_output(
+                "dsh",
+                subprocess.CompletedProcess(["dsh"], 0, '{"type":"final","response":"{\\"status\\":\\"ok\\"}"}\n', ""),
+            )
+            self.assertTrue(dsh_parsed["ok"])
+            self.assertIn("status", dsh_parsed["response_text"])
+
+            agy_parsed = ctl._parse_runner_output(
+                "agy",
+                subprocess.CompletedProcess(
+                    ["agy"],
+                    0,
+                    '{"event":"init","conversation_id":"conv-1"}\n'
+                    '{"event":"result","result":{"status":"SUCCESS","response":"all good"}}\n',
+                    "",
+                ),
+            )
+            self.assertTrue(agy_parsed["ok"])
+            self.assertEqual(agy_parsed["response_text"], "all good")
+            self.assertEqual(agy_parsed["session_id"], "conv-1")
+
+            claude_err = ctl._parse_runner_output(
+                "claude",
+                subprocess.CompletedProcess(["claude"], 0, '{"result":"quota exhausted","is_error":true}', ""),
+            )
+            self.assertFalse(claude_err["ok"])
+            self.assertIn("quota exhausted", claude_err["error"])
+
+    def test_dsh_dynamic_discovery_yaml_off_max_and_official_toggle(self) -> None:
+        import yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            state = root / "state"
+            dsh_home = root / "dsh_home"
+            repo.mkdir()
+            (dsh_home / "profiles" / "headless").mkdir(parents=True)
+            (dsh_home / "profiles" / "desktop").mkdir(parents=True)
+
+            headless_entries = [
+                {
+                    "id": "llm-pi-ai",
+                    "config": {
+                        "providers": {
+                            "provider-a": {
+                                "displayName": "Provider A",
+                                "api": "openai-responses",
+                                "baseURL": "https://provider-a.example/v1",
+                                "apiKeyEnv": "PROVIDER_A_KEY",
+                                "models": [
+                                    {
+                                        "id": "deepseek-v4.1-flash",
+                                        "name": "DeepSeek Flash",
+                                        "reasoningEfforts": {
+                                            False: None,
+                                            "low": "low",
+                                            "medium": "medium",
+                                            "high": "high",
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    },
+                }
+            ]
+            desktop_entries = [
+                {
+                    "id": "llm-pi-ai",
+                    "config": {
+                        "providers": {
+                            "provider-a": {
+                                "displayName": "Provider A",
+                                "api": "openai-responses",
+                                "baseURL": "https://provider-a.example/v1",
+                                "apiKeyEnv": "PROVIDER_A_KEY",
+                                "models": [
+                                    {
+                                        "id": "deepseek-v4.1-flash",
+                                        "name": "DeepSeek Flash",
+                                        "reasoningEfforts": {
+                                            False: None,
+                                            "low": "low",
+                                            "medium": "medium",
+                                            "high": "high",
+                                            "max": "max",
+                                        },
+                                    }
+                                ],
+                            },
+                            "desktop-relay": {
+                                "displayName": "Desktop Relay",
+                                "api": "anthropic-messages",
+                                "baseURL": "https://relay.example/v1",
+                                "apiKeyEnv": "RELAY_KEY",
+                                "models": [
+                                    {
+                                        "id": "claude-custom",
+                                        "name": "Claude Custom",
+                                        "reasoningEfforts": {"high": "high"},
+                                    }
+                                ],
+                            },
+                        }
+                    },
+                }
+            ]
+            (dsh_home / "profiles" / "headless" / "cordis.patch.yml").write_text(
+                yaml.safe_dump(headless_entries, sort_keys=False), encoding="utf-8"
+            )
+            (dsh_home / "profiles" / "desktop" / "cordis.patch.yml").write_text(
+                yaml.safe_dump(desktop_entries, sort_keys=False), encoding="utf-8"
+            )
+            (dsh_home / ".credentials.yaml").write_text(
+                "version: 1\nrecords:\n  PROVIDER_A_KEY: placeholder-key-a\n  RELAY_KEY: placeholder-key-b\n  DEEPSEEK_API_KEY: placeholder-ds-official\n",
+                encoding="utf-8",
+            )
+
+            ctl.init_workspace(repo_root=repo, state_dir=state)
+            discovered = ctl.discover_dsh_providers(dsh_home=dsh_home)
+            self.assertIn("provider-a", discovered)
+            self.assertIn("desktop-relay", discovered)
+            self.assertIn("deepseek-official", discovered)
+
+            routes = ctl.resolve_dsh_routes(
+                {"auto_discover_providers": True, "routes": []},
+                dsh_home=dsh_home,
+            )
+            route_providers = [item["provider"] for item in routes]
+            self.assertIn("provider-a", route_providers)
+            self.assertIn("desktop-relay", route_providers)
+
+            patch_path, eff_used = ctl._build_dsh_overlay_patch(
+                state,
+                profile="headless",
+                provider="provider-a",
+                model="deepseek-v4.1-flash",
+                reasoning_effort="max",
+                fallback_reasoning_effort="high",
+                dsh_home=dsh_home,
+            )
+            self.assertEqual(eff_used, "max")
+            raw_patch = patch_path.read_text(encoding="utf-8")
+            self.assertNotIn("false:", raw_patch.lower())
+            overlay_entries = json.loads(raw_patch)
+            pi_entry = next(e for e in overlay_entries if e.get("id") == "llm-pi-ai")
+            effort_map = (
+                pi_entry["config"]["providers"]["provider-a"]["models"][0]["reasoningEfforts"]
+            )
+            self.assertIn("off", effort_map)
+            self.assertIsNone(effort_map["off"])
+            self.assertEqual(effort_map["max"], "max")
+
+            official_res = ctl.configure_dsh_routes(
+                state,
+                enable_official=True,
+                official_model="deepseek-flash",
+                official_effort="max",
+                official_priority="first",
+                dsh_home=dsh_home,
+            )
+            self.assertTrue(official_res["ok"])
+            self.assertEqual(official_res["effective_routes"][0]["provider"], "deepseek-official")
+
+            official_patch_path, off_eff = ctl._build_dsh_overlay_patch(
+                state,
+                profile="headless",
+                provider="deepseek-official",
+                model="deepseek-flash",
+                reasoning_effort="max",
+                dsh_home=dsh_home,
+            )
+            self.assertEqual(off_eff, "max")
+            official_entries = json.loads(official_patch_path.read_text(encoding="utf-8"))
+            entry_ids = {e.get("id") for e in official_entries}
+            self.assertIn("llm-deepseek", entry_ids)
+            self.assertIn("agent-default-model", entry_ids)
+
+            calls: list[list[str]] = []
+
+            def effort_fallback_runner(cmd, stdin_text, cwd, timeout_seconds):
+                calls.append(cmd)
+                if len(calls) == 1:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        '{"type":"error","message":"UNSUPPORTED_REASONING_EFFORT: max not supported"}',
+                        "",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, '{"type":"final","response":"fallback-ok"}', "")
+
+            dsh_res = ctl._execute_dsh_with_routes(
+                binary="dsh",
+                prompt="hello",
+                repo_root=repo,
+                state_dir=state,
+                timeout_s=60,
+                prof={
+                    "auto_discover_providers": False,
+                    "fallback_reasoning_effort": "high",
+                    "routes": [
+                        {
+                            "provider": "provider-a",
+                            "model": "deepseek-v4.1-flash",
+                            "effort": "max",
+                            "enabled": True,
+                        }
+                    ],
+                },
+                exec_fn=effort_fallback_runner,
+                dsh_home=dsh_home,
+            )
+            self.assertTrue(dsh_res["ok"])
+            self.assertEqual(dsh_res["effort_used"], "high")
+            self.assertEqual(dsh_res["response_text"], "fallback-ok")
+            self.assertEqual(len(calls), 2)
+
+    def test_async_tick_smoke_test_and_reset_health(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            state = root / "state"
+            repo.mkdir()
+            ctl.init_workspace(repo_root=repo, state_dir=state)
+            ctl.add_task(
+                task_id="demo_async",
+                name="Demo Async Task",
+                cron="*/5 * * * *",
+                prompt_text="reply ok",
+                timeout_seconds=60,
+                repo_root=repo,
+                state_dir=state,
+            )
+
+            spawned: list[dict[str, object]] = []
+
+            def fake_spawner(*, task_id, slot_key, repo_root, state_dir):
+                spawned.append({"task_id": task_id, "slot_key": slot_key})
+                return 43210
+
+            tick_now = dt.datetime(2026, 12, 1, 10, 5, tzinfo=dt.timezone.utc)
+            res1 = ctl.run_tick(
+                repo_root=repo,
+                state_dir=state,
+                now_utc=tick_now,
+                dispatch_async=True,
+                spawner_fn=fake_spawner,
+            )
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual(res1["triggered"][0]["status"], "dispatched_async")
+            self.assertEqual(res1["triggered"][0]["pid"], 43210)
+
+            pre_exec = ctl.peek_slot_status(
+                state,
+                task_id="demo_async",
+                slot_key=str(spawned[0]["slot_key"]),
+                now_utc=tick_now,
+            )
+            self.assertFalse(pre_exec["claimed"])
+
+            # Simulate worker finishing the slot with an immediate clean runner
+            exec_res = ctl.execute_task(
+                task_id="demo_async",
+                repo_root=repo,
+                state_dir=state,
+                slot_key=str(spawned[0]["slot_key"]),
+                now_utc=tick_now,
+                runner_override="claude",
+                runner_fn=lambda cmd, stdin_text, cwd, timeout_seconds: subprocess.CompletedProcess(
+                    cmd, 0, '{"result":"done","is_error":false}', ""
+                ),
+            )
+            self.assertEqual(exec_res["status"], "succeeded")
+
+            post_exec = ctl.peek_slot_status(
+                state,
+                task_id="demo_async",
+                slot_key=str(spawned[0]["slot_key"]),
+                now_utc=tick_now,
+            )
+            self.assertTrue(post_exec["claimed"])
+            self.assertEqual(post_exec["status"], "succeeded")
+
+            res2 = ctl.run_tick(
+                repo_root=repo,
+                state_dir=state,
+                now_utc=tick_now,
+                dispatch_async=True,
+                spawner_fn=fake_spawner,
+            )
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual(res2["triggered"][0]["status"], "already_succeeded")
+
+            ctl.record_runner_result(state, runner="claude", ok=False, error="quota", quota_hit=True, cooldown_minutes=30, now_utc=tick_now)
+            health_before = ctl.get_runner_health(state, now_utc=tick_now)
+            self.assertTrue(health_before["claude"]["in_cooldown"])
+            cleared = ctl.reset_runner_health(state, "claude")
+            self.assertEqual(cleared, 1)
+            health_after = ctl.get_runner_health(state, now_utc=tick_now)
+            self.assertFalse(health_after["claude"]["in_cooldown"])
+
+            with mock.patch.object(ctl.shutil, "which", return_value="claude"):
+                smoke = ctl.smoke_test_runner(
+                    "claude",
+                    repo_root=repo,
+                    state_dir=state,
+                    runner_fn=lambda cmd, stdin_text, cwd, timeout_seconds: subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        '{"result":"{\\"ok\\":true,\\"runner\\":\\"claude\\"}","is_error":false}',
+                        "",
+                    ),
+                )
+            self.assertTrue(smoke["ok"])
 
 
 if __name__ == "__main__":

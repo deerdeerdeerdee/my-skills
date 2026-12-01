@@ -12,7 +12,7 @@ Reusable personal skills for Codex, Claude Code, Cursor and other agents that su
 | [video2agent-cli](./video2agent-cli) | Operate the local `video2agent` CLI (`--json`) for zero-download creator triage, transcription, on-demand OCR, and keyframes |
 | [video-knowledge-ingest](./video-knowledge-ingest) | Repo-aware video & primary-text learning pipeline with PEP 723 `uv run` guardrails (`knowledge_guard.py`) |
 | [knowledge-kit-bootstrap](./knowledge-kit-bootstrap) | Cross-OS bootstrap and distribution guide (`uv` + Python >=3.12 + `npx skills add`) without preset domain directories |
-| [multi-agent-scheduler](./multi-agent-scheduler) | Repo-hosted deterministic scheduler (`UTC` + `CRON_TZ` DST) with multi-agent failover (`agy -> dsh -> codex -> claude`), SQLite slot locks, clean retirement, and optional plugin export |
+| [multi-agent-scheduler](./multi-agent-scheduler) | Repo-hosted deterministic scheduler (`UTC` + `CRON_TZ` DST) with async ticks, per-runner model/effort profiles (`agy`/`dsh`/`codex`/`claude`), dynamic `dsh` provider discovery (`max` thinking overlay + `deepseek-official` switch), SQLite slot locks, clean retirement, and plugin export |
 
 ## Installation
 

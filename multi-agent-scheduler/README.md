@@ -4,10 +4,11 @@ Repo-hosted deterministic task scheduler and headless multi-agent failover syste
 
 ## Features
 
-- **Zero IDE lock-in**: Runs from one silent OS tick (`Windows Task Scheduler`, `Linux crontab`, or `macOS LaunchAgent`) per repository.
+- **Zero IDE lock-in**: Runs from one silent OS tick (`Windows Task Scheduler`, `Linux crontab`, or `macOS LaunchAgent`) per repository with optional `--async` detached dispatch so long runs never hold `tick.lock`.
 - **Zero duplicate triggers**: SQLite `BEGIN IMMEDIATE` lease locks on `(task_id, slot_key)` plus cross-process file locking.
 - **Global DST precision**: Powered by Python `zoneinfo` + `tzdata` with `CRON_TZ=<IANA_TZ>`, `UTC` internal timestamps, and operator-timezone presentation.
-- **Automatic quota failover**: Detects HTTP 429 / quota / capacity limits, puts the exhausted runner into cooldown, and continues down the configured order.
+- **Per-runner profiles & dynamic `dsh` routing**: Explicit model/effort overrides for `agy`, `dsh`, `codex`, and `claude`, automatic discovery of `dsh` providers across `headless` and `desktop` profiles, JSON-YAML 1.2 `--patch` overlays enabling true `max` thinking effort, and built-in `deepseek-official` toggling.
+- **Automatic quota failover & smoke testing**: Detects HTTP 429 / quota / capacity limits, puts the exhausted runner into cooldown, fails over down the configured order, and supports `doctor --smoke-test` + `reset-health`.
 - **Clean lifecycle management**: Includes `disable`, `pause-all`, `retire` (with tombstone + retained history), `uninstall`, `decommission`, and `export-plugin`.
 
 ## Install via `npx skills`

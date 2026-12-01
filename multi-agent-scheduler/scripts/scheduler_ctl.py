@@ -2,6 +2,7 @@
 # requires-python = ">=3.12"
 # dependencies = [
 #   "tzdata>=2024.1",
+#   "pyyaml>=6.0",
 # ]
 # ///
 """Portable repo-hosted task scheduler & multi-agent headless failover CLI."""
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -31,6 +33,41 @@ STATE_DIRNAME = ".agent-scheduler"
 DEFAULT_RUNNER_ORDER = ["agy", "dsh", "codex", "claude"]
 VALID_RUNNERS = tuple(DEFAULT_RUNNER_ORDER)
 SKILL_ROOT = Path(__file__).resolve().parent.parent
+
+VALID_PI_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+DEEPSEEK_OFFICIAL_EFFORTS = ("off", "low", "high", "max")
+DEEPSEEK_OFFICIAL_MODELS = (
+    {"id": "deepseek-flash", "name": "DeepSeek-V4.1-Flash", "efforts": list(DEEPSEEK_OFFICIAL_EFFORTS)},
+    {"id": "deepseek-v4-pro", "name": "DeepSeek-V4-Pro", "efforts": list(DEEPSEEK_OFFICIAL_EFFORTS)},
+)
+
+DEFAULT_RUNNER_PROFILES: dict[str, dict[str, Any]] = {
+    "agy": {
+        "mode": "accept-edits",
+        "model": "",
+        "effort": "high",
+        "skip_permissions": True,
+    },
+    "dsh": {
+        "profile": "headless",
+        "auto_discover_providers": True,
+        "routes": [],
+        "default_model": "",
+        "default_effort": "max",
+        "fallback_reasoning_effort": "high",
+    },
+    "codex": {
+        "model": "",
+        "reasoning_effort": "high",
+        "approve_for_me": True,
+    },
+    "claude": {
+        "model": "",
+        "effort": "max",
+        "permission_mode": "bypassPermissions",
+        "allowed_tools": "Read,Write,Edit,Glob,Grep",
+    },
+}
 
 QUOTA_ERROR_RE = re.compile(
     r"(?:quota|rate[ _-]?limit|429|resource_exhausted|insufficient[ _-]?credits?|"
@@ -263,6 +300,70 @@ def _read_json(path: Path, default: Any) -> Any:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+def _normalize_dsh_route_entry(
+    raw: Any,
+    *,
+    default_model: str = "",
+    default_effort: str = "max",
+) -> dict[str, Any] | None:
+    if isinstance(raw, str):
+        prov = raw.strip()
+        if not prov:
+            return None
+        return {"provider": prov, "model": default_model, "effort": default_effort, "enabled": True}
+    if not isinstance(raw, dict):
+        return None
+    prov = str(raw.get("provider") or "").strip()
+    if not prov:
+        return None
+    mod = str(raw.get("model") or default_model).strip()
+    eff = str(raw.get("effort") if raw.get("effort") is not None else raw.get("reasoning_effort", default_effort)).strip().lower()
+    return {
+        "provider": prov,
+        "model": mod,
+        "effort": eff,
+        "enabled": bool(raw.get("enabled", True)),
+    }
+
+
+def _merge_runner_profiles(raw_profiles: Any) -> dict[str, dict[str, Any]]:
+    merged = copy.deepcopy(DEFAULT_RUNNER_PROFILES)
+    if not isinstance(raw_profiles, dict):
+        return merged
+    for runner_name, override in raw_profiles.items():
+        key = str(runner_name).strip().lower()
+        if not key or not isinstance(override, dict):
+            continue
+        base = merged.get(key, {})
+        base.update(copy.deepcopy(override))
+        if key == "dsh":
+            def_mod = str(base.get("default_model") or base.get("model") or "").strip()
+            def_eff = str(base.get("default_effort") or base.get("reasoning_effort") or "max").strip().lower()
+            base["default_model"] = def_mod
+            base["default_effort"] = def_eff
+            if "routes" in override and isinstance(override["routes"], list):
+                norm_routes = []
+                for rt in override["routes"]:
+                    item = _normalize_dsh_route_entry(rt, default_model=def_mod, default_effort=def_eff)
+                    if item:
+                        norm_routes.append(item)
+                base["routes"] = norm_routes
+            elif any(k in override for k in ("providers", "model", "reasoning_effort")):
+                legacy_provs = [str(p).strip() for p in (override.get("providers") or []) if str(p).strip()]
+                norm_routes = [
+                    {
+                        "provider": p,
+                        "model": "deepseek-flash" if (p == "deepseek-official" and def_mod == "deepseek-v4.1-flash") else def_mod,
+                        "effort": def_eff,
+                        "enabled": True,
+                    }
+                    for p in legacy_provs
+                ]
+                base["routes"] = norm_routes
+        merged[key] = base
+    return merged
+
+
 def init_workspace(
     *,
     repo_root: str | Path | None = None,
@@ -273,7 +374,7 @@ def init_workspace(
     ZoneInfo(operator_tz)
     root = Path(repo_root).resolve() if repo_root else Path.cwd().resolve()
     sdir = state_dir_for(root, state_dir)
-    for sub in ("prompts", "inbox", "logs", "logs/runs", "bin"):
+    for sub in ("prompts", "inbox", "logs", "logs/runs", "bin", "tmp"):
         (sdir / sub).mkdir(parents=True, exist_ok=True)
 
     order = [r for r in (runner_order or DEFAULT_RUNNER_ORDER) if r in VALID_RUNNERS]
@@ -301,6 +402,7 @@ def init_workspace(
                 "paused_all": False,
                 "disabled_tasks": [],
                 "runner_order": order,
+                "runner_profiles": copy.deepcopy(DEFAULT_RUNNER_PROFILES),
                 "cooldown_minutes": 30,
                 "scheduler_installed": False,
                 "platform": sys.platform,
@@ -325,6 +427,7 @@ def _load_registry_and_config(sdir: Path) -> tuple[dict[str, Any], dict[str, Any
         init_workspace(state_dir=sdir)
     reg = _read_json(sdir / "registry.json", {"schema_version": 1, "operator_timezone": "Asia/Shanghai", "automations": [], "retired_automations": []})
     cfg = _read_json(sdir / "config.json", {"paused_all": False, "disabled_tasks": [], "runner_order": list(DEFAULT_RUNNER_ORDER), "cooldown_minutes": 30})
+    cfg["runner_profiles"] = _merge_runner_profiles(cfg.get("runner_profiles"))
     return reg, cfg
 
 
@@ -581,6 +684,52 @@ def record_runner_result(
         )
 
 
+def peek_slot_status(
+    state_dir: Path,
+    *,
+    task_id: str,
+    slot_key: str,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Read-only check whether a (task_id, slot_key) lease is already finished or actively running."""
+    if not (state_dir / "state.db").is_file():
+        return {"claimed": False, "reason": "unseen", "status": ""}
+    ref_iso = to_utc_iso(ensure_utc(now_utc or utc_now()))
+    with _open_db(state_dir) as conn:
+        row = conn.execute(
+            "SELECT run_id, status, expires_at_utc FROM slot_leases WHERE task_id = ? AND slot_key = ?",
+            (task_id, slot_key),
+        ).fetchone()
+    if not row:
+        return {"claimed": False, "reason": "unseen", "status": ""}
+    st = str(row["status"] or "")
+    if st in ("succeeded", "skipped_precheck", "needs_human_input"):
+        return {"claimed": True, "reason": f"already_{st}", "status": st, "run_id": row["run_id"]}
+    if st == "running" and str(row["expires_at_utc"] or "") > ref_iso:
+        return {"claimed": True, "reason": "already_running", "status": st, "run_id": row["run_id"]}
+    return {"claimed": False, "reason": f"retryable_{st or 'unknown'}", "status": st, "run_id": row["run_id"]}
+
+
+def reset_runner_health(state_dir: Path, runner: str = "") -> int:
+    """Clear stale cooldown/error state in runner_health for one or all runners."""
+    if not (state_dir / "state.db").is_file():
+        return 0
+    now_iso = to_utc_iso(utc_now())
+    target = (runner or "").strip().lower()
+    with _open_db(state_dir) as conn:
+        if target:
+            cur = conn.execute(
+                "UPDATE runner_health SET cooldown_until_utc = '', last_status = 'ok', last_error = '', updated_at_utc = ? WHERE runner = ?",
+                (now_iso, target),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE runner_health SET cooldown_until_utc = '', last_status = 'ok', last_error = '', updated_at_utc = ?",
+                (now_iso,),
+            )
+        return int(cur.rowcount)
+
+
 def render_review_inbox(state_dir: Path, *, operator_tz: str = "Asia/Shanghai") -> Path:
     inbox_path = state_dir / "inbox" / "REVIEW_INBOX.md"
     inbox_path.parent.mkdir(parents=True, exist_ok=True)
@@ -660,28 +809,529 @@ def resolve_runner_binary(runner: str) -> str:
     return ""
 
 
+def _normalize_yaml_keys(obj: Any) -> Any:
+    """Fix PyYAML 1.1 unquoted 'off'/'on' boolean keys back to strings for YAML 1.2."""
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            if k is False:
+                nk: Any = "off"
+            elif k is True:
+                nk = "on"
+            else:
+                nk = k
+            out[nk] = _normalize_yaml_keys(v)
+        return out
+    if isinstance(obj, list):
+        return [_normalize_yaml_keys(x) for x in obj]
+    return obj
+
+
+def _dsh_home_dir(dsh_home: Path | None = None) -> Path:
+    return Path(dsh_home) if dsh_home else (Path.home() / ".dsh")
+
+
+def _load_dsh_profile_entries(profile: str, *, dsh_home: Path | None = None) -> list[dict[str, Any]]:
+    patch_path = _dsh_home_dir(dsh_home) / "profiles" / profile / "cordis.patch.yml"
+    if not patch_path.is_file():
+        return []
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return []
+
+    class _PermissiveLoader(yaml.SafeLoader):
+        pass
+
+    _PermissiveLoader.add_multi_constructor("!", lambda loader, suffix, node: str(node.value))
+    try:
+        raw = yaml.load(patch_path.read_text(encoding="utf-8", errors="replace"), Loader=_PermissiveLoader)
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    return _normalize_yaml_keys(raw)
+
+
+def _list_dsh_credential_key_names(dsh_home: Path | None = None) -> set[str]:
+    """Read ONLY credential reference names from ~/.dsh/.credentials.yaml and env (never read values)."""
+    names: set[str] = {k for k in ("DEEPSEEK_API_KEY",) if str(os.environ.get(k) or "").strip()}
+    cred_path = _dsh_home_dir(dsh_home) / ".credentials.yaml"
+    if not cred_path.is_file():
+        return names
+    try:
+        for line in cred_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re.match(r"^\s{2,6}([A-Za-z_][A-Za-z0-9_.-]*)\s*:\s*(\S+)?", line)
+            if m and m.group(1) not in {"version", "records", "refs"}:
+                names.add(m.group(1))
+    except OSError:
+        pass
+    return names
+
+
+def _extract_pi_providers_from_profile(profile: str, *, dsh_home: Path | None = None) -> dict[str, dict[str, Any]]:
+    entries = _load_dsh_profile_entries(profile, dsh_home=dsh_home)
+    llm_entry = next((e for e in entries if isinstance(e, dict) and e.get("id") == "llm-pi-ai"), None)
+    if not isinstance(llm_entry, dict):
+        return {}
+    provs = ((llm_entry.get("config") or {}).get("providers") or {})
+    if not isinstance(provs, dict):
+        return {}
+    return {str(k): copy.deepcopy(v) for k, v in provs.items() if isinstance(v, dict)}
+
+
+def _merge_pi_model_items(base_models: Any, extra_models: Any) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+    if isinstance(base_models, list):
+        for m in base_models:
+            if isinstance(m, dict):
+                mc = copy.deepcopy(m)
+                mid = str(mc.get("id") or "")
+                merged.append(mc)
+                if mid:
+                    by_id[mid] = mc
+    if isinstance(extra_models, list):
+        for m in extra_models:
+            if not isinstance(m, dict):
+                continue
+            mc = copy.deepcopy(m)
+            mid = str(mc.get("id") or "")
+            if mid and mid in by_id:
+                existing = by_id[mid]
+                ex_eff = existing.get("reasoningEfforts")
+                extra_eff = mc.get("reasoningEfforts")
+                if isinstance(ex_eff, dict) and isinstance(extra_eff, dict):
+                    merged_eff = dict(ex_eff)
+                    for ek, ev in extra_eff.items():
+                        if ek not in merged_eff:
+                            merged_eff[ek] = ev
+                    existing["reasoningEfforts"] = merged_eff
+                for k, v in mc.items():
+                    if k not in existing:
+                        existing[k] = v
+            else:
+                merged.append(mc)
+                if mid:
+                    by_id[mid] = mc
+    return merged
+
+
+def _collect_dsh_merged_pi_providers(
+    *,
+    profile: str = "headless",
+    dsh_home: Path | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, list[str]]]:
+    headless_provs = _extract_pi_providers_from_profile(profile, dsh_home=dsh_home)
+    desktop_provs = _extract_pi_providers_from_profile("desktop", dsh_home=dsh_home) if profile != "desktop" else {}
+    merged = copy.deepcopy(headless_provs)
+    sources: dict[str, list[str]] = {p: [profile] for p in headless_provs}
+
+    for pname, dcfg in desktop_provs.items():
+        if pname in merged:
+            sources.setdefault(pname, []).append("desktop")
+            hcfg = merged[pname]
+            hcfg["models"] = _merge_pi_model_items(hcfg.get("models"), dcfg.get("models"))
+            for k, v in dcfg.items():
+                if k not in hcfg:
+                    hcfg[k] = copy.deepcopy(v)
+        else:
+            merged[pname] = copy.deepcopy(dcfg)
+            sources[pname] = ["desktop"]
+    return merged, headless_provs, sources
+
+
+def discover_dsh_providers(
+    *,
+    profile: str = "headless",
+    dsh_home: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Discover all dsh providers (redacted metadata only, zero secrets) + builtin deepseek-official."""
+    merged, _headless, sources = _collect_dsh_merged_pi_providers(profile=profile, dsh_home=dsh_home)
+    cred_names = _list_dsh_credential_key_names(dsh_home=dsh_home)
+    out: dict[str, dict[str, Any]] = {}
+
+    for pname, pcfg in merged.items():
+        models_meta: list[dict[str, Any]] = []
+        for m in pcfg.get("models") or []:
+            if not isinstance(m, dict):
+                continue
+            eff_raw = m.get("reasoningEfforts")
+            effs: list[str] | bool = list(eff_raw.keys()) if isinstance(eff_raw, dict) else False
+            models_meta.append(
+                {
+                    "id": str(m.get("id") or ""),
+                    "name": str(m.get("name") or m.get("id") or ""),
+                    "efforts": effs,
+                }
+            )
+        cred_ref = str(pcfg.get("apiKeyEnv") or "").strip()
+        out[pname] = {
+            "provider": pname,
+            "display_name": str(pcfg.get("displayName") or pname),
+            "api": str(pcfg.get("api") or "openai-responses"),
+            "base_url": str(pcfg.get("baseURL") or ""),
+            "credential_ref": cred_ref or ("(inline)" if pcfg.get("apiKey") else ""),
+            "has_credential_ref": bool(cred_ref and cred_ref in cred_names) or bool(pcfg.get("apiKey")),
+            "sources": sources.get(pname, [profile]),
+            "is_builtin": False,
+            "models": models_meta,
+        }
+
+    out["deepseek-official"] = {
+        "provider": "deepseek-official",
+        "display_name": "DeepSeek (Official API)",
+        "api": "deepseek-native",
+        "base_url": "https://api.deepseek.com",
+        "credential_ref": "DEEPSEEK_API_KEY",
+        "has_credential_ref": "DEEPSEEK_API_KEY" in cred_names,
+        "sources": ["builtin"],
+        "is_builtin": True,
+        "models": [dict(m) for m in DEEPSEEK_OFFICIAL_MODELS],
+    }
+    return out
+
+
+def resolve_dsh_routes(
+    profile_cfg: dict[str, Any] | None = None,
+    *,
+    dsh_home: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Build ordered dsh routes, honoring enabled flags and optional auto-discovery tail."""
+    cfg = profile_cfg or DEFAULT_RUNNER_PROFILES["dsh"]
+    profile = str(cfg.get("profile") or "headless").strip()
+    def_model = str(cfg.get("default_model") or cfg.get("model") or "").strip()
+    def_effort = str(cfg.get("default_effort") or cfg.get("reasoning_effort") or "max").strip().lower()
+
+    raw_routes = cfg.get("routes")
+    explicit_entries: list[dict[str, Any]] = []
+    if isinstance(raw_routes, list):
+        for rt in raw_routes:
+            norm = _normalize_dsh_route_entry(rt, default_model=def_model, default_effort=def_effort)
+            if norm:
+                explicit_entries.append(norm)
+    else:
+        for p in cfg.get("providers") or []:
+            norm = _normalize_dsh_route_entry(p, default_model=def_model, default_effort=def_effort)
+            if norm:
+                explicit_entries.append(norm)
+
+    declared_providers = {r["provider"] for r in explicit_entries}
+    resolved: list[dict[str, Any]] = [
+        {**r, "source": "configured"} for r in explicit_entries if r.get("enabled", True)
+    ]
+
+    if bool(cfg.get("auto_discover_providers", True)):
+        discovered = discover_dsh_providers(profile=profile, dsh_home=dsh_home)
+        for pname, meta in discovered.items():
+            if meta.get("is_builtin") or pname in declared_providers:
+                continue
+            models = meta.get("models") or []
+            model_ids = [str(m.get("id") or "") for m in models if m.get("id")]
+            chosen_model = def_model if (def_model and def_model in model_ids) else (model_ids[0] if model_ids else def_model)
+            chosen_meta = next((m for m in models if m.get("id") == chosen_model), None)
+            chosen_eff = def_effort
+            if chosen_meta and chosen_meta.get("efforts") is False:
+                chosen_eff = ""
+            if not chosen_model:
+                continue
+            resolved.append(
+                {
+                    "provider": pname,
+                    "model": chosen_model,
+                    "effort": chosen_eff,
+                    "enabled": True,
+                    "source": "auto-discovered",
+                }
+            )
+    return resolved
+
+
+def _build_dsh_overlay_patch(
+    state_dir: Path,
+    *,
+    profile: str,
+    provider: str,
+    model: str,
+    reasoning_effort: str,
+    fallback_reasoning_effort: str = "high",
+    allow_effort_inject: bool = True,
+    dsh_home: Path | None = None,
+) -> tuple[Path, str]:
+    eff_req = (reasoning_effort or "").strip().lower()
+    fb_eff = (fallback_reasoning_effort or "high").strip().lower()
+    overlay_entries: list[dict[str, Any]] = []
+
+    if provider == "deepseek-official":
+        effective_effort = eff_req if eff_req in DEEPSEEK_OFFICIAL_EFFORTS else (fb_eff if fb_eff in DEEPSEEK_OFFICIAL_EFFORTS else "high")
+        target_model = model or "deepseek-flash"
+        overlay_entries.append(
+            {
+                "id": "llm-deepseek",
+                "name": "@deepseek-ai/dsh-llm-deepseek-api-key",
+                "config": {
+                    "thinking": "disabled" if effective_effort == "off" else "enabled",
+                    "reasoningEffort": effective_effort,
+                },
+            }
+        )
+    else:
+        target_model = model
+        merged_provs, headless_provs, _sources = _collect_dsh_merged_pi_providers(profile=profile, dsh_home=dsh_home)
+        prov_cfg = merged_provs.get(provider)
+        h_prov_cfg = headless_provs.get(provider)
+
+        def _find_model(pc: Any) -> dict[str, Any] | None:
+            if not isinstance(pc, dict) or not isinstance(pc.get("models"), list):
+                return None
+            return next((m for m in pc["models"] if isinstance(m, dict) and str(m.get("id") or "") == target_model), None)
+
+        m_item = _find_model(prov_cfg)
+        h_m_item = _find_model(h_prov_cfg)
+
+        need_pi_override = provider not in headless_provs or (m_item is not None and h_m_item is None)
+        if m_item is not None and m_item.get("reasoningEfforts") is False:
+            effective_effort = ""
+        elif not eff_req:
+            effective_effort = ""
+        else:
+            h_effs = h_m_item.get("reasoningEfforts") if isinstance(h_m_item, dict) else None
+            m_effs = m_item.get("reasoningEfforts") if isinstance(m_item, dict) else None
+            in_headless = isinstance(h_effs, dict) and eff_req in h_effs
+            if in_headless:
+                effective_effort = eff_req
+            elif allow_effort_inject and eff_req in VALID_PI_EFFORTS:
+                effective_effort = eff_req
+                need_pi_override = need_pi_override or (isinstance(merged_provs, dict) and provider in merged_provs)
+                if isinstance(m_item, dict):
+                    eff_dict = dict(m_effs) if isinstance(m_effs, dict) else {}
+                    eff_dict[effective_effort] = None if effective_effort == "off" else effective_effort
+                    m_item["reasoningEfforts"] = eff_dict
+            elif isinstance(m_effs, dict) and eff_req in m_effs:
+                effective_effort = eff_req
+                need_pi_override = True
+            elif isinstance(h_effs, dict) and fb_eff in h_effs:
+                effective_effort = fb_eff
+            else:
+                effective_effort = fb_eff
+
+        if need_pi_override and merged_provs:
+            overlay_entries.append({"id": "llm-pi-ai", "config": {"providers": merged_provs}})
+
+    agent_default_cfg: dict[str, Any] = {
+        "provider": provider,
+        "model": target_model,
+    }
+    if effective_effort:
+        agent_default_cfg["reasoningEffort"] = effective_effort
+
+    overlay_entries.append(
+        {
+            "id": "agent-default-model",
+            "name": "@deepseek-ai/dsh-agent-default-model",
+            "config": agent_default_cfg,
+        }
+    )
+
+    tmp_dir = state_dir / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    safe_prov = re.sub(r"[^A-Za-z0-9._-]+", "-", provider or "default")
+    safe_mod = re.sub(r"[^A-Za-z0-9._-]+", "-", target_model or "default")
+    overlay_path = tmp_dir / f"dsh-patch-{safe_prov}-{safe_mod}.yml"
+    overlay_path.write_text(json.dumps(overlay_entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return overlay_path, effective_effort
+
+
 def build_runner_invocation(
     runner: str,
     binary: str,
     prompt: str,
     repo_root: Path,
     timeout_seconds: int = 300,
+    *,
+    profile_cfg: dict[str, Any] | None = None,
+    overlay_path: Path | None = None,
+    output_last_path: Path | None = None,
 ) -> tuple[list[str], str, str]:
     sid = str(uuid.uuid4())
+    prof = profile_cfg or DEFAULT_RUNNER_PROFILES.get(runner, {})
     if runner == "agy":
-        cmd = [binary, "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "auto", "--print-timeout", f"{timeout_seconds}s"]
+        mode = str(prof.get("mode") or "accept-edits").strip()
+        model = str(prof.get("model") or "").strip()
+        effort = str(prof.get("effort") or "").strip()
+        skip_perms = bool(prof.get("skip_permissions", True))
+        cmd = [binary, "--input-format", "stream-json", "--output-format", "stream-json", "--mode", mode, "--print-timeout", f"{timeout_seconds}s"]
+        if model:
+            cmd.extend(["--model", model])
+        if effort:
+            cmd.extend(["--effort", effort])
+        if skip_perms:
+            cmd.append("--dangerously-skip-permissions")
         stdin_text = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
         return cmd, stdin_text, ""
     if runner == "dsh":
-        cmd = [binary, "--profile", "headless", "--json", "--permission-mode", "workspace-write", "--approval-policy", "never", "-"]
-        return cmd, prompt, "dsh --profile interactive"
+        dsh_profile = str(prof.get("profile") or "headless").strip()
+        cmd = [binary, "--profile", dsh_profile]
+        if overlay_path is not None:
+            cmd.extend(["--patch", str(overlay_path.resolve())])
+        cmd.extend(["--json", "--permission-mode", "workspace-write", "--approval-policy", "never", "-"])
+        return cmd, prompt, f"dsh --profile {dsh_profile}"
     if runner == "codex":
-        cmd = [binary, "exec", "--json", "-s", "workspace-write", "--approve-for-me", "-C", str(repo_root), "-"]
+        approve_for_me = bool(prof.get("approve_for_me", True))
+        model = str(prof.get("model") or "").strip()
+        effort = str(prof.get("reasoning_effort") or "high").strip()
+        cmd = [binary, "exec", "--json"]
+        if approve_for_me:
+            cmd.append("--approve-for-me")
+        else:
+            cmd.extend(["-s", "workspace-write"])
+        if model:
+            cmd.extend(["-m", model])
+        if effort:
+            cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+        cmd.extend(["-C", str(repo_root)])
+        if output_last_path is not None:
+            cmd.extend(["-o", str(output_last_path)])
+        cmd.append("-")
         return cmd, prompt, "codex resume --last"
     if runner == "claude":
-        cmd = [binary, "-p", "--output-format", "json", "--session-id", sid, "--allowedTools", "Read,Write,Edit,Glob,Grep"]
+        model = str(prof.get("model") or "").strip()
+        effort = str(prof.get("effort") or "max").strip()
+        perm_mode = str(prof.get("permission_mode") or "bypassPermissions").strip()
+        allowed_tools = str(prof.get("allowed_tools") or "Read,Write,Edit,Glob,Grep").strip()
+        cmd = [binary, "-p", "--output-format", "json", "--session-id", sid]
+        if model:
+            cmd.extend(["--model", model])
+        if effort:
+            cmd.extend(["--effort", effort])
+        if perm_mode:
+            cmd.extend(["--permission-mode", perm_mode])
+        if allowed_tools:
+            cmd.extend(["--allowedTools", allowed_tools])
         return cmd, prompt, f"claude --resume {sid}"
     raise ValueError(f"Unsupported runner: {runner}")
+
+
+def _parse_runner_output(
+    runner: str,
+    proc: subprocess.CompletedProcess[str],
+    *,
+    default_hint: str = "",
+    output_last_path: Path | None = None,
+) -> dict[str, Any]:
+    stdout = proc.stdout or ""
+    stderr = proc.stderr or ""
+    session_id = ""
+    response_text = ""
+    err_text = ""
+    ok = proc.returncode == 0
+
+    if runner == "agy":
+        status = ""
+        parsed_any = False
+        for line in stdout.splitlines():
+            line_s = line.strip()
+            if not line_s:
+                continue
+            try:
+                ev = json.loads(line_s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            parsed_any = True
+            if ev.get("event") == "init":
+                session_id = str(ev.get("conversation_id") or session_id)
+            elif ev.get("event") == "result":
+                res = ev.get("result") or {}
+                session_id = str(res.get("conversation_id") or session_id)
+                status = str(res.get("status") or "")
+                response_text = str(res.get("response") or "")
+                err_text = str(res.get("error") or "")
+        ok = proc.returncode == 0 and (not parsed_any or status in {"SUCCESS", ""})
+        if not ok and not err_text:
+            err_text = (stderr or stdout or f"agy exit={proc.returncode}").strip()[:500]
+        hint = f"agy --conversation {session_id}" if session_id else default_hint
+        return {"ok": ok, "session_id": session_id, "resume_hint": hint, "response_text": response_text or stdout, "error": err_text}
+
+    if runner == "dsh":
+        parts: list[str] = []
+        final_text = ""
+        for line in stdout.splitlines():
+            line_s = line.strip()
+            if not line_s:
+                continue
+            try:
+                ev = json.loads(line_s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            sid = ev.get("sessionId") or ev.get("session_id") or ev.get("conversation_id")
+            if sid:
+                session_id = str(sid)
+            if ev.get("error"):
+                err_text = str(ev.get("error"))
+            elif ev.get("type") == "error" and ev.get("message"):
+                err_text = str(ev.get("message"))
+            ev_type = str(ev.get("type") or "").lower()
+            for key in ("response", "text", "content", "final_message", "message"):
+                val = ev.get(key)
+                if isinstance(val, str) and val.strip():
+                    if ev_type == "final":
+                        final_text = val
+                    else:
+                        parts.append(val)
+        ok = proc.returncode == 0 and not err_text
+        if not ok and not err_text:
+            tail_raw = stderr.strip() or stdout.strip()[-500:]
+            err_text = (tail_raw or f"dsh exit={proc.returncode}")[-500:]
+        hint = f"{default_hint} --session-id {session_id}".strip() if session_id else default_hint
+        return {"ok": ok, "session_id": session_id, "resume_hint": hint, "response_text": final_text or "\n".join(parts) or stdout, "error": err_text}
+
+    if runner == "codex":
+        for line in stdout.splitlines():
+            line_s = line.strip()
+            if not line_s:
+                continue
+            try:
+                ev = json.loads(line_s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(ev, dict):
+                sid = ev.get("thread_id") or ev.get("session_id")
+                if sid:
+                    session_id = str(sid)
+                if ev.get("type") == "error" or ev.get("error"):
+                    err_text = str(ev.get("message") or ev.get("error") or "")
+        last_msg = ""
+        if output_last_path is not None and output_last_path.is_file():
+            try:
+                last_msg = output_last_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+        ok = proc.returncode == 0 and not err_text
+        if not ok and not err_text:
+            err_text = (stderr or stdout or f"codex exit={proc.returncode}").strip()[:500]
+        hint = f"codex resume {session_id}" if session_id else default_hint
+        return {"ok": ok, "session_id": session_id, "resume_hint": hint, "response_text": last_msg or stdout, "error": err_text}
+
+    is_err = False
+    try:
+        parsed = json.loads(stdout.strip())
+        if isinstance(parsed, dict):
+            session_id = str(parsed.get("session_id") or "")
+            response_text = str(parsed.get("result") or parsed.get("response") or "")
+            is_err = bool(parsed.get("is_error"))
+            if is_err:
+                err_text = response_text or str(parsed.get("error") or "claude error")
+    except json.JSONDecodeError:
+        response_text = stdout
+    ok = proc.returncode == 0 and not is_err
+    if not ok and not err_text:
+        err_text = (stderr or stdout or f"claude exit={proc.returncode}").strip()[:500]
+    hint = f"claude --resume {session_id}" if session_id else default_hint
+    return {"ok": ok, "session_id": session_id, "resume_hint": hint, "response_text": response_text or stdout, "error": err_text}
 
 
 def _default_subprocess_runner(cmd: list[str], stdin_text: str, cwd: Path, timeout_s: int) -> subprocess.CompletedProcess[str]:
@@ -718,6 +1368,212 @@ def _run_precheck(cmd_str: str, cwd: Path) -> tuple[bool, str]:
     return True, ""
 
 
+def _execute_dsh_with_routes(
+    *,
+    binary: str,
+    prompt: str,
+    repo_root: Path,
+    state_dir: Path,
+    timeout_s: int,
+    prof: dict[str, Any],
+    exec_fn: Callable[[list[str], str, Path, int], subprocess.CompletedProcess[str]],
+    dsh_home: Path | None = None,
+) -> dict[str, Any]:
+    dsh_profile = str(prof.get("profile") or "headless").strip()
+    def_model = str(prof.get("default_model") or prof.get("model") or "").strip()
+    def_effort = str(prof.get("default_effort") or prof.get("reasoning_effort") or "max").strip()
+    fallback_effort = str(prof.get("fallback_reasoning_effort") or "high").strip().lower()
+    routes = resolve_dsh_routes(prof, dsh_home=dsh_home)
+
+    if not routes:
+        cmd, stdin_text, hint = build_runner_invocation("dsh", binary, prompt, repo_root, timeout_s, profile_cfg=prof)
+        proc = exec_fn(cmd, stdin_text, repo_root, timeout_s)
+        parsed = _parse_runner_output("dsh", proc, default_hint=hint)
+        parsed["provider_used"] = "default"
+        parsed["model_used"] = def_model or "(default)"
+        parsed["effort_used"] = def_effort or "(default)"
+        parsed["stdout"] = proc.stdout or ""
+        parsed["stderr"] = proc.stderr or ""
+        return parsed
+
+    errors: list[str] = []
+    last_res: dict[str, Any] = {"ok": False, "error": "dsh route failed", "stdout": "", "stderr": ""}
+    for route in routes:
+        prov = str(route.get("provider") or "").strip()
+        mod = str(route.get("model") or def_model).strip()
+        eff = str(route.get("effort") if route.get("effort") is not None else def_effort).strip()
+        overlay_path, eff_used = _build_dsh_overlay_patch(
+            state_dir,
+            profile=dsh_profile,
+            provider=prov,
+            model=mod,
+            reasoning_effort=eff,
+            fallback_reasoning_effort=fallback_effort,
+            allow_effort_inject=True,
+            dsh_home=dsh_home,
+        )
+        cmd, stdin_text, hint = build_runner_invocation(
+            "dsh", binary, prompt, repo_root, timeout_s, profile_cfg=prof, overlay_path=overlay_path
+        )
+        proc = exec_fn(cmd, stdin_text, repo_root, timeout_s)
+        parsed = _parse_runner_output("dsh", proc, default_hint=hint)
+        parsed["provider_used"] = prov
+        parsed["model_used"] = mod
+        parsed["effort_used"] = eff_used or "(none)"
+        parsed["stdout"] = proc.stdout or ""
+        parsed["stderr"] = proc.stderr or ""
+        if parsed.get("ok"):
+            return parsed
+
+        err_msg = str(parsed.get("error") or "failed")
+        if (
+            fallback_effort
+            and eff_used
+            and eff_used != fallback_effort
+            and re.search(r"UNSUPPORTED_REASONING_EFFORT|does not support reasoning", err_msg, re.IGNORECASE)
+        ):
+            fb_overlay, fb_eff = _build_dsh_overlay_patch(
+                state_dir,
+                profile=dsh_profile,
+                provider=prov,
+                model=mod,
+                reasoning_effort=fallback_effort,
+                fallback_reasoning_effort=fallback_effort,
+                allow_effort_inject=False,
+                dsh_home=dsh_home,
+            )
+            cmd_fb, stdin_fb, hint_fb = build_runner_invocation(
+                "dsh", binary, prompt, repo_root, timeout_s, profile_cfg=prof, overlay_path=fb_overlay
+            )
+            proc_fb = exec_fn(cmd_fb, stdin_fb, repo_root, timeout_s)
+            parsed_fb = _parse_runner_output("dsh", proc_fb, default_hint=hint_fb)
+            parsed_fb["provider_used"] = prov
+            parsed_fb["model_used"] = mod
+            parsed_fb["effort_used"] = fb_eff or "(none)"
+            parsed_fb["stdout"] = proc_fb.stdout or ""
+            parsed_fb["stderr"] = proc_fb.stderr or ""
+            if parsed_fb.get("ok"):
+                return parsed_fb
+            err_msg = f"{err_msg} | fallback({fb_eff}): {parsed_fb.get('error', 'failed')}"
+            parsed = parsed_fb
+
+        errors.append(f"{prov}/{mod}: {err_msg[:180]}")
+        last_res = parsed
+
+    last_res["ok"] = False
+    last_res["error"] = " | ".join(errors)[:500]
+    return last_res
+
+
+def _invoke_single_runner(
+    *,
+    runner: str,
+    binary: str,
+    prompt: str,
+    repo_root: Path,
+    state_dir: Path,
+    timeout_s: int,
+    profiles: dict[str, dict[str, Any]],
+    exec_fn: Callable[[list[str], str, Path, int], subprocess.CompletedProcess[str]],
+    dsh_home: Path | None = None,
+) -> dict[str, Any]:
+    prof = profiles.get(runner, DEFAULT_RUNNER_PROFILES.get(runner, {}))
+    if runner == "dsh":
+        return _execute_dsh_with_routes(
+            binary=binary,
+            prompt=prompt,
+            repo_root=repo_root,
+            state_dir=state_dir,
+            timeout_s=timeout_s,
+            prof=prof,
+            exec_fn=exec_fn,
+            dsh_home=dsh_home,
+        )
+    tmp_dir = state_dir / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    last_msg_path = (tmp_dir / f"codex-last-{uuid.uuid4().hex[:6]}.txt") if runner == "codex" else None
+    cmd, stdin_text, hint = build_runner_invocation(
+        runner, binary, prompt, repo_root, timeout_s, profile_cfg=prof, output_last_path=last_msg_path
+    )
+    try:
+        proc = exec_fn(cmd, stdin_text, repo_root, timeout_s)
+        parsed = _parse_runner_output(runner, proc, default_hint=hint, output_last_path=last_msg_path)
+        parsed["stdout"] = proc.stdout or ""
+        parsed["stderr"] = proc.stderr or ""
+        parsed["provider_used"] = str(prof.get("mode") if runner == "agy" else "proxy/default")
+        parsed["model_used"] = str(prof.get("model") or "(default)")
+        parsed["effort_used"] = str(prof.get("reasoning_effort") or prof.get("effort") or "(default)")
+        return parsed
+    finally:
+        if last_msg_path is not None and last_msg_path.is_file():
+            try:
+                last_msg_path.unlink()
+            except OSError:
+                pass
+
+
+def smoke_test_runner(
+    runner: str,
+    *,
+    repo_root: Path,
+    state_dir: Path,
+    timeout_seconds: int = 90,
+    runner_fn: Callable[[list[str], str, Path, int], subprocess.CompletedProcess[str]] | None = None,
+    dsh_home: Path | None = None,
+) -> dict[str, Any]:
+    """Run a lightweight read-only JSON smoke test against one headless runner."""
+    name = (runner or "").strip().lower()
+    if name not in VALID_RUNNERS:
+        return {"ok": False, "runner": name, "error": f"Unknown runner: {name}"}
+    _reg, cfg = _load_registry_and_config(state_dir)
+    profiles = cfg.get("runner_profiles") or copy.deepcopy(DEFAULT_RUNNER_PROFILES)
+    prof = profiles.get(name, {})
+    binary = name if runner_fn else resolve_runner_binary(name)
+    if not binary:
+        return {"ok": False, "runner": name, "provider": "", "model": "", "effort": "", "latency_sec": 0.0, "error": f"CLI binary not found: {name}"}
+
+    prompt = f'Do not use any tools or touch any files. Reply with ONLY valid JSON: {{"ok": true, "runner": "{name}"}}'
+    exec_fn = runner_fn or _default_subprocess_runner
+    t0 = time.monotonic()
+    try:
+        raw = _invoke_single_runner(
+            runner=name,
+            binary=binary,
+            prompt=prompt,
+            repo_root=repo_root,
+            state_dir=state_dir,
+            timeout_s=timeout_seconds,
+            profiles=profiles,
+            exec_fn=exec_fn,
+            dsh_home=dsh_home,
+        )
+    except Exception as exc:
+        return {"ok": False, "runner": name, "provider": "", "model": str(prof.get("model") or ""), "effort": "", "latency_sec": round(time.monotonic() - t0, 2), "error": str(exc)[:300]}
+
+    elapsed = round(time.monotonic() - t0, 2)
+    text = str(raw.get("response_text") or "").strip()
+    parsed_ok = False
+    for cand in [*re.findall(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", text, re.I), text]:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict) and obj.get("ok") is True:
+                parsed_ok = True
+                break
+        except json.JSONDecodeError:
+            continue
+    ok = bool(raw.get("ok")) and parsed_ok
+    err = "" if ok else str(raw.get("error") or f"Invalid JSON response: {text[:200]}").strip()
+    return {
+        "ok": ok,
+        "runner": name,
+        "provider": str(raw.get("provider_used") or ""),
+        "model": str(raw.get("model_used") or prof.get("model") or "(default)"),
+        "effort": str(raw.get("effort_used") or prof.get("reasoning_effort") or prof.get("effort") or "(default)"),
+        "latency_sec": elapsed,
+        "error": err[:400],
+    }
+
+
 def execute_task(
     *,
     task_id: str,
@@ -730,6 +1586,7 @@ def execute_task(
     runner_override: str = "",
     now_utc: dt.datetime | None = None,
     runner_fn: Callable[[list[str], str, Path, int], subprocess.CompletedProcess[str]] | None = None,
+    dsh_home: Path | None = None,
 ) -> dict[str, Any]:
     reg, cfg = _load_registry_and_config(state_dir)
     op_tz = reg.get("operator_timezone", "Asia/Shanghai")
@@ -759,6 +1616,7 @@ def execute_task(
     )
 
     order = [runner_override] if runner_override else list(cfg.get("runner_order") or DEFAULT_RUNNER_ORDER)
+    profiles = cfg.get("runner_profiles") or copy.deepcopy(DEFAULT_RUNNER_PROFILES)
     health = get_runner_health(state_dir, runners=order, now_utc=ref)
     exec_fn = runner_fn or _default_subprocess_runner
     cd_mins = int(cfg.get("cooldown_minutes") or 30)
@@ -776,9 +1634,18 @@ def execute_task(
             attempts.append({"runner": rname, "skipped": "binary_not_found"})
             continue
 
-        cmd, stdin_text, hint = build_runner_invocation(rname, binary, prompt, repo_root, timeout_s)
         try:
-            proc = exec_fn(cmd, stdin_text, repo_root, timeout_s)
+            res = _invoke_single_runner(
+                runner=rname,
+                binary=binary,
+                prompt=prompt,
+                repo_root=repo_root,
+                state_dir=state_dir,
+                timeout_s=timeout_s,
+                profiles=profiles,
+                exec_fn=exec_fn,
+                dsh_home=dsh_home,
+            )
         except Exception as exc:
             err = str(exc)
             q_hit = bool(QUOTA_ERROR_RE.search(err))
@@ -786,29 +1653,66 @@ def execute_task(
             attempts.append({"runner": rname, "error": err, "quota_hit": q_hit})
             continue
 
-        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
-        if proc.returncode != 0:
-            q_hit = bool(QUOTA_ERROR_RE.search(combined))
-            record_runner_result(state_dir, runner=rname, ok=False, error=combined[:300], quota_hit=q_hit, cooldown_minutes=cd_mins, now_utc=ref)
-            attempts.append({"runner": rname, "returncode": proc.returncode, "quota_hit": q_hit, "error": combined[:200]})
+        combined = f"{res.get('response_text') or ''}\n{res.get('stderr') or ''}\n{res.get('error') or ''}".strip()
+        if not res.get("ok"):
+            err_msg = str(res.get("error") or combined or f"{rname} failed")[:300]
+            q_hit = bool(QUOTA_ERROR_RE.search(err_msg) or QUOTA_ERROR_RE.search(combined))
+            record_runner_result(state_dir, runner=rname, ok=False, error=err_msg, quota_hit=q_hit, cooldown_minutes=cd_mins, now_utc=ref)
+            attempts.append({"runner": rname, "quota_hit": q_hit, "error": err_msg[:200]})
             continue
 
         record_runner_result(state_dir, runner=rname, ok=True, now_utc=ref)
         log_file = state_dir / "logs" / "runs" / f"{run_id}.json"
-        _write_json_atomic(log_file, {"run_id": run_id, "task_id": task_id, "runner": rname, "slot_key": skey, "attempts": attempts, "stdout": proc.stdout, "stderr": proc.stderr})
+        _write_json_atomic(
+            log_file,
+            {
+                "run_id": run_id,
+                "task_id": task_id,
+                "runner": rname,
+                "provider_used": res.get("provider_used", ""),
+                "model_used": res.get("model_used", ""),
+                "effort_used": res.get("effort_used", ""),
+                "slot_key": skey,
+                "attempts": attempts,
+                "stdout": res.get("stdout", ""),
+                "stderr": res.get("stderr", ""),
+            },
+        )
 
-        match = NEEDS_INPUT_RE.search(combined)
+        hint = str(res.get("resume_hint") or "")
+        sid = str(res.get("session_id") or "")
+        resp_txt = str(res.get("response_text") or "")
+        match = NEEDS_INPUT_RE.search(f"{resp_txt}\n{res.get('stdout') or ''}")
         if match:
             title = match.group(1).strip()
             rev = record_review_item(state_dir, task_id=task_id, slot_key=skey, title=title, details=combined[:600], operator_tz=op_tz, now_utc=ref)
-            finish_slot_lease(state_dir, run_id=run_id, status="needs_human_input", runner=rname, resume_hint=hint, summary=title, log_path=str(log_file), now_utc=ref)
+            finish_slot_lease(state_dir, run_id=run_id, status="needs_human_input", runner=rname, native_session_id=sid, resume_hint=hint, summary=title, log_path=str(log_file), now_utc=ref)
             return {"ok": True, "task_id": task_id, "run_id": run_id, "status": "needs_human_input", "runner": rname, "review_item": rev, "attempts": attempts}
 
-        finish_slot_lease(state_dir, run_id=run_id, status="succeeded", runner=rname, resume_hint=hint, summary=(proc.stdout or "completed").strip()[:200], log_path=str(log_file), now_utc=ref)
-        return {"ok": True, "task_id": task_id, "run_id": run_id, "status": "succeeded", "runner": rname, "attempts": attempts}
+        finish_slot_lease(state_dir, run_id=run_id, status="succeeded", runner=rname, native_session_id=sid, resume_hint=hint, summary=(resp_txt or "completed").strip()[:200], log_path=str(log_file), now_utc=ref)
+        return {"ok": True, "task_id": task_id, "run_id": run_id, "status": "succeeded", "runner": rname, "provider_used": res.get("provider_used", ""), "model_used": res.get("model_used", ""), "effort_used": res.get("effort_used", ""), "attempts": attempts}
 
     finish_slot_lease(state_dir, run_id=run_id, status="failed", summary=f"All runners exhausted: {attempts}", now_utc=ref)
     return {"ok": False, "task_id": task_id, "run_id": run_id, "status": "failed", "attempts": attempts}
+
+
+def _spawn_detached_task(*, task_id: str, slot_key: str, repo_root: Path, state_dir: Path) -> int:
+    uv_bin = shutil.which("uv")
+    base_cmd = [uv_bin, "run", str(Path(__file__).resolve())] if uv_bin else [sys.executable, str(Path(__file__).resolve())]
+    cmd = [*base_cmd, "--root", str(repo_root.resolve()), "--state-dir", str(state_dir.resolve()), "run", "--id", task_id, "--slot-key", slot_key]
+    kwargs: dict[str, Any] = {
+        "cwd": str(repo_root),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kwargs)
+    return int(proc.pid)
 
 
 def run_tick(
@@ -817,7 +1721,9 @@ def run_tick(
     state_dir: Path,
     now_utc: dt.datetime | None = None,
     dry_run: bool = False,
+    dispatch_async: bool = False,
     runner_fn: Callable[[list[str], str, Path, int], subprocess.CompletedProcess[str]] | None = None,
+    spawner_fn: Callable[..., int] | None = None,
 ) -> dict[str, Any]:
     reg, cfg = _load_registry_and_config(state_dir)
     ref = ensure_utc(now_utc or utc_now())
@@ -833,6 +1739,32 @@ def run_tick(
                 continue
             slot = latest_due_slot(str(entry["cron"]), ref, lookback_minutes=15)
             if not slot:
+                continue
+            if dispatch_async and not dry_run and runner_fn is None:
+                peek = peek_slot_status(state_dir, task_id=tid, slot_key=slot, now_utc=ref)
+                if peek.get("claimed"):
+                    triggered.append(
+                        {
+                            "ok": True,
+                            "task_id": tid,
+                            "slot_key": slot,
+                            "status": peek.get("reason", "already_claimed"),
+                            "zero_token": True,
+                        }
+                    )
+                    continue
+                spawner = spawner_fn or _spawn_detached_task
+                pid = spawner(task_id=tid, slot_key=slot, repo_root=repo_root, state_dir=state_dir)
+                triggered.append(
+                    {
+                        "ok": True,
+                        "task_id": tid,
+                        "slot_key": slot,
+                        "status": "dispatched_async",
+                        "pid": pid,
+                        "zero_token": True,
+                    }
+                )
                 continue
             res = execute_task(
                 task_id=tid,
@@ -893,11 +1825,13 @@ def install_scheduler(
         if not dry_run:
             pyw.parent.mkdir(parents=True, exist_ok=True)
             pyw.write_text(
-                "import pathlib, subprocess, sys\n"
+                "import pathlib, shutil, subprocess, sys\n"
                 f"ctl = pathlib.Path({str(launcher_py)!r})\n"
                 f"repo = pathlib.Path({str(repo_root.resolve())!r})\n"
                 f"sdir = pathlib.Path({str(state_dir.resolve())!r})\n"
-                "subprocess.run([sys.executable, str(ctl), 'tick', '--root', str(repo), '--state-dir', str(sdir)], "
+                "uv_bin = shutil.which('uv')\n"
+                "base = [uv_bin, 'run', str(ctl)] if uv_bin else [sys.executable, str(ctl)]\n"
+                "subprocess.run([*base, '--root', str(repo), '--state-dir', str(sdir), 'tick', '--async'], "
                 "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), stdin=subprocess.DEVNULL)\n",
                 encoding="utf-8",
             )
@@ -913,8 +1847,9 @@ def install_scheduler(
         if not dry_run:
             cur = runner(["crontab", "-l"])
             existing = [ln for ln in (cur.stdout or "").splitlines() if marker not in ln]
-            uv_bin = shutil.which("uv") or sys.executable
-            cmd_line = f'*/{interval_minutes} * * * * {shlex.quote(uv_bin)} run {shlex.quote(str(launcher_py))} tick --root {shlex.quote(str(repo_root.resolve()))} {marker}'
+            uv_bin = shutil.which("uv")
+            cmd_prefix = f"{shlex.quote(uv_bin)} run" if uv_bin else shlex.quote(sys.executable)
+            cmd_line = f'*/{interval_minutes} * * * * {cmd_prefix} {shlex.quote(str(launcher_py))} --root {shlex.quote(str(repo_root.resolve()))} tick --async {marker}'
             proc = runner(["crontab", "-"], stdin_text="\n".join([*existing, cmd_line]) + "\n")
             if proc.returncode != 0:
                 return {"ok": False, "platform": plat, "identifier": task_name, "error": proc.stderr or proc.stdout}
@@ -925,8 +1860,13 @@ def install_scheduler(
         plist_path = home / "Library" / "LaunchAgents" / f"{label}.plist"
         if not dry_run:
             plist_path.parent.mkdir(parents=True, exist_ok=True)
-            uv_bin = shutil.which("uv") or sys.executable
-            payload = {"Label": label, "ProgramArguments": [uv_bin, "run", str(launcher_py), "tick", "--root", str(repo_root.resolve())], "StartInterval": interval_minutes * 60, "RunAtLoad": True}
+            uv_bin = shutil.which("uv")
+            prog_args = (
+                [uv_bin, "run", str(launcher_py), "--root", str(repo_root.resolve()), "tick", "--async"]
+                if uv_bin
+                else [sys.executable, str(launcher_py), "--root", str(repo_root.resolve()), "tick", "--async"]
+            )
+            payload = {"Label": label, "ProgramArguments": prog_args, "StartInterval": interval_minutes * 60, "RunAtLoad": True}
             plist_path.write_bytes(plistlib.dumps(payload))
             proc = runner(["launchctl", "load", str(plist_path)])
             if proc.returncode != 0:
@@ -1019,15 +1959,33 @@ def decommission_host(
     return {"ok": bool(uninst.get("ok")), "backup_zip": str(zip_path), "env_key_names": env_keys, "uninstall": uninst}
 
 
-def build_doctor_report(*, repo_root: Path, state_dir: Path, platform: str = "auto", cmd_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None) -> dict[str, Any]:
+def build_doctor_report(
+    *,
+    repo_root: Path,
+    state_dir: Path,
+    platform: str = "auto",
+    cmd_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    dsh_home: Path | None = None,
+) -> dict[str, Any]:
     reg, cfg = _load_registry_and_config(state_dir)
     op_tz = reg.get("operator_timezone", "Asia/Shanghai")
     ref = utc_now()
-    health = get_runner_health(state_dir, runners=cfg.get("runner_order") or DEFAULT_RUNNER_ORDER, now_utc=ref)
-    runners = [
-        {"priority": idx, "runner": r, "binary": resolve_runner_binary(r), **health.get(r, {})}
-        for idx, r in enumerate(cfg.get("runner_order") or DEFAULT_RUNNER_ORDER, 1)
-    ]
+    order = cfg.get("runner_order") or DEFAULT_RUNNER_ORDER
+    profiles = cfg.get("runner_profiles") or copy.deepcopy(DEFAULT_RUNNER_PROFILES)
+    health = get_runner_health(state_dir, runners=order, now_utc=ref)
+    runners: list[dict[str, Any]] = []
+    for idx, r in enumerate(order, 1):
+        prof = profiles.get(r, {})
+        item: dict[str, Any] = {
+            "priority": idx,
+            "runner": r,
+            "binary": resolve_runner_binary(r),
+            "profile": prof,
+            **health.get(r, {}),
+        }
+        if r == "dsh":
+            item["routes"] = resolve_dsh_routes(prof, dsh_home=dsh_home)
+        runners.append(item)
     open_reviews = 0
     if (state_dir / "state.db").is_file():
         with _open_db(state_dir) as conn:
@@ -1047,13 +2005,116 @@ def build_doctor_report(*, repo_root: Path, state_dir: Path, platform: str = "au
     }
 
 
+def parse_dsh_routes_spec(
+    spec: str,
+    *,
+    default_model: str = "",
+    default_effort: str = "max",
+) -> list[dict[str, Any]]:
+    routes: list[dict[str, Any]] = []
+    for raw_tok in (spec or "").split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        parts = [p.strip() for p in tok.split(":")]
+        prov = parts[0]
+        if not prov:
+            raise ValueError(f"Invalid route entry: {raw_tok}")
+        mod = (parts[1] if len(parts) >= 2 and parts[1] else "") or (
+            "deepseek-flash" if prov == "deepseek-official" and (not default_model or default_model == "deepseek-v4.1-flash") else default_model
+        )
+        raw_eff = parts[2].lower() if len(parts) >= 3 and parts[2] != "" else default_effort.lower()
+        eff = "" if raw_eff == "none" else raw_eff
+        routes.append({"provider": prov, "model": mod, "effort": eff, "enabled": True})
+    return routes
+
+
+def configure_dsh_routes(
+    state_dir: Path,
+    *,
+    routes_spec: str = "",
+    enable_official: bool = False,
+    disable_official: bool = False,
+    official_model: str = "",
+    official_effort: str = "",
+    official_priority: str = "",
+    auto_discover: str = "",
+    default_model: str = "",
+    default_effort: str = "",
+    dsh_home: Path | None = None,
+) -> dict[str, Any]:
+    _reg, cfg = _load_registry_and_config(state_dir)
+    profiles = cfg.get("runner_profiles") or {}
+    prof = dict(profiles.get("dsh", {}))
+
+    if default_model:
+        prof["default_model"] = default_model.strip()
+    if default_effort:
+        eff_d = default_effort.strip().lower()
+        prof["default_effort"] = "" if eff_d == "none" else eff_d
+    if auto_discover in {"true", "false"}:
+        prof["auto_discover_providers"] = auto_discover == "true"
+
+    def_mod = str(prof.get("default_model") or "").strip()
+    def_eff = str(prof.get("default_effort") or "max").strip()
+    existing_routes = [dict(r) for r in (prof.get("routes") or []) if isinstance(r, dict) and r.get("provider")]
+
+    if routes_spec.strip():
+        parsed = parse_dsh_routes_spec(routes_spec, default_model=def_mod, default_effort=def_eff)
+        if not parsed:
+            raise ValueError("Route list cannot be empty")
+        if "deepseek-official" not in {r["provider"] for r in parsed}:
+            prev_off = next((r for r in existing_routes if r.get("provider") == "deepseek-official"), None)
+            if prev_off is not None:
+                parsed.append(dict(prev_off))
+        routes = parsed
+    else:
+        routes = existing_routes
+
+    off_idx = next((i for i, r in enumerate(routes) if r.get("provider") == "deepseek-official"), -1)
+    if off_idx == -1 and any((enable_official, disable_official, official_model, official_effort, official_priority)):
+        routes.append({"provider": "deepseek-official", "model": "deepseek-flash", "effort": def_eff or "max", "enabled": False})
+        off_idx = len(routes) - 1
+
+    if off_idx != -1:
+        off_entry = dict(routes[off_idx])
+        if enable_official:
+            off_entry["enabled"] = True
+        if disable_official:
+            off_entry["enabled"] = False
+        if official_model:
+            off_entry["model"] = official_model.strip()
+        if official_effort:
+            oe = official_effort.strip().lower()
+            off_entry["effort"] = "" if oe == "none" else oe
+        routes[off_idx] = off_entry
+        if official_priority in {"first", "last"}:
+            routes.pop(off_idx)
+            if official_priority == "first":
+                routes.insert(0, off_entry)
+            else:
+                routes.append(off_entry)
+
+    prof["routes"] = routes
+    for stale_key in ("providers", "model", "reasoning_effort"):
+        prof.pop(stale_key, None)
+    profiles["dsh"] = prof
+    cfg["runner_profiles"] = profiles
+    _write_json_atomic(state_dir / "config.json", cfg)
+    return {
+        "ok": True,
+        "profile": prof,
+        "effective_routes": resolve_dsh_routes(prof, dsh_home=dsh_home),
+    }
+
+
 def export_plugin(dest: Path, *, overwrite: bool = False) -> dict[str, Any]:
     target = Path(dest).expanduser().resolve()
     target.mkdir(parents=True, exist_ok=True)
     manifest = {
         "name": "multi-agent-scheduler",
-        "version": "1.0.0",
-        "description": "Repo-hosted deterministic cron scheduler and headless multi-agent failover.",
+        "version": "1.1.0",
+        "description": "Repo-hosted deterministic cron scheduler, per-runner model/effort profiles, dynamic dsh routing, and headless multi-agent failover.",
         "skills": ["skills/multi-agent-scheduler"],
         "rules": ["rules/AGENTS.md"],
     }
@@ -1070,7 +2131,7 @@ def export_plugin(dest: Path, *, overwrite: bool = False) -> dict[str, Any]:
     if skill_dest.exists() and overwrite:
         shutil.rmtree(skill_dest)
     shutil.copytree(SKILL_ROOT, skill_dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".venv"))
-    return {"ok": True, "plugin_dir": str(target), "config_json_untouched": True}
+    return {"ok": True, "plugin_dir": str(target), "version": "1.1.0", "config_json_untouched": True}
 
 
 def main() -> int:
@@ -1095,9 +2156,15 @@ def main() -> int:
     p_add.add_argument("--timeout", type=int, default=300)
     p_add.add_argument("--json", action="store_true")
 
-    for cmd_name in ("list", "doctor", "pause-all", "resume-all"):
+    for cmd_name in ("list", "pause-all", "resume-all"):
         p = sub.add_parser(cmd_name)
         p.add_argument("--json", action="store_true")
+
+    p_doc = sub.add_parser("doctor")
+    p_doc.add_argument("--smoke-test", action="store_true")
+    p_doc.add_argument("--runner", default="")
+    p_doc.add_argument("--timeout", type=int, default=90)
+    p_doc.add_argument("--json", action="store_true")
 
     for cmd_name in ("enable", "disable"):
         p = sub.add_parser(cmd_name)
@@ -1114,6 +2181,37 @@ def main() -> int:
     p_ord = sub.add_parser("set-order")
     p_ord.add_argument("order_csv")
     p_ord.add_argument("--json", action="store_true")
+
+    p_prof = sub.add_parser("set-runner-profile")
+    p_prof.add_argument("runner", choices=VALID_RUNNERS)
+    p_prof.add_argument("--model", default=None)
+    p_prof.add_argument("--effort", default="")
+    p_prof.add_argument("--mode", default="")
+    p_prof.add_argument("--skip-permissions", default="", choices=("", "true", "false"))
+    p_prof.add_argument("--auto-discover", default="", choices=("", "true", "false"))
+    p_prof.add_argument("--permission-mode", default="")
+    p_prof.add_argument("--allowed-tools", default="")
+    p_prof.add_argument("--json", action="store_true")
+
+    p_dsh_prov = sub.add_parser("dsh-providers")
+    p_dsh_prov.add_argument("--profile", default="")
+    p_dsh_prov.add_argument("--json", action="store_true")
+
+    p_dsh_rt = sub.add_parser("set-dsh-routes")
+    p_dsh_rt.add_argument("--routes", default="")
+    p_dsh_rt.add_argument("--enable-official", action="store_true")
+    p_dsh_rt.add_argument("--disable-official", action="store_true")
+    p_dsh_rt.add_argument("--official-model", default="")
+    p_dsh_rt.add_argument("--official-effort", default="")
+    p_dsh_rt.add_argument("--official-priority", default="", choices=("", "first", "last"))
+    p_dsh_rt.add_argument("--auto-discover", default="", choices=("", "true", "false"))
+    p_dsh_rt.add_argument("--default-model", default="")
+    p_dsh_rt.add_argument("--default-effort", default="")
+    p_dsh_rt.add_argument("--json", action="store_true")
+
+    p_rst = sub.add_parser("reset-health")
+    p_rst.add_argument("--runner", default="")
+    p_rst.add_argument("--json", action="store_true")
 
     p_inst = sub.add_parser("install")
     p_inst.add_argument("--interval", type=int, default=5)
@@ -1134,6 +2232,7 @@ def main() -> int:
     p_tick = sub.add_parser("tick")
     p_tick.add_argument("--now-utc", default="")
     p_tick.add_argument("--dry-run", action="store_true")
+    p_tick.add_argument("--async", dest="async_mode", action="store_true")
     p_tick.add_argument("--json", action="store_true")
 
     p_run = sub.add_parser("run")
@@ -1197,6 +2296,75 @@ def main() -> int:
         cfg["runner_order"] = order
         _write_json_atomic(sdir / "config.json", cfg)
         return _emit({"ok": True, "runner_order": order})
+    if cmd == "set-runner-profile":
+        _, cfg = _load_registry_and_config(sdir)
+        profiles = cfg.get("runner_profiles") or {}
+        prof = dict(profiles.get(args.runner, {}))
+        if args.runner == "dsh":
+            if args.auto_discover in {"true", "false"}:
+                prof["auto_discover_providers"] = args.auto_discover == "true"
+            if args.model is not None:
+                prof["default_model"] = args.model.strip()
+            if args.effort:
+                ev = args.effort.strip().lower()
+                prof["default_effort"] = "" if ev == "none" else ev
+        else:
+            if args.model is not None:
+                prof["model"] = args.model.strip()
+            if args.effort:
+                ev = args.effort.strip().lower()
+                if args.runner == "codex":
+                    prof["reasoning_effort"] = ev
+                else:
+                    prof["effort"] = ev
+            if args.mode:
+                prof["mode"] = args.mode.strip()
+            if args.skip_permissions in {"true", "false"}:
+                prof["skip_permissions"] = args.skip_permissions == "true"
+            if args.permission_mode:
+                prof["permission_mode"] = args.permission_mode.strip()
+            if args.allowed_tools:
+                prof["allowed_tools"] = args.allowed_tools.strip()
+        profiles[args.runner] = prof
+        cfg["runner_profiles"] = profiles
+        _write_json_atomic(sdir / "config.json", cfg)
+        return _emit({"ok": True, "runner": args.runner, "profile": prof})
+    if cmd == "dsh-providers":
+        _, cfg = _load_registry_and_config(sdir)
+        dsh_prof = dict((cfg.get("runner_profiles") or {}).get("dsh", {}))
+        prof_name = (args.profile or dsh_prof.get("profile") or "headless").strip()
+        return _emit(
+            {
+                "ok": True,
+                "profile": prof_name,
+                "auto_discover_providers": bool(dsh_prof.get("auto_discover_providers", True)),
+                "providers": discover_dsh_providers(profile=prof_name),
+                "configured_routes": dsh_prof.get("routes") or [],
+                "effective_routes": resolve_dsh_routes(dsh_prof),
+            }
+        )
+    if cmd == "set-dsh-routes":
+        try:
+            res = configure_dsh_routes(
+                sdir,
+                routes_spec=args.routes,
+                enable_official=args.enable_official,
+                disable_official=args.disable_official,
+                official_model=args.official_model,
+                official_effort=args.official_effort,
+                official_priority=args.official_priority,
+                auto_discover=args.auto_discover,
+                default_model=args.default_model,
+                default_effort=args.default_effort,
+            )
+            return _emit(res)
+        except ValueError as exc:
+            return _emit({"ok": False, "error": str(exc)})
+    if cmd == "reset-health":
+        target = (args.runner or "").strip().lower()
+        if target and target not in VALID_RUNNERS:
+            return _emit({"ok": False, "error": f"Invalid runner: {target}"})
+        return _emit({"ok": True, "runner": target or "all", "cleared": reset_runner_health(sdir, runner=target)})
     if cmd == "install":
         return _emit(install_scheduler(repo_root=repo_root, state_dir=sdir, interval_minutes=args.interval, platform=args.platform, dry_run=args.dry_run))
     if cmd == "uninstall":
@@ -1205,11 +2373,21 @@ def main() -> int:
         return _emit(decommission_host(repo_root=repo_root, state_dir=sdir, backup_dest=args.backup_dest, platform=args.platform))
     if cmd == "tick":
         ref = parse_utc_iso(args.now_utc) if args.now_utc else None
-        return _emit(run_tick(repo_root=repo_root, state_dir=sdir, now_utc=ref, dry_run=args.dry_run))
+        return _emit(run_tick(repo_root=repo_root, state_dir=sdir, now_utc=ref, dry_run=args.dry_run, dispatch_async=args.async_mode))
     if cmd == "run":
         return _emit(execute_task(task_id=args.id, repo_root=repo_root, state_dir=sdir, slot_key=args.slot_key, force=args.force, dry_run=args.dry_run, runner_override=args.runner))
     if cmd == "doctor":
-        return _emit(build_doctor_report(repo_root=repo_root, state_dir=sdir))
+        rep = build_doctor_report(repo_root=repo_root, state_dir=sdir)
+        if getattr(args, "smoke_test", False):
+            target_r = (getattr(args, "runner", "") or "").strip().lower()
+            if target_r and target_r not in VALID_RUNNERS:
+                return _emit({"ok": False, "error": f"Invalid runner: {target_r}"})
+            _, cfg_now = _load_registry_and_config(sdir)
+            targets = [target_r] if target_r else list(cfg_now.get("runner_order") or DEFAULT_RUNNER_ORDER)
+            smoke_res = [smoke_test_runner(rn, repo_root=repo_root, state_dir=sdir, timeout_seconds=args.timeout) for rn in targets]
+            rep["smoke_tests"] = smoke_res
+            rep["ok"] = all(bool(x.get("ok")) for x in smoke_res)
+        return _emit(rep)
     if cmd == "logs":
         rows: list[dict[str, Any]] = []
         if (sdir / "state.db").is_file():

@@ -20,16 +20,22 @@ Everything lives cleanly under `.agent-scheduler/` inside the target repository 
 2. **Market / task trigger TZ**: Each task uses `CRON_TZ=<IANA_TZ> <5-field cron>` (e.g. `CRON_TZ=Europe/London 35 9-16 * * 1-5`), evaluated via `zoneinfo` + `tzdata` for exact DST transitions.
 3. **Operator display**: All CLI diagnostics, `logs`, `doctor`, and `REVIEW_INBOX.md` headers format timestamps in `operator_timezone` (default `Asia/Shanghai`).
 
-## 3. Headless Runner Adapters
+## 3. Headless Runner Adapters & Profiles
 
-Default failover order: `agy -> dsh -> codex -> claude`.
+Default failover order: `agy -> dsh -> codex -> claude`. Per-runner model, effort, mode, and route settings live under `runner_profiles` in `.agent-scheduler/config.json`.
 
-| Runner | Non-interactive invocation | Prompt transport |
+| Runner | Default Non-Interactive Flags | Prompt Transport |
 | --- | --- | --- |
-| `agy` | `--input-format stream-json --output-format stream-json --mode auto --print-timeout <N>s` | NDJSON on `stdin` |
-| `dsh` | `--profile headless --json --permission-mode workspace-write --approval-policy never -` | Raw text on `stdin` |
-| `codex` | `exec --json -s workspace-write --approve-for-me -C <repo> -` | Raw text on `stdin` |
-| `claude` | `-p --output-format json --session-id <uuid> --allowedTools Read,Write,Edit,Glob,Grep` | Raw text on `stdin` |
+| `agy` | `--input-format stream-json --output-format stream-json --mode accept-edits --effort high --dangerously-skip-permissions --print-timeout <N>s` (plus `--model` if set) | NDJSON on `stdin` |
+| `dsh` | `--profile headless [--patch <overlay.yml>] --json --permission-mode workspace-write --approval-policy never -` | Raw text on `stdin` |
+| `codex` | `exec --json --approve-for-me -c model_reasoning_effort="high" [-m <model>] -C <repo> -` (uses `-s workspace-write` only when `approve_for_me` is false) | Raw text on `stdin` |
+| `claude` | `-p --output-format json --session-id <uuid> --effort max --permission-mode bypassPermissions --allowedTools <tools>` (plus `--model` if set) | Raw text on `stdin` |
+
+### Dynamic `dsh` Provider Discovery & Reasoning Effort Overlays
+
+- `discover_dsh_providers()` merges `llm-pi-ai` providers from `~/.dsh/profiles/headless/cordis.patch.yml` and `desktop/cordis.patch.yml` (emitting metadata and credential reference names only, never secret values) alongside built-in `deepseek-official`.
+- `_normalize_yaml_keys()` restores YAML 1.1 unquoted boolean keys (`False -> "off"`, `True -> "on"`) and writes temporary `--patch` overlays as JSON (strict YAML 1.2) so `max` reasoning effort passes Cordis schema validation cleanly.
+- If a route rejects a reasoning level with `UNSUPPORTED_REASONING_EFFORT`, `scheduler_ctl.py` retries once on the same provider with `fallback_reasoning_effort` before moving to the next configured or auto-discovered route.
 
 When stderr/stdout matches quota or rate-limit signatures (`429`, `quota`, `rate limit`, `resource_exhausted`, `insufficient credits`), `runner_health` sets `cooldown_until_utc = now + cooldown_minutes` and immediately tries the next runner.
 
@@ -39,7 +45,7 @@ Every prompt runs with an injected UTC + operator-TZ header instructing the head
 
 ## 5. OS Tick & Host Migration
 
-- **Windows**: `schtasks /Create /F /SC MINUTE /MO <N> /TN \AgentScheduler\<repo-slug>` launching `pythonw.exe` silently (`CREATE_NO_WINDOW`).
-- **Linux**: User `crontab` entry marked `# AGENT_SCHEDULER_<repo-slug>`.
-- **macOS**: User `~/Library/LaunchAgents/io.agent-scheduler.<repo-slug>.plist` loaded via `launchctl`.
+- **Windows**: `schtasks /Create /F /SC MINUTE /MO <N> /TN \AgentScheduler\<repo-slug>` launching `pythonw.exe` silently (`CREATE_NO_WINDOW`) to run `tick --async` (preferring `uv run` when available).
+- **Linux**: User `crontab` entry marked `# AGENT_SCHEDULER_<repo-slug>` running `tick --async`.
+- **macOS**: User `~/Library/LaunchAgents/io.agent-scheduler.<repo-slug>.plist` loaded via `launchctl` running `tick --async`.
 - **Clean retirement & migration**: `retire <id>` moves a task to `retired_automations` while keeping historical `slot_leases` rows; `uninstall` removes the OS tick with zero-residual check; `decommission` creates a portable `.zip` state archive and prints `.env` key names (never secret values) before uninstalling.
