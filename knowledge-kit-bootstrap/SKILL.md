@@ -50,11 +50,12 @@ uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-re
 ## 3. Iterate & Upgrade Existing Repositories (Zero Business Pollution)
 
 1. **Three-tier workflow**: Prototype in sandbox (`agent_daily_chat`) -> publish generic updates to `deerdeerdeerdee/my-skills` -> pull into business repos (`foreign-trade`, etc.). Never edit generic skills directly in a business repo.
+   - **Previewing local `my-skills` edits**: Never run `npx skills add <local-path>` inside a business repo (it overwrites `skills-lock.json`'s upstream GitHub source). Push `my-skills` first and pull from `deerdeerdeerdee/my-skills`, or temporarily copy only the edited script files for local verification without touching `skills-lock.json`.
 2. **Routine skill/guardrail upgrade** (refreshes both `.agents/skills/` and `.claude/skills/` with zero Git diff in business repos):
    ```bash
    npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -a antigravity claude-code --copy -y
    ```
-   *(On Windows `--copy` mode, `npx skills update -p -y` only refreshes `.agents/skills/`; if used, follow with `setup-repo --upgrade` below to sync `.claude/skills/`.)*
+   *(Keep both `.agents/skills/` and `.claude/skills/` on Windows — never delete `.claude/skills/` as a "duplicate", because Claude Code and multi-agent failover depend on it without symlink pitfalls. Note `npx skills update -p -y` only refreshes `.agents/skills/`; if used, follow with `setup-repo --upgrade` below to sync `.claude/skills/`.)*
 3. **Entry-rule or slash-command template upgrade**:
    ```bash
    uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-repo --root . --with-commands --upgrade
@@ -65,6 +66,7 @@ uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-re
 
 - **Generic cross-repo skills (`my-skills`)**: Maintain domain-agnostic skills in `my-skills` (distributed via `npx skills add ... --copy -y`; ignored by business `.gitignore`). Promote repo-created skills here once generalized cleanly without private brand/path ties.
 - **Project-owned skills (business repo)**: Keep domain-bound skills in `<repo>/.agents/skills/<name>/` and allowlist them in `.gitignore` (`!.agents/skills/<name>/`) so `git clone` migrates them automatically; verify via `knowledge_guard.py check-skill --path .agents/skills --repo-root . --strict-tracking`.
+- **CI validation boundary**: Because generic skills (`knowledge_guard.py`) are gitignored in business repos, CI (`check.yml`) must NOT invoke `.agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` directly on a clean checkout or commit generic skills into business Git. Validate allowlisted project-owned skills inside the repo's own native checker (e.g., `scripts/check-docs.mjs` reading `.gitignore`'s `!.agents/skills/<name>/` allowlist).
 - Never commit domain notes, `.video2agent/`, cookies, `.dsh-project-memory/`, or local paths into `my-skills`.
 - Before pushing: run `uv run video-knowledge-ingest/scripts/test_knowledge_guard.py -v` and `check-skill` (`ERROR=0`).
 - **CLI graduation**: When `knowledge_guard.py` subcommands grow, wrap them with `pyproject.toml` (`[project.scripts]`) for `uv tool install` / `uvx` without changing CLI flags or `SKILL.md`.
