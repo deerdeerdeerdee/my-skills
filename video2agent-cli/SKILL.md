@@ -47,7 +47,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 | | `video2agent candidates <video_id> --json` | `--query`, `--limit`, `--images` | Candidate shots for a query |
 | | `video2agent perceive <video_id> --brief --json` | `--start`, `--end`, `--fps` | Motion/cut/change numeric map (>10m requires window) |
 | **Cache & Cleanup** | `video2agent stats --json` | — | Inspect local `~/.video2agent` storage usage and counts |
-| | `video2agent gc --json` | `--sources --older-than-days 30 --max-gb 10`, `--purge`, `--dry-run` | Free cached video media (keeping index) or `--purge` retired records completely |
+| | `video2agent gc --json` | `--sources --older-than-days 30 --max-gb 15`, `--purge`, `--dry-run` | Free cached video media (keeping index); pass explicit `--sources --older-than-days --max-gb` with `--dry-run` first (since `--auto` may use built-in `7d/20GB` defaults instead of `config.json`) |
 
 ## Operating Rules
 
