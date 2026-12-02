@@ -117,7 +117,7 @@ def _find_hygiene_issues(text: str, rel_label: str) -> list[dict[str, str]]:
         })
     for match in _TEXT_TAG_RE.finditer(text):
         tag = match.group(0)
-        if "<源ID>" in tag or "<ID>" in tag or "..." in tag or "<条款" in tag:
+        if "<源ID>" in tag or "源ID §" in tag or "<ID>" in tag or "..." in tag or "<条款" in tag:
             continue
         if not _TEXT_VALID_RE.fullmatch(tag):
             issues.append({
@@ -203,13 +203,13 @@ def cmd_guide(args: argparse.Namespace) -> int:
             },
             {
                 "name": "check-skill",
-                "when": "After creating or editing any SKILL.md directory",
-                "example": "uv run <skill>/scripts/knowledge_guard.py check-skill --path path/to/skill-dir",
+                "when": "After creating or editing any SKILL.md directory (optionally pass --repo-root to catch untracked repo skills)",
+                "example": "uv run <skill>/scripts/knowledge_guard.py check-skill --path .agents/skills --repo-root . --strict-tracking",
             },
             {
                 "name": "check-anchors",
-                "when": "Scan Markdown files for redirect URLs, broken/aged text anchors (--stale-days), or privacy leaks (opt-in --check-index)",
-                "example": "uv run <skill>/scripts/knowledge_guard.py check-anchors --path path/to/notes",
+                "when": "Scan Markdown files for redirect URLs, broken/aged anchors, privacy leaks, and optional --ledger 1:1 source-doc coverage",
+                "example": "uv run <skill>/scripts/knowledge_guard.py check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage",
             },
         ],
         "graduation_path": (
@@ -362,11 +362,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 _PIPELINE_RULES_EN = """## Video & Primary-Text Knowledge Pipeline
 
 - Distilling videos/primary texts: load `video-knowledge-ingest` first; inspect repo docs and execution skills before writing.
-- Generate human-reading illustrated source docs under `<topic>/源文档/` (excluded from default Agent execution context), keep execution rules in plain repository language (no framework jargon), and present rule conflicts via a 5-part decision card.
+- Separate L1/L2/L3 cleanly: keep L1 execution docs/skills minimal and plain-language (no framework jargon), store L2 human-reading illustrated docs under repo-root `视频学习/` (excluded from default daily context, used by humans and as an Agent cross-machine detail cache), and keep L3 raw media/transcripts in `~/.video2agent/` plus optional cloud backup. Present rule conflicts via a 5-part decision card.
 - After distilling into the repository, check live project status/queues and output a concrete **Immediate Actions vs. Deferred Reserve** checklist so insights translate into action immediately.
 - Treat retained knowledge as a supplement, never replacing base world knowledge; cite `[TEXT <ID> § ... @ YYYY-MM-DD]` for policy/legal rules.
-- Guardrails via `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`, plus any native repo check scripts (on a fresh clone, restore local skills first with `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y`).
-- Place project-owned skills directly under `.agents/skills/<name>/` (allowlisted in `.gitignore`).
+- Verify with `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` (`check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`, `check-skill --path .agents/skills --repo-root .`) plus native repo checks. On a fresh clone, restore generic skills with `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y`.
+- Classify created/updated skills explicitly: allowlist repo-bound skills under `.agents/skills/<name>/` in `.gitignore` (so `git clone` migrates them), and promote reusable domain-agnostic skills to `my-skills`.
 - If a subagent returns `L2_PENDING_ROOT_REVIEW`, the Root Agent must dispatch an independent read-only L2 reviewer and pass `verify-gates --require-semantic` before release.
 - Treat `.dsh-project-memory/` as a local cache only; promote durable cross-Agent insights via `inspect-dsh-memory` into tracked repo files.
 """
@@ -374,12 +374,12 @@ _PIPELINE_RULES_EN = """## Video & Primary-Text Knowledge Pipeline
 _PIPELINE_RULES_ZH = """## 视频与文档学习规则
 
 - 学视频或外部文章前先加载 `video-knowledge-ingest`，看懂本仓目录再动笔。
-- 给人类阅读的图文源文档放入 `<专题>/源文档/`（不进日常执行上下文），执行正文跟着本仓原有大白话写，不套工程黑话。
+- 分清三层定位：日常干活只读 L1 执行文档与技能，给人复习的 L2 图文源文档统一放根目录 `视频学习/`（默认不进日常上下文，跨端回查细节时再按需打开），原始视频与逐字稿放 L3 本机 `~/.video2agent/` 与云盘冷备。
 - 每次视频或外部资料学习落仓后，必须结合项目现状与在途队列，区分“立即启动项”与“后置储备项”，直接给出可马上执行的行动清单。
-- 与本仓现行铁律冲突时不擅自改动，列清依据发决策卡请人拍板。
-- 收尾用 `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` 复核，并跑通本仓既有校验。新克隆缺目录时先跑 `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y` 装回本地。
+- 跟着本仓原有大白话写，不套工程黑话，与现行铁律冲突时列清依据发决策卡请人拍板。
+- 收尾用 `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` 复核（含 `check-anchors --ledger` 覆盖检查与 `check-skill --repo-root .` 防丢检查），并跑通本仓既有校验。新克隆缺目录时先跑 `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y` 装回本地。
+- 技能分流治理：绑定本仓业务的项目专属技能放在 `.agents/skills/<技能名>/` 并加入 `.gitignore` 白名单随仓迁移，剔除私域后可跨项目复用的通用技能上收进 `my-skills`。
 - 子代理若回传 `L2_PENDING_ROOT_REVIEW`，必须由主会话派只读子代理审完并跑过 `verify-gates --require-semantic` 才算放行。
-- 项目自研技能放在根目录 `.agents/skills/<技能名>/`，由 `.gitignore` 白名单纳管。
 - `.dsh-project-memory/` 只作本地缓存。跨端通用经验用 `inspect-dsh-memory` 挑出后写进正文。
 """
 
@@ -1271,6 +1271,93 @@ def _audit_single_skill(skill_dir: Path) -> dict[str, Any]:
     }
 
 
+_KNOWN_TOOLKIT_SKILLS = frozenset({
+    "video2agent-cli",
+    "video-knowledge-ingest",
+    "knowledge-kit-bootstrap",
+    "layered-documentation-governance",
+    "multi-agent-scheduler",
+    "soho-opportunity-discovery",
+    "agent-browser-local",
+})
+
+
+def _check_repo_skill_tracking(
+    repo_root: Path, strict: bool
+) -> tuple[list[dict[str, str]], list[dict[str, str]], dict[str, Any]]:
+    """Audit `.agents/skills/` against `.gitignore` allowlist so repo-owned skills stay tracked."""
+    errors: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+    gitignore_path = repo_root / ".gitignore"
+    skills_root = repo_root / ".agents" / "skills"
+
+    allowlisted: list[str] = []
+    skills_ignored = False
+    if gitignore_path.is_file():
+        active_lines = [
+            ln.strip()
+            for ln in _read_utf8(gitignore_path).splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")
+        ]
+        skills_ignored = any(
+            ln in {".agents/", ".agents/*", ".agents/skills/", ".agents/skills/*"}
+            for ln in active_lines
+        ) and ("!.agents/skills/*" not in active_lines)
+        for ln in active_lines:
+            m = re.match(r"^!\.agents/skills/([^/\s]+)/?$", ln)
+            if m and m.group(1) not in allowlisted:
+                allowlisted.append(m.group(1))
+
+    lock_skills: set[str] = set()
+    lock_path = repo_root / "skills-lock.json"
+    if lock_path.is_file():
+        try:
+            lock_data = json.loads(_read_utf8(lock_path))
+            if isinstance(lock_data, dict) and isinstance(lock_data.get("skills"), dict):
+                lock_skills = {str(k) for k in lock_data["skills"].keys()}
+        except json.JSONDecodeError:
+            pass
+
+    for name in allowlisted:
+        if not (skills_root / name / "SKILL.md").is_file():
+            errors.append({
+                "code": "ALLOWLISTED_SKILL_MISSING",
+                "detail": f"Allowlisted in .gitignore but missing .agents/skills/{name}/SKILL.md",
+            })
+
+    untracked: list[str] = []
+    installed_dirs: list[str] = []
+    if skills_root.is_dir():
+        for sd in sorted(skills_root.iterdir()):
+            if not sd.is_dir() or not (sd / "SKILL.md").is_file():
+                continue
+            installed_dirs.append(sd.name)
+            if (
+                skills_ignored
+                and sd.name not in allowlisted
+                and sd.name not in _KNOWN_TOOLKIT_SKILLS
+                and sd.name not in lock_skills
+            ):
+                untracked.append(sd.name)
+                bucket = errors if strict else warnings
+                bucket.append({
+                    "code": "UNTRACKED_PROJECT_SKILL",
+                    "detail": (
+                        f".agents/skills/{sd.name}/ is ignored by .gitignore; add "
+                        f"`!.agents/skills/{sd.name}/` to .gitignore or promote to my-skills."
+                    ),
+                })
+
+    stats = {
+        "repo_root": str(repo_root),
+        "skills_ignored_by_gitignore": skills_ignored,
+        "allowlisted": allowlisted,
+        "installed": installed_dirs,
+        "untracked_project_skills": untracked,
+    }
+    return errors, warnings, stats
+
+
 def cmd_check_skill(args: argparse.Namespace) -> int:
     target = Path(args.path)
     if not target.exists():
@@ -1287,10 +1374,26 @@ def cmd_check_skill(args: argparse.Namespace) -> int:
         skill_dirs = children if children else [target]
 
     reports = [_audit_single_skill(sd) for sd in skill_dirs]
-    err_count = sum(len(r["errors"]) for r in reports)
-    warn_count = sum(len(r["warnings"]) for r in reports)
+    tracking_info: dict[str, Any] | None = None
+    tracking_errors: list[dict[str, str]] = []
+    tracking_warnings: list[dict[str, str]] = []
+    if args.repo_root:
+        rr = Path(args.repo_root).resolve()
+        if not rr.is_dir():
+            return _emit(
+                {"ok": False, "error": f"Repo root not found: {rr}", "remedies": ["Pass an existing --repo-root directory"]},
+                [f"[ERROR] Repo root not found: {rr}"],
+                args.json,
+                2,
+            )
+        tracking_errors, tracking_warnings, tracking_info = _check_repo_skill_tracking(
+            rr, bool(args.strict_tracking)
+        )
+
+    err_count = sum(len(r["errors"]) for r in reports) + len(tracking_errors)
+    warn_count = sum(len(r["warnings"]) for r in reports) + len(tracking_warnings)
     ok = err_count == 0
-    remedies = [e["detail"] for r in reports for e in r["errors"]]
+    remedies = [e["detail"] for r in reports for e in r["errors"]] + [e["detail"] for e in tracking_errors]
 
     lines = [f"[check-skill] skills={len(reports)} | ERROR={err_count} | WARN={warn_count}"]
     for r in reports:
@@ -1301,9 +1404,26 @@ def cmd_check_skill(args: argparse.Namespace) -> int:
             lines.append(f"    [ERROR] ({e['code']}) {e['detail']}")
         for w in r["warnings"]:
             lines.append(f"    [WARN ] ({w['code']}) {w['detail']}")
+    if tracking_info is not None:
+        lines.append(
+            f"  tracking: allowlisted={len(tracking_info['allowlisted'])} | untracked={len(tracking_info['untracked_project_skills'])}"
+        )
+        for e in tracking_errors:
+            lines.append(f"    [ERROR] ({e['code']}) {e['detail']}")
+        for w in tracking_warnings:
+            lines.append(f"    [WARN ] ({w['code']}) {w['detail']}")
 
     return _emit(
-        {"ok": ok, "skills": reports, "error_count": err_count, "warning_count": warn_count, "remedies": remedies},
+        {
+            "ok": ok,
+            "skills": reports,
+            "tracking": tracking_info,
+            "tracking_errors": tracking_errors,
+            "tracking_warnings": tracking_warnings,
+            "error_count": err_count,
+            "warning_count": warn_count,
+            "remedies": remedies,
+        },
         lines,
         args.json,
         0 if ok else 1,
@@ -1424,6 +1544,52 @@ def _check_local_images(
     return errors, warnings, local_images
 
 
+def _check_ledger_coverage(
+    ledger_path: Path, md_files: list[Path], strict: bool
+) -> tuple[list[dict[str, str]], list[dict[str, str]], dict[str, Any]]:
+    """Verify every `ingested` entry in the triage ledger has a matching L2 study doc."""
+    raw = json.loads(_read_utf8(ledger_path))
+    entries = raw.get("entries") if isinstance(raw, dict) else {}
+    if not isinstance(entries, dict):
+        entries = {}
+
+    doc_names = [
+        md.name.lower()
+        for md in md_files
+        if md.name.lower() not in {"readme.md", "索引.md"}
+    ]
+    ingested_items = sorted(
+        (str(k), v)
+        for k, v in entries.items()
+        if isinstance(v, dict) and v.get("status") == "ingested"
+    )
+    missing_ids: list[str] = []
+    cov_errors: list[dict[str, str]] = []
+    cov_warnings: list[dict[str, str]] = []
+    for key, meta in ingested_items:
+        tokens = {tok.lower() for tok in _extract_source_tokens(key) if tok}
+        if ":" in key and "://" not in key:
+            suffix = key.split(":", 1)[1].strip().lower()
+            if len(suffix) >= 3:
+                tokens.add(suffix)
+        covered = any(tok in fname for fname in doc_names for tok in tokens)
+        if not covered:
+            missing_ids.append(key)
+            title = str(meta.get("title") or "").strip()
+            detail = f"Ingested source `{key}` ({title or 'untitled'}) has no illustrated study doc."
+            bucket = cov_errors if strict else cov_warnings
+            bucket.append({"code": "MISSING_SOURCE_DOC", "location": ledger_path.name, "detail": detail})
+
+    covered_count = len(ingested_items) - len(missing_ids)
+    stats = {
+        "ingested_count": len(ingested_items),
+        "covered_count": covered_count,
+        "missing_count": len(missing_ids),
+        "missing_ids": missing_ids,
+    }
+    return cov_errors, cov_warnings, stats
+
+
 def cmd_check_anchors(args: argparse.Namespace) -> int:
     target = Path(args.path)
     if not target.exists():
@@ -1511,6 +1677,30 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
         errors.extend(i_err)
         warnings.extend(i_warn)
 
+    coverage_stats: dict[str, Any] | None = None
+    if args.ledger:
+        ledger_path = Path(args.ledger)
+        if not ledger_path.is_file():
+            return _emit(
+                {"ok": False, "error": f"Ledger file not found: {ledger_path}", "remedies": ["Pass a valid --ledger path"]},
+                [f"[ERROR] Ledger file not found: {ledger_path}"],
+                args.json,
+                2,
+            )
+        try:
+            c_err, c_warn, coverage_stats = _check_ledger_coverage(
+                ledger_path, md_files, bool(args.strict_coverage)
+            )
+        except json.JSONDecodeError as exc:
+            return _emit(
+                {"ok": False, "error": f"Invalid ledger JSON: {exc}", "remedies": [f"Inspect {ledger_path}"]},
+                [f"[ERROR] Invalid JSON in {ledger_path}: {exc}"],
+                args.json,
+                2,
+            )
+        errors.extend(c_err)
+        warnings.extend(c_warn)
+
     ok = len(errors) == 0
     remedies = [f"{e['location']}: {e['detail']}" for e in errors]
     lines = [
@@ -1519,6 +1709,10 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
     if index_stats:
         lines.append(
             f"  index: {index_stats['index_lines']}/100 lines | active_assertions={index_stats['active_assertions']} | archived={index_stats['archived_assertions']}"
+        )
+    if coverage_stats:
+        lines.append(
+            f"  coverage: {coverage_stats['covered_count']}/{coverage_stats['ingested_count']} ingested videos have study docs (missing={coverage_stats['missing_count']})"
         )
     for e in errors:
         lines.append(f"  [ERROR] ({e['code']}) {e['location']}: {e['detail']}")
@@ -1538,6 +1732,7 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
             "stale_mentions": stale_hits,
             "stale_locations": stale_locations,
             "index_stats": index_stats,
+            "coverage_stats": coverage_stats,
             "errors": errors,
             "warnings": warnings,
             "remedies": remedies,
@@ -1648,14 +1843,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_fb.add_argument("--json", action="store_true", help="Emit JSON output")
     p_fb.set_defaults(func=cmd_check_feedback)
 
-    p_sk = sub.add_parser("check-skill", help="Audit SKILL.md compliance (naming, links, size, hygiene)")
+    p_sk = sub.add_parser("check-skill", help="Audit SKILL.md compliance (naming, links, size, hygiene, .gitignore tracking)")
     p_sk.add_argument("--path", required=True, help="Skill directory (or folder of skills)")
+    p_sk.add_argument("--repo-root", help="Optional repo root to check .gitignore allowlist coverage for .agents/skills/")
+    p_sk.add_argument("--strict-tracking", action="store_true", help="Treat untracked project skills in .agents/skills/ as ERROR instead of WARN")
     p_sk.add_argument("--json", action="store_true", help="Emit JSON output")
     p_sk.set_defaults(func=cmd_check_skill)
 
-    p_an = sub.add_parser("check-anchors", help="Scan Markdown files for redirect URLs, bad/stale anchors, or privacy leaks")
+    p_an = sub.add_parser("check-anchors", help="Scan Markdown files for redirect URLs, bad/stale anchors, privacy leaks, or missing study docs")
     p_an.add_argument("--path", required=True, help="Markdown file or directory to inspect")
     p_an.add_argument("--check-index", help="Optional opt-in index.md path for bidirectional KE-* coverage")
+    p_an.add_argument("--ledger", help="Optional .agents/.video-triage-ledger.json path to verify 1:1 L2 study-doc coverage")
+    p_an.add_argument("--strict-coverage", action="store_true", help="Treat missing L2 study docs for ingested ledger entries as ERROR")
     p_an.add_argument("--stale-days", type=int, default=180, help="Warn on [TEXT ...] anchors older than N days (0 disables, default: 180)")
     p_an.add_argument("--today", help="Override YYYY-MM-DD reference date for --stale-days")
     p_an.add_argument("--list-stale", action="store_true", help="List file:line locations for all stale markers found")

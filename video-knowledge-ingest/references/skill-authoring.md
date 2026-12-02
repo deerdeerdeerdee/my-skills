@@ -8,11 +8,19 @@
 1. 同类工作流在不同对话里**反复复用 ≥2 次**且固定有多步交接规范；
 2. 已有超过 5 条实操细节或高危红线，单写进大文档容易在执行时被漏看。
 
-## 2. 落位规则（根目录可见性）
+## 2. 两层技能资产分级与跨电脑迁移规范
 
-Agent 启动时通常只扫描仓库根目录下的技能，切勿把可用技能藏进深层子目录：
-- **本项目专属技能**：直接放在根目录 `.agents/skills/<skill-name>/`，并在 `.gitignore` 用白名单保留追踪（如 `!.agents/skills/<skill-name>/`）。
-- **全项目通用工具技能**：放在个人工具仓（如 `my-skills`），各项目通过 `npx skills add ... --copy -y` 按需装入（由 `.agents/skills/*` 忽略）。
+学完视频后新造或迭代的技能必须明确归属，避免换电脑丢失或污染通用仓：
+
+| 技能类型 | 适用范围 | 存放与 Git 追踪规则 | 换新电脑迁移方式 |
+|---|---|---|---|
+| **项目专属技能** | 绑定本仓品牌名、域名、表结构、特定站点或业务脚本的技能 | 放在本仓根目录 **`.agents/skills/<skill-name>/`**，并**必须在 `.gitignore` 加入白名单 `!.agents/skills/<skill-name>/`**，绝对不要藏进深层子目录 | 随业务仓 **`git clone`** 自动完整迁移 |
+| **跨项目通用技能** | 剥离品牌与私有路径后，在别的项目/赛道也能直接复用的方法或工具 | **上收晋升到个人通用技能仓（如 `my-skills`）** 统一维护；在业务仓中由 `.agents/skills/*` 忽略，不在业务仓重复提交代码 | 新环境执行 **`npx skills add <owner>/my-skills ... --copy -y`** 一键装回 |
+
+- **强制防漏追查**：每次新建或大幅改造 `.agents/skills/` 下的技能后，必须运行下方带 `--repo-root .` 的检查，确认没有任何项目专属技能漏加 `.gitignore` 白名单：
+  ```bash
+  uv run <技能目录>/scripts/knowledge_guard.py check-skill --path .agents/skills --repo-root . --strict-tracking
+  ```
 
 ## 3. “薄外壳 + 自解释工具 + 兼容大小模型”写作规范
 

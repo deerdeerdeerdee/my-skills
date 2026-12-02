@@ -61,8 +61,10 @@ uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-re
    ```
    *(If `video2agent-cli/SKILL.md` changed, refresh any global IDE plugin copy separately.)*
 
-## 4. Keep `my-skills` Clean & CLI Graduation Path
+## 4. Two-Tier Skill Assets (`my-skills` vs Repo-Owned) & CLI Graduation
 
-- Maintain only cross-repo generic skills in `my-skills`. Never commit domain notes, `.video2agent/`, cookies, `.dsh-project-memory/`, or local paths.
+- **Generic cross-repo skills (`my-skills`)**: Maintain domain-agnostic skills in `my-skills` (distributed via `npx skills add ... --copy -y`; ignored by business `.gitignore`). Promote repo-created skills here once generalized cleanly without private brand/path ties.
+- **Project-owned skills (business repo)**: Keep domain-bound skills in `<repo>/.agents/skills/<name>/` and allowlist them in `.gitignore` (`!.agents/skills/<name>/`) so `git clone` migrates them automatically; verify via `knowledge_guard.py check-skill --path .agents/skills --repo-root . --strict-tracking`.
+- Never commit domain notes, `.video2agent/`, cookies, `.dsh-project-memory/`, or local paths into `my-skills`.
 - Before pushing: run `uv run video-knowledge-ingest/scripts/test_knowledge_guard.py -v` and `check-skill` (`ERROR=0`).
 - **CLI graduation**: When `knowledge_guard.py` subcommands grow, wrap them with `pyproject.toml` (`[project.scripts]`) for `uv tool install` / `uvx` without changing CLI flags or `SKILL.md`.

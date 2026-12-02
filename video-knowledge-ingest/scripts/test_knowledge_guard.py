@@ -525,9 +525,96 @@ class TestKnowledgeGuard(unittest.TestCase):
 
     def test_pipeline_rules_include_action_list_and_source_docs(self) -> None:
         self.assertIn("立即启动项", kg._PIPELINE_RULES_ZH)
-        self.assertIn("源文档/", kg._PIPELINE_RULES_ZH)
+        self.assertIn("视频学习/", kg._PIPELINE_RULES_ZH)
         self.assertNotIn("；", kg._PIPELINE_RULES_ZH)
         self.assertIn("Immediate Actions vs. Deferred Reserve", kg._PIPELINE_RULES_EN)
+        self.assertIn("视频学习/", kg._PIPELINE_RULES_EN)
+
+    def test_check_anchors_ledger_coverage(self) -> None:
+        repo = self.tmp / "cov_repo"
+        study_dir = repo / "视频学习" / "douyin-demo"
+        study_dir.mkdir(parents=True)
+        ledger = repo / ".agents" / ".video-triage-ledger.json"
+        ledger.parent.mkdir(parents=True)
+        ledger.write_text(
+            json.dumps({
+                "version": 1,
+                "entries": {
+                    "douyin:7680496009134700395": {"status": "ingested", "title": "Custom Data"},
+                    "douyin:7682325245856236521": {"status": "ingested", "title": "Price Match"},
+                    "douyin:9999999999999999999": {"status": "skipped", "title": "Ad"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        (study_dir / "README.md").write_text("# Index\n", encoding="utf-8")
+        (study_dir / "7680496009134700395-custom.md").write_text("# Doc 1\n", encoding="utf-8")
+
+        rc_warn, d_warn = self._run_json(["check-anchors", "--path", str(study_dir), "--ledger", str(ledger)])
+        self.assertEqual(rc_warn, 0)
+        self.assertEqual(d_warn["coverage_stats"]["covered_count"], 1)
+        self.assertEqual(d_warn["coverage_stats"]["missing_count"], 1)
+        self.assertEqual({w["code"] for w in d_warn["warnings"]}, {"MISSING_SOURCE_DOC"})
+
+        rc_strict, d_strict = self._run_json([
+            "check-anchors", "--path", str(study_dir), "--ledger", str(ledger), "--strict-coverage",
+        ])
+        self.assertEqual(rc_strict, 1)
+        self.assertEqual({e["code"] for e in d_strict["errors"]}, {"MISSING_SOURCE_DOC"})
+
+        (study_dir / "7682325245856236521-price.md").write_text("# Doc 2\n", encoding="utf-8")
+        rc_ok, d_ok = self._run_json([
+            "check-anchors", "--path", str(study_dir), "--ledger", str(ledger), "--strict-coverage",
+        ])
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(d_ok["coverage_stats"]["covered_count"], 2)
+        self.assertEqual(d_ok["coverage_stats"]["missing_count"], 0)
+
+    def test_check_skill_repo_tracking(self) -> None:
+        repo = self.tmp / "skill_track_repo"
+        skills_dir = repo / ".agents" / "skills"
+        for name in ("video-knowledge-ingest", "custom-ops", "brand-site"):
+            d = skills_dir / name
+            d.mkdir(parents=True)
+            (d / "SKILL.md").write_text(
+                f"---\nname: {name}\ndescription: Valid skill description for tracking test.\n---\nBody\n",
+                encoding="utf-8",
+            )
+        (repo / ".gitignore").write_text(
+            ".agents/*\n!.agents/skills/\n.agents/skills/*\n!.agents/skills/brand-site/\n",
+            encoding="utf-8",
+        )
+        (repo / "skills-lock.json").write_text(json.dumps({"skills": {"extra-lock-skill": {}}}), encoding="utf-8")
+
+        rc_w, d_w = self._run_json(["check-skill", "--path", str(skills_dir), "--repo-root", str(repo)])
+        self.assertEqual(rc_w, 0)
+        self.assertEqual(d_w["tracking"]["untracked_project_skills"], ["custom-ops"])
+        self.assertEqual({w["code"] for w in d_w["tracking_warnings"]}, {"UNTRACKED_PROJECT_SKILL"})
+
+        rc_s, d_s = self._run_json([
+            "check-skill", "--path", str(skills_dir), "--repo-root", str(repo), "--strict-tracking",
+        ])
+        self.assertEqual(rc_s, 1)
+        self.assertEqual({e["code"] for e in d_s["tracking_errors"]}, {"UNTRACKED_PROJECT_SKILL"})
+
+        (repo / ".gitignore").write_text(
+            ".agents/*\n!.agents/skills/\n.agents/skills/*\n"
+            "!.agents/skills/brand-site/\n!.agents/skills/custom-ops/\n",
+            encoding="utf-8",
+        )
+        rc_ok, d_ok = self._run_json([
+            "check-skill", "--path", str(skills_dir), "--repo-root", str(repo), "--strict-tracking",
+        ])
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(d_ok["tracking"]["untracked_project_skills"], [])
+
+        (repo / ".gitignore").write_text(
+            ".agents/*\n!.agents/skills/\n.agents/skills/*\n!.agents/skills/ghost-skill/\n",
+            encoding="utf-8",
+        )
+        rc_miss, d_miss = self._run_json(["check-skill", "--path", str(skills_dir), "--repo-root", str(repo)])
+        self.assertEqual(rc_miss, 1)
+        self.assertIn("ALLOWLISTED_SKILL_MISSING", {e["code"] for e in d_miss["tracking_errors"]})
 
 
 if __name__ == "__main__":
