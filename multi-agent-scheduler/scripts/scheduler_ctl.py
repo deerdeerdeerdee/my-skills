@@ -34,6 +34,9 @@ STATE_DIRNAME = ".agent-scheduler"
 DEFAULT_RUNNER_ORDER = ["agy", "dsh", "codex", "claude"]
 VALID_RUNNERS = tuple(DEFAULT_RUNNER_ORDER)
 SKILL_ROOT = Path(__file__).resolve().parent.parent
+PRIORITY_QUEUE_FILE = "priority-queue.json"
+VALID_PRIORITY_STATUSES = ("approved", "done", "cancelled", "skipped")
+VALID_DESKTOP_APPS = ("", "ego-lite")
 
 VALID_PI_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 DEEPSEEK_OFFICIAL_EFFORTS = ("off", "low", "high", "max")
@@ -535,6 +538,10 @@ def add_task(
     prompt_source: str = "",
     precheck_cmd: str = "",
     timeout_seconds: int = 300,
+    desktop_app: str = "",
+    desktop_probe_cmd: str = "",
+    desktop_launch_cmd: str = "",
+    desktop_wait_seconds: int = 20,
     repo_root: str | Path | None = None,
     state_dir: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -542,6 +549,9 @@ def add_task(
     tid = re.sub(r"[^a-zA-Z0-9_-]+", "-", task_id.strip()).strip("-").lower()
     if not tid:
         raise ValueError("task_id must not be empty")
+    norm_desktop_app = (desktop_app or "").strip().lower()
+    if norm_desktop_app not in VALID_DESKTOP_APPS:
+        raise ValueError(f"Unsupported desktop_app: {desktop_app!r}; valid: {VALID_DESKTOP_APPS}")
     if prompt_source:
         content = Path(prompt_source).read_text(encoding="utf-8-sig")
     elif prompt_text:
@@ -555,7 +565,7 @@ def add_task(
     prompt_rel = f"prompts/{tid}.md"
     (sdir / prompt_rel).write_text(content.rstrip() + "\n", encoding="utf-8")
 
-    entry = {
+    entry: dict[str, Any] = {
         "id": tid,
         "display_name": name.strip() or tid,
         "cron": cron.strip(),
@@ -563,6 +573,14 @@ def add_task(
         "precheck_cmd": precheck_cmd.strip(),
         "timeout_seconds": int(timeout_seconds),
     }
+    if norm_desktop_app:
+        entry["desktop_app"] = norm_desktop_app
+    if desktop_probe_cmd.strip():
+        entry["desktop_probe_cmd"] = desktop_probe_cmd.strip()
+    if desktop_launch_cmd.strip():
+        entry["desktop_launch_cmd"] = desktop_launch_cmd.strip()
+    if norm_desktop_app or desktop_probe_cmd.strip() or desktop_launch_cmd.strip():
+        entry["desktop_wait_seconds"] = max(2, int(desktop_wait_seconds))
     automations.append(entry)
     reg["automations"] = automations
     _write_json_atomic(sdir / "registry.json", reg)
@@ -825,6 +843,146 @@ def reset_runner_health(state_dir: Path, runner: str = "") -> int:
         return int(cur.rowcount)
 
 
+def _operator_tz_for(state_dir: Path) -> str:
+    reg_path = state_dir / "registry.json"
+    if reg_path.is_file():
+        reg = _read_json(reg_path, {})
+        if isinstance(reg, dict) and reg.get("operator_timezone"):
+            return str(reg["operator_timezone"])
+    return "Asia/Shanghai"
+
+
+def _normalize_task_id_filter(raw: str) -> str:
+    txt = (raw or "").strip()
+    if not txt:
+        return ""
+    return re.sub(r"[^a-zA-Z0-9_-]+", "-", txt).strip("-").lower()
+
+
+def _priority_queue_path(state_dir: Path) -> Path:
+    return state_dir / PRIORITY_QUEUE_FILE
+
+
+def list_priority_items(
+    state_dir: Path,
+    *,
+    task_id: str = "",
+    include_closed: bool = False,
+    due_only: bool = False,
+    now_utc: dt.datetime | None = None,
+) -> list[dict[str, Any]]:
+    qpath = _priority_queue_path(state_dir)
+    if not qpath.is_file():
+        return []
+    raw = _read_json(qpath, [])
+    if not isinstance(raw, list):
+        return []
+    ref = ensure_utc(now_utc or utc_now())
+    norm_tid = _normalize_task_id_filter(task_id)
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        item_tid = _normalize_task_id_filter(str(item.get("task_id") or ""))
+        if norm_tid and item_tid and item_tid != norm_tid:
+            continue
+        st = str(item.get("status") or "").strip().lower()
+        if not include_closed and st != "approved":
+            continue
+        if due_only:
+            nb_raw = str(item.get("not_before_utc") or "").strip()
+            if nb_raw:
+                try:
+                    if parse_utc_iso(nb_raw) > ref:
+                        continue
+                except ValueError:
+                    pass
+        out.append(item)
+    return out
+
+
+def enqueue_priority_item(
+    state_dir: Path,
+    *,
+    task_id: str,
+    title: str,
+    payload: Any = None,
+    item_id: str = "",
+    not_before_utc: str = "",
+    approved_by: str = "operator",
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    title_s = (title or "").strip()
+    if not title_s:
+        raise ValueError("title must not be empty")
+    ref = ensure_utc(now_utc or utc_now())
+    nb_iso = ""
+    if (not_before_utc or "").strip():
+        nb_iso = to_utc_iso(parse_utc_iso(not_before_utc))
+    norm_tid = _normalize_task_id_filter(task_id)
+    iid = (item_id or "").strip() or f"prio-{ref.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    qpath = _priority_queue_path(state_dir)
+    rec: dict[str, Any] = {
+        "id": iid,
+        "task_id": norm_tid,
+        "title": title_s,
+        "payload": payload if payload is not None else {},
+        "status": "approved",
+        "approved_by": (approved_by or "operator").strip(),
+        "approved_at_utc": to_utc_iso(ref),
+        "not_before_utc": nb_iso,
+        "note": "",
+        "updated_at_utc": to_utc_iso(ref),
+    }
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with file_lock(state_dir / "priority-queue.lock"):
+        raw = _read_json(qpath, [])
+        items = [x for x in raw if isinstance(x, dict) and str(x.get("id") or "") != iid] if isinstance(raw, list) else []
+        items.append(rec)
+        _write_json_atomic(qpath, items)
+    op_tz = _operator_tz_for(state_dir)
+    inbox_path = render_review_inbox(state_dir, operator_tz=op_tz)
+    return {"ok": True, "item": rec, "queue_path": str(qpath), "inbox_path": str(inbox_path)}
+
+
+def update_priority_item_status(
+    state_dir: Path,
+    item_id: str,
+    *,
+    status: str,
+    note: str = "",
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    st = (status or "").strip().lower()
+    if st not in VALID_PRIORITY_STATUSES:
+        raise ValueError(f"Invalid priority status: {status!r}; valid: {VALID_PRIORITY_STATUSES}")
+    ref = ensure_utc(now_utc or utc_now())
+    qpath = _priority_queue_path(state_dir)
+    if not qpath.is_file():
+        return {"ok": False, "error": f"Priority queue not found: {qpath}"}
+    matched: dict[str, Any] | None = None
+    with file_lock(state_dir / "priority-queue.lock"):
+        raw = _read_json(qpath, [])
+        items = list(raw) if isinstance(raw, list) else []
+        for item in items:
+            if isinstance(item, dict) and str(item.get("id") or "").strip() == item_id.strip():
+                item["status"] = st
+                item["updated_at_utc"] = to_utc_iso(ref)
+                if note.strip():
+                    item["note"] = note.strip()
+                if st == "done":
+                    item["completed_at_utc"] = to_utc_iso(ref)
+                matched = dict(item)
+                break
+        if matched is not None:
+            _write_json_atomic(qpath, items)
+    if matched is None:
+        return {"ok": False, "error": f"Priority item not found: {item_id}"}
+    op_tz = _operator_tz_for(state_dir)
+    inbox_path = render_review_inbox(state_dir, operator_tz=op_tz)
+    return {"ok": True, "item": matched, "inbox_path": str(inbox_path)}
+
+
 def render_review_inbox(state_dir: Path, *, operator_tz: str = "Asia/Shanghai") -> Path:
     inbox_path = state_dir / "inbox" / "REVIEW_INBOX.md"
     inbox_path.parent.mkdir(parents=True, exist_ok=True)
@@ -837,11 +995,12 @@ def render_review_inbox(state_dir: Path, *, operator_tz: str = "Asia/Shanghai") 
                     "SELECT * FROM review_items WHERE status = 'open' ORDER BY created_at_utc DESC"
                 ).fetchall()
             ]
+    pending_prio = list_priority_items(state_dir, include_closed=False)
     lines = [
         "# Scheduled Task Review Inbox",
         "",
         f"- Updated: {format_operator_time(utc_now(), operator_tz)}",
-        f"- Open items: {len(open_rows)}",
+        f"- Open items: {len(open_rows)} | Pending priority items: {len(pending_prio)}",
         "",
     ]
     if not open_rows:
@@ -853,6 +1012,12 @@ def render_review_inbox(state_dir: Path, *, operator_tz: str = "Asia/Shanghai") 
             if row.get("details"):
                 lines.append(f"- Context: {row['details']}")
             lines.append("")
+    if pending_prio:
+        lines.extend(["", "## Priority Override Queue", ""])
+        for item in pending_prio:
+            target = str(item.get("task_id") or "") or "ALL"
+            nb = f" | not_before={item['not_before_utc']}" if item.get("not_before_utc") else ""
+            lines.append(f"- `{item['id']}` (`{target}`) **{item['title']}** | approved_by={item.get('approved_by', 'operator')}{nb}")
     inbox_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
     return inbox_path
 
@@ -1443,21 +1608,25 @@ def _default_subprocess_runner(cmd: list[str], stdin_text: str, cwd: Path, timeo
     )
 
 
-def _run_precheck(cmd_str: str, cwd: Path) -> tuple[bool, str]:
+def _run_precheck(cmd_str: str, cwd: Path, *, extra_env: dict[str, str] | None = None) -> tuple[bool, str]:
     if not cmd_str:
         return True, ""
-    proc = subprocess.run(
-        cmd_str,
-        shell=True,
-        cwd=str(cwd),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
+    run_kwargs: dict[str, Any] = {
+        "shell": True,
+        "cwd": str(cwd),
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 60,
         **windows_no_window_kwargs(True),
-    )
+    }
+    if extra_env:
+        merged_env = dict(os.environ)
+        merged_env.update(extra_env)
+        run_kwargs["env"] = merged_env
+    proc = subprocess.run(cmd_str, **run_kwargs)
     if proc.returncode == 10:
         return False, (proc.stdout or proc.stderr or "precheck returned exit 10 (skip)").strip()
     out = (proc.stdout or "").strip()
@@ -1469,6 +1638,202 @@ def _run_precheck(cmd_str: str, cwd: Path) -> tuple[bool, str]:
         except json.JSONDecodeError:
             pass
     return True, ""
+
+
+def _resolve_ego_browser_cli(env: dict[str, str] | None = None) -> str:
+    env_map = dict(os.environ)
+    if env:
+        env_map.update(env)
+    found = shutil.which("ego-browser", path=env_map.get("PATH"))
+    if found:
+        return found
+    home = Path(env_map.get("USERPROFILE") or env_map.get("HOME") or str(Path.home()))
+    local_app = Path(env_map.get("LOCALAPPDATA") or str(home / "AppData/Local"))
+    candidates = [
+        home / ".local/share/ego/active_version_dir/ego-browser.exe",
+        home / ".local/share/ego/active_version_dir/ego-browser",
+        home / ".local/bin/ego-browser.exe",
+        home / ".local/bin/ego-browser",
+        local_app / "ego/active_version_dir/ego-browser.exe",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def _find_ego_lite_executable(env: dict[str, str] | None = None) -> Path | None:
+    env_map = dict(os.environ)
+    if env:
+        env_map.update(env)
+    explicit = (env_map.get("EGO_LITE_EXE") or "").strip()
+    if explicit:
+        ep = Path(explicit)
+        if ep.is_file():
+            return ep
+    home = Path(env_map.get("USERPROFILE") or env_map.get("HOME") or str(Path.home()))
+    local_app = Path(env_map.get("LOCALAPPDATA") or str(home / "AppData/Local"))
+    candidates = [
+        Path("C:/Program Files/Citro Labs/ego lite/Application/ego.exe"),
+        Path("C:/Program Files (x86)/Citro Labs/ego lite/Application/ego.exe"),
+        local_app / "Programs/ego lite/ego.exe",
+        local_app / "Programs/ego-lite/ego.exe",
+        local_app / "Citro Labs/ego lite/Application/ego.exe",
+        Path("/Applications/ego lite.app/Contents/MacOS/ego"),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    for cli_name in ("ego", "ego-lite"):
+        on_path = shutil.which(cli_name, path=env_map.get("PATH"))
+        if on_path:
+            return Path(on_path)
+    return None
+
+
+def _run_desktop_probe(
+    *,
+    app: str,
+    cli_cmd: str,
+    probe_cmd: str,
+    cwd: Path | None,
+    probe_fn: Callable[[list[str] | str, int], Any] | None,
+) -> tuple[bool, str]:
+    target: list[str] | str
+    require_token = ""
+    if probe_cmd.strip():
+        target = probe_cmd.strip()
+        use_shell = True
+    else:
+        target = [
+            cli_cmd,
+            "nodejs",
+            "-e",
+            "const spaces = await listTaskSpaces(); console.log('ego-ready:' + spaces.length);",
+        ]
+        use_shell = False
+        require_token = "ego-ready"
+    try:
+        if probe_fn is not None:
+            proc = probe_fn(target, 20)
+        else:
+            proc = subprocess.run(
+                target,
+                shell=use_shell,
+                cwd=str(cwd) if cwd else None,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                **windows_no_window_kwargs(True),
+            )
+    except Exception as exc:
+        return False, str(exc)
+    rc = getattr(proc, "returncode", 1)
+    out = f"{getattr(proc, 'stdout', '') or ''}\n{getattr(proc, 'stderr', '') or ''}"
+    if rc == 0 and (not require_token or require_token in out):
+        return True, ""
+    return False, (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"exit={rc}").strip()
+
+
+def _launch_desktop_detached(
+    *,
+    launch_target: str | Path,
+    use_shell: bool,
+    cwd: Path | None,
+) -> None:
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd) if cwd else None,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        # Detached GUI process: intentionally omit CREATE_NO_WINDOW so Chromium/desktop UI paints cleanly
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    cmd: Any = str(launch_target) if use_shell else [str(launch_target)]
+    subprocess.Popen(cmd, shell=use_shell, **kwargs)
+
+
+def ensure_desktop_app_ready(
+    *,
+    desktop_app: str = "",
+    probe_cmd: str = "",
+    launch_cmd: str = "",
+    wait_seconds: int = 20,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    probe_fn: Callable[[list[str] | str, int], Any] | None = None,
+    launcher_fn: Callable[[str | Path], Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    app = (desktop_app or "").strip().lower()
+    p_cmd = (probe_cmd or "").strip()
+    l_cmd = (launch_cmd or "").strip()
+    if not app and not p_cmd:
+        return {"ok": True, "skipped": True, "launched": False, "summary": ""}
+    if app and app not in VALID_DESKTOP_APPS:
+        return {"ok": False, "launched": False, "reason": "unsupported_desktop_app", "summary": f"Unsupported desktop app: {app}"}
+
+    cli_cmd = ""
+    if app == "ego-lite" and not p_cmd:
+        cli_cmd = _resolve_ego_browser_cli(env)
+        if not cli_cmd:
+            if probe_fn is None:
+                return {"ok": False, "launched": False, "reason": "ego_browser_cli_missing", "summary": "ego-browser CLI not found on PATH or standard install locations"}
+            cli_cmd = "ego-browser"
+
+    ok, err = _run_desktop_probe(app=app, cli_cmd=cli_cmd, probe_cmd=p_cmd, cwd=cwd, probe_fn=probe_fn)
+    if ok:
+        return {"ok": True, "launched": False, "desktop_app": app or "custom", "summary": f"{app or 'desktop app'} ready"}
+
+    launch_target: str | Path | None = None
+    use_shell = False
+    if l_cmd:
+        launch_target = l_cmd
+        use_shell = True
+    elif app == "ego-lite":
+        exe = _find_ego_lite_executable(env)
+        if exe is None and launcher_fn is None:
+            return {"ok": False, "launched": False, "reason": "desktop_exe_missing", "error": err, "summary": f"Ego Lite executable not found: {err}"}
+        launch_target = exe or Path("ego.exe")
+    elif launcher_fn is None:
+        return {"ok": False, "launched": False, "reason": "desktop_launch_not_configured", "error": err, "summary": f"Desktop probe failed and no launch_cmd configured: {err}"}
+    else:
+        launch_target = p_cmd
+
+    try:
+        if launcher_fn is not None:
+            launcher_fn(launch_target)
+        else:
+            _launch_desktop_detached(launch_target=launch_target, use_shell=use_shell, cwd=cwd)
+    except Exception as exc:
+        return {"ok": False, "launched": False, "reason": "desktop_launch_failed", "error": str(exc), "summary": f"Failed to launch desktop app: {exc}"}
+
+    attempts = max(1, (max(2, int(wait_seconds)) + 1) // 2)
+    last_err = err
+    for _ in range(attempts):
+        sleep_fn(2.0)
+        ok, last_err = _run_desktop_probe(app=app, cli_cmd=cli_cmd, probe_cmd=p_cmd, cwd=cwd, probe_fn=probe_fn)
+        if ok:
+            return {"ok": True, "launched": True, "desktop_app": app or "custom", "launch_target": str(launch_target), "summary": f"Auto-launched {app or 'desktop app'} and passed probe"}
+
+    return {
+        "ok": False,
+        "launched": True,
+        "desktop_app": app or "custom",
+        "reason": "desktop_probe_timeout",
+        "error": last_err,
+        "summary": f"Launched {app or 'desktop app'} but probe did not succeed within {wait_seconds}s: {last_err}",
+    }
 
 
 def _execute_dsh_with_routes(
@@ -1677,6 +2042,22 @@ def smoke_test_runner(
     }
 
 
+def _format_priority_prompt_block(items: list[dict[str, Any]], state_dir: Path) -> str:
+    if not items:
+        return ""
+    ctl_script = Path(__file__).resolve()
+    lines = [
+        f"[PRIORITY OVERRIDE QUEUE] ({len(items)} approved one-off item(s) due before routine work)",
+        f"Process these items first. After each item succeeds, mark it done with: `uv run {ctl_script} --state-dir {state_dir} queue-mark <id> --status done` (or `--status skipped` if a precondition no longer holds).",
+    ]
+    for it in items:
+        payload_s = json.dumps(it.get("payload") or {}, ensure_ascii=False)
+        lines.append(
+            f"- id={it.get('id')} | title={it.get('title')} | approved_by={it.get('approved_by', 'operator')} | approved_at={it.get('approved_at_utc', '')} | payload={payload_s}"
+        )
+    return "\n".join(lines) + "\n\n"
+
+
 def execute_task(
     *,
     task_id: str,
@@ -1690,6 +2071,9 @@ def execute_task(
     now_utc: dt.datetime | None = None,
     runner_fn: Callable[[list[str], str, Path, int], subprocess.CompletedProcess[str]] | None = None,
     dsh_home: Path | None = None,
+    desktop_probe_fn: Callable[[list[str] | str, int], Any] | None = None,
+    desktop_launcher_fn: Callable[[str | Path], Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     reg, cfg = _load_registry_and_config(state_dir)
     op_tz = reg.get("operator_timezone", "Asia/Shanghai")
@@ -1707,15 +2091,54 @@ def execute_task(
         return {"ok": True, "task_id": task_id, "status": "already_claimed", "slot_key": skey, "existing_run_id": lease.get("existing_run_id")}
 
     run_id = lease["run_id"]
-    should_run, skip_reason = _run_precheck(str(entry.get("precheck_cmd") or ""), repo_root)
+    due_priority = list_priority_items(state_dir, task_id=task_id, due_only=True, now_utc=ref)
+    precheck_env = {
+        "SCHEDULER_PRIORITY_COUNT": str(len(due_priority)),
+        "SCHEDULER_PRIORITY_JSON": json.dumps(due_priority, ensure_ascii=False),
+    }
+    should_run, skip_reason = _run_precheck(str(entry.get("precheck_cmd") or ""), repo_root, extra_env=precheck_env)
     if not should_run:
         finish_slot_lease(state_dir, run_id=run_id, status="skipped_precheck", zero_token=True, summary=skip_reason, now_utc=ref)
         return {"ok": True, "task_id": task_id, "run_id": run_id, "status": "skipped_precheck", "zero_token": True, "summary": skip_reason}
+
+    desktop_check = ensure_desktop_app_ready(
+        desktop_app=str(entry.get("desktop_app") or ""),
+        probe_cmd=str(entry.get("desktop_probe_cmd") or ""),
+        launch_cmd=str(entry.get("desktop_launch_cmd") or ""),
+        wait_seconds=int(entry.get("desktop_wait_seconds") or 20),
+        cwd=repo_root,
+        probe_fn=desktop_probe_fn,
+        launcher_fn=desktop_launcher_fn,
+        sleep_fn=sleep_fn,
+    )
+    if not desktop_check.get("ok"):
+        summary = str(desktop_check.get("summary") or desktop_check.get("reason") or "Desktop app not ready")
+        rev = record_review_item(
+            state_dir,
+            task_id=task_id,
+            slot_key=skey,
+            title=f"Desktop app not ready: {summary[:140]}",
+            details=json.dumps(desktop_check, ensure_ascii=False),
+            operator_tz=op_tz,
+            now_utc=ref,
+        )
+        finish_slot_lease(state_dir, run_id=run_id, status="needs_human_input", zero_token=True, summary=summary, now_utc=ref)
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "run_id": run_id,
+            "status": "needs_human_input",
+            "zero_token": True,
+            "desktop_check": desktop_check,
+            "review_item": rev,
+        }
+
     prompt_body = (state_dir / entry["prompt_file"]).read_text(encoding="utf-8-sig")
+    priority_block = _format_priority_prompt_block(due_priority, state_dir)
     prompt = (
         f"[TIME CONTEXT] UTC={to_utc_iso(ref)} | Operator={format_operator_time(ref, op_tz)} | Cron={entry['cron']}\n"
         "[HUMAN HANDOFF] If context, inputs, or layout approval are missing, emit `NEEDS_HUMAN_INPUT: <short title>` instead of waiting interactively.\n\n"
-        f"{prompt_body}"
+        f"{priority_block}{prompt_body}"
     )
 
     order = [runner_override] if runner_override else list(cfg.get("runner_order") or DEFAULT_RUNNER_ORDER)
@@ -2124,6 +2547,7 @@ def build_doctor_report(
         "active_tasks": len(reg.get("automations", [])),
         "retired_tasks": len(reg.get("retired_automations", [])),
         "open_review_items": open_reviews,
+        "pending_priority_items": len(list_priority_items(state_dir, include_closed=False)),
         "runners": runners,
     }
     if plat == "windows":
@@ -2242,8 +2666,8 @@ def export_plugin(dest: Path, *, overwrite: bool = False) -> dict[str, Any]:
     target.mkdir(parents=True, exist_ok=True)
     manifest = {
         "name": "multi-agent-scheduler",
-        "version": "1.1.1",
-        "description": "Repo-hosted deterministic cron scheduler, per-runner model/effort profiles, dynamic dsh routing, and headless multi-agent failover.",
+        "version": "1.2.0",
+        "description": "Repo-hosted deterministic cron scheduler, priority one-off override queue, desktop browser readiness probe, per-runner model/effort profiles, dynamic dsh routing, and headless multi-agent failover.",
         "skills": ["skills/multi-agent-scheduler"],
         "rules": ["rules/AGENTS.md"],
     }
@@ -2253,14 +2677,15 @@ def export_plugin(dest: Path, *, overwrite: bool = False) -> dict[str, Any]:
         "# Multi-Agent Scheduler Rules\n\n"
         "- If a repository contains `.agent-scheduler/registry.json`, load `multi-agent-scheduler` before editing or creating scheduled jobs.\n"
         "- Do not create duplicate desktop-UI automations when OS tick scheduling is active.\n"
-        "- Keep timestamps stored as `UTC` internally and rendered in the configured `operator_timezone`.\n",
+        "- Keep timestamps stored as `UTC` internally and rendered in the configured `operator_timezone`.\n"
+        "- Route approved one-off overrides through `.agent-scheduler/priority-queue.json` (`queue-add` / `queue-mark`) before routine backlog, and check desktop browser/app readiness before waking headless LLM runners.\n",
         encoding="utf-8",
     )
     skill_dest = target / "skills" / "multi-agent-scheduler"
     if skill_dest.exists() and overwrite:
         shutil.rmtree(skill_dest)
     shutil.copytree(SKILL_ROOT, skill_dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".venv"))
-    return {"ok": True, "plugin_dir": str(target), "version": "1.1.1", "config_json_untouched": True}
+    return {"ok": True, "plugin_dir": str(target), "version": "1.2.0", "config_json_untouched": True}
 
 
 def main() -> int:
@@ -2283,6 +2708,10 @@ def main() -> int:
     p_add.add_argument("--prompt-file", default="")
     p_add.add_argument("--precheck-cmd", default="")
     p_add.add_argument("--timeout", type=int, default=300)
+    p_add.add_argument("--desktop-app", default="", choices=VALID_DESKTOP_APPS)
+    p_add.add_argument("--desktop-probe-cmd", default="")
+    p_add.add_argument("--desktop-launch-cmd", default="")
+    p_add.add_argument("--desktop-wait", type=int, default=20)
     p_add.add_argument("--json", action="store_true")
 
     for cmd_name in ("list", "pause-all", "resume-all"):
@@ -2391,6 +2820,35 @@ def main() -> int:
     p_exp.add_argument("--overwrite", action="store_true")
     p_exp.add_argument("--json", action="store_true")
 
+    p_qadd = sub.add_parser("queue-add")
+    p_qadd.add_argument("--task-id", default="", help="Target task ID (omit for any task)")
+    p_qadd.add_argument("--title", required=True)
+    p_qadd.add_argument("--payload-json", default="")
+    p_qadd.add_argument("--payload-file", default="")
+    p_qadd.add_argument("--not-before-utc", default="")
+    p_qadd.add_argument("--approved-by", default="operator")
+    p_qadd.add_argument("--id", dest="item_id", default="")
+    p_qadd.add_argument("--json", action="store_true")
+
+    p_qlist = sub.add_parser("queue-list")
+    p_qlist.add_argument("--task-id", default="")
+    p_qlist.add_argument("--all", dest="include_closed", action="store_true")
+    p_qlist.add_argument("--due-only", action="store_true")
+    p_qlist.add_argument("--json", action="store_true")
+
+    p_qmark = sub.add_parser("queue-mark")
+    p_qmark.add_argument("item_id")
+    p_qmark.add_argument("--status", required=True, choices=VALID_PRIORITY_STATUSES)
+    p_qmark.add_argument("--note", default="")
+    p_qmark.add_argument("--json", action="store_true")
+
+    p_desk = sub.add_parser("check-desktop")
+    p_desk.add_argument("--app", default="ego-lite", choices=("", "ego-lite"))
+    p_desk.add_argument("--probe-cmd", default="")
+    p_desk.add_argument("--launch-cmd", default="")
+    p_desk.add_argument("--wait", type=int, default=20)
+    p_desk.add_argument("--json", action="store_true")
+
     args = parser.parse_args()
     cmd = args.cmd or "doctor"
     repo_root = Path(args.root).resolve() if args.root else Path.cwd().resolve()
@@ -2404,7 +2862,23 @@ def main() -> int:
     if cmd == "init":
         return _emit(init_workspace(repo_root=repo_root, state_dir=sdir, operator_tz=args.operator_tz, runner_order=[x.strip() for x in args.order.split(",") if x.strip()]))
     if cmd == "add":
-        return _emit(add_task(task_id=args.id, name=args.name, cron=args.cron, prompt_text=args.prompt, prompt_source=args.prompt_file, precheck_cmd=args.precheck_cmd, timeout_seconds=args.timeout, repo_root=repo_root, state_dir=sdir))
+        return _emit(
+            add_task(
+                task_id=args.id,
+                name=args.name,
+                cron=args.cron,
+                prompt_text=args.prompt,
+                prompt_source=args.prompt_file,
+                precheck_cmd=args.precheck_cmd,
+                timeout_seconds=args.timeout,
+                desktop_app=args.desktop_app,
+                desktop_probe_cmd=args.desktop_probe_cmd,
+                desktop_launch_cmd=args.desktop_launch_cmd,
+                desktop_wait_seconds=args.desktop_wait,
+                repo_root=repo_root,
+                state_dir=sdir,
+            )
+        )
     if cmd == "list":
         reg, cfg = _load_registry_and_config(sdir)
         return _emit({"ok": True, "automations": reg.get("automations", []), "retired": reg.get("retired_automations", []), "paused_all": cfg.get("paused_all", False)})
@@ -2542,6 +3016,43 @@ def main() -> int:
         return _emit(resolve_review_item(sdir, args.item_id, operator_tz=reg.get("operator_timezone", "Asia/Shanghai")))
     if cmd == "export-plugin":
         return _emit(export_plugin(Path(args.dest), overwrite=args.overwrite))
+    if cmd == "queue-add":
+        payload_obj: Any = {}
+        if args.payload_file:
+            payload_obj = json.loads(Path(args.payload_file).read_text(encoding="utf-8-sig"))
+        elif args.payload_json:
+            payload_obj = json.loads(args.payload_json)
+        return _emit(
+            enqueue_priority_item(
+                sdir,
+                task_id=args.task_id,
+                title=args.title,
+                payload=payload_obj,
+                item_id=args.item_id,
+                not_before_utc=args.not_before_utc,
+                approved_by=args.approved_by,
+            )
+        )
+    if cmd == "queue-list":
+        rows = list_priority_items(
+            sdir,
+            task_id=args.task_id,
+            include_closed=args.include_closed,
+            due_only=args.due_only,
+        )
+        return _emit({"ok": True, "count": len(rows), "items": rows})
+    if cmd == "queue-mark":
+        return _emit(update_priority_item_status(sdir, args.item_id, status=args.status, note=args.note))
+    if cmd == "check-desktop":
+        return _emit(
+            ensure_desktop_app_ready(
+                desktop_app=args.app,
+                probe_cmd=args.probe_cmd,
+                launch_cmd=args.launch_cmd,
+                wait_seconds=args.wait,
+                cwd=repo_root,
+            )
+        )
     return 0
 
 

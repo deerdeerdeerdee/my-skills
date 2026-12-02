@@ -8,6 +8,7 @@ Everything lives cleanly under `.agent-scheduler/` inside the target repository 
 .agent-scheduler/
   registry.json          # Git-tracked task catalog & retired tombstones
   prompts/<id>.md        # Agent-neutral task prompts
+  priority-queue.json    # Operator-approved one-off override items & statuses
   config.json            # Host-local toggles, runner order, OS scheduler state
   state.db               # SQLite: slot_leases, runner_health, review_items
   inbox/REVIEW_INBOX.md  # Async human review workbench for NEEDS_HUMAN_INPUT items
@@ -49,3 +50,20 @@ Every prompt runs with an injected UTC + operator-TZ header instructing the head
 - **Linux**: User `crontab` entry marked `# AGENT_SCHEDULER_<repo-slug>` running `tick --async`.
 - **macOS**: User `~/Library/LaunchAgents/io.agent-scheduler.<repo-slug>.plist` loaded via `launchctl` running `tick --async`.
 - **Clean retirement & migration**: `retire <id>` moves a task to `retired_automations` while keeping historical `slot_leases` rows; `uninstall` removes the OS tick with zero-residual check; `decommission` creates a portable `.zip` state archive and prints `.env` key names (never secret values) before uninstalling.
+
+## 6. Priority One-Off Override Queue
+
+- Stored in `.agent-scheduler/priority-queue.json` and protected by `priority-queue.lock` + atomic replace.
+- Managed via `queue-add` (`--task-id`, `--title`, `--payload-json`/`--payload-file`, `--not-before-utc`, `--approved-by`), `queue-list`, and `queue-mark <id> --status done|skipped|cancelled|approved`.
+- During `execute_task()`, due approved items (`not_before_utc <= now_utc`) are exported to prechecks via `SCHEDULER_PRIORITY_COUNT` and `SCHEDULER_PRIORITY_JSON` and prepended as a `[PRIORITY OVERRIDE QUEUE]` directive ahead of the scheduled task prompt.
+- `REVIEW_INBOX.md` and `doctor` surface open priority-queue counts alongside open human-review items.
+
+## 7. Desktop App / Browser Readiness & Detached GUI Auto-Launch
+
+- Scheduled tasks can declare `desktop_app` (`ego-lite`) or custom `desktop_probe_cmd`, `desktop_launch_cmd`, and `desktop_wait_seconds`.
+- Before invoking any LLM runner, `execute_task()` runs the probe silently (`CREATE_NO_WINDOW` on Windows, `stdin=DEVNULL`). If offline, it spawns the GUI process detached (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` on Windows — **never** `CREATE_NO_WINDOW` on GUI apps — or `start_new_session=True` on POSIX) and polls at `2s` intervals up to `desktop_wait_seconds`.
+- If readiness still fails, `execute_task()` records a `review_items` entry, closes the slot lease with `status="needs_human_input"` and `zero_token=True`, and exits cleanly.
+- Built-in `ego-lite` adapter:
+  - Probes via `ego-browser nodejs -e "const spaces = await listTaskSpaces(); console.log('ego-ready:' + spaces.length);"` (do not pass `--timeout-ms` without `--session <id>`).
+  - Resolves `ego.exe` from `EGO_LITE_EXE`, standard `C:/Program Files/Citro Labs/ego lite/Application/ego.exe`, `%LOCALAPPDATA%/Programs/ego lite/ego.exe`, `/Applications/ego lite.app/Contents/MacOS/ego`, or `PATH`.
+  - Runs multi-step browser automation via fresh UTF-8 `.mjs` files (`--session <id> --timeout-ms 120000 -e "(await import('file:///...')).default"`) and calls `await task.handOff()` + `NEEDS_HUMAN_INPUT:` immediately on login/QR/2FA/CAPTCHA screens without bypassing.

@@ -187,11 +187,11 @@ class TestMultiAgentScheduler(unittest.TestCase):
             dest = Path(tmp) / "plugin-out"
             res = ctl.export_plugin(dest)
             self.assertTrue(res["ok"])
-            self.assertEqual(res["version"], "1.1.1")
+            self.assertEqual(res["version"], "1.2.0")
             self.assertTrue(res["config_json_untouched"])
             manifest = json.loads((dest / "plugin.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["name"], "multi-agent-scheduler")
-            self.assertEqual(manifest["version"], "1.1.1")
+            self.assertEqual(manifest["version"], "1.2.0")
             self.assertTrue((dest / "rules" / "AGENTS.md").is_file())
             self.assertTrue((dest / "skills" / "multi-agent-scheduler" / "SKILL.md").is_file())
 
@@ -679,6 +679,168 @@ class TestMultiAgentScheduler(unittest.TestCase):
                 p_flags = int(spawn_calls[0]["kwargs"]["creationflags"])
                 self.assertTrue(p_flags & 0x08000000)  # CREATE_NO_WINDOW
                 self.assertFalse(p_flags & 0x00000008)  # DETACHED_PROCESS must not be combined
+
+    def test_priority_override_queue_lifecycle_prompt_injection_and_inbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            state = repo / ".agent-scheduler"
+            repo.mkdir()
+            ctl.init_workspace(repo_root=repo, state_dir=state)
+            ctl.add_task(
+                task_id="outbox-sync",
+                name="Outbox Sync",
+                cron="CRON_TZ=UTC 0 9 * * 1-5",
+                prompt_text="Process routine queue.",
+                precheck_cmd=(
+                    f'"{sys.executable}" -c "import os, sys; '
+                    "sys.exit(0 if int(os.environ.get('SCHEDULER_PRIORITY_COUNT', '0')) > 0 else 10)\""
+                ),
+                repo_root=repo,
+                state_dir=state,
+            )
+
+            now = dt.datetime(2026, 12, 2, 9, 0, tzinfo=dt.timezone.utc)
+            due_add = ctl.enqueue_priority_item(
+                state,
+                task_id="outbox-sync",
+                item_id="prio-due-1",
+                title="Resend verified contact",
+                payload={"target": "alice@example.org", "mode": "override"},
+                approved_by="Alice",
+                now_utc=now,
+            )
+            self.assertTrue(due_add["ok"])
+            future_add = ctl.enqueue_priority_item(
+                state,
+                task_id="outbox-sync",
+                item_id="prio-future-1",
+                title="Delayed hold item",
+                not_before_utc="2026-12-03T09:00:00Z",
+                now_utc=now,
+            )
+            self.assertTrue(future_add["ok"])
+
+            self.assertEqual(len(ctl.list_priority_items(state, task_id="outbox-sync", due_only=True, now_utc=now)), 1)
+            inbox_txt = (state / "inbox" / "REVIEW_INBOX.md").read_text(encoding="utf-8")
+            self.assertIn("Pending priority items: 2", inbox_txt)
+            self.assertIn("Resend verified contact", inbox_txt)
+            doc = ctl.build_doctor_report(repo_root=repo, state_dir=state)
+            self.assertEqual(doc["pending_priority_items"], 2)
+
+            seen_prompts: list[str] = []
+
+            def ok_runner(cmd: list[str], stdin_text: str, _cwd: Path, _timeout: int) -> subprocess.CompletedProcess[str]:
+                seen_prompts.append(stdin_text)
+                return subprocess.CompletedProcess(cmd, 0, stdout="Done override", stderr="")
+
+            with mock.patch.object(ctl, "resolve_runner_binary", return_value="dsh"):
+                res = ctl.execute_task(
+                    task_id="outbox-sync",
+                    repo_root=repo,
+                    state_dir=state,
+                    slot_key="2026-12-02T09:00Z",
+                    now_utc=now,
+                    runner_fn=ok_runner,
+                )
+            self.assertEqual(res["status"], "succeeded", res)
+            self.assertEqual(len(seen_prompts), 1)
+            self.assertIn("[PRIORITY OVERRIDE QUEUE]", seen_prompts[0])
+            self.assertIn("prio-due-1", seen_prompts[0])
+            self.assertIn("alice@example.org", seen_prompts[0])
+            self.assertNotIn("prio-future-1", seen_prompts[0])
+
+            done = ctl.update_priority_item_status(state, "prio-due-1", status="done", note="sent", now_utc=now)
+            self.assertTrue(done["ok"])
+            self.assertEqual(done["item"]["status"], "done")
+            self.assertEqual(len(ctl.list_priority_items(state, task_id="outbox-sync", due_only=True, now_utc=now)), 0)
+
+    def test_desktop_app_probe_autolaunch_and_zero_token_handoff(self) -> None:
+        seen_cmds: list[list[str] | str] = []
+
+        def immediate_ok(cmd: list[str] | str, _timeout: int) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(cmd)
+            return subprocess.CompletedProcess(["ego-browser"], 0, stdout="ego-ready:2\n", stderr="")
+
+        res_ok = ctl.ensure_desktop_app_ready(
+            desktop_app="ego-lite",
+            probe_fn=immediate_ok,
+            launcher_fn=lambda _p: None,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(res_ok["ok"])
+        self.assertFalse(res_ok["launched"])
+        self.assertIsInstance(seen_cmds[0], list)
+        self.assertNotIn("--timeout-ms", seen_cmds[0])
+        self.assertIn("listTaskSpaces()", seen_cmds[0][-1])
+
+        calls = {"n": 0}
+        launches: list[str | Path] = []
+
+        def recover_probe(cmd: list[str] | str, _timeout: int) -> subprocess.CompletedProcess[str]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return subprocess.CompletedProcess(["ego-browser"], 1, stdout="", stderr="offline")
+            return subprocess.CompletedProcess(["ego-browser"], 0, stdout="ego-ready:1\n", stderr="")
+
+        res_launch = ctl.ensure_desktop_app_ready(
+            desktop_app="ego-lite",
+            env={"EGO_LITE_EXE": sys.executable},
+            probe_fn=recover_probe,
+            launcher_fn=lambda p: launches.append(p),
+            sleep_fn=lambda _s: None,
+            wait_seconds=4,
+        )
+        self.assertTrue(res_launch["ok"], res_launch)
+        self.assertTrue(res_launch["launched"])
+        self.assertEqual(len(launches), 1)
+
+        gui_popen: list[dict] = []
+        with mock.patch.object(ctl.subprocess, "Popen", side_effect=lambda cmd, **kw: gui_popen.append({"cmd": cmd, "kwargs": dict(kw)}) or mock.MagicMock(pid=999)):
+            ctl._launch_desktop_detached(launch_target=Path(sys.executable), use_shell=False, cwd=None)
+        if ctl.sys.platform == "win32":
+            cflags = int(gui_popen[0]["kwargs"]["creationflags"])
+            self.assertTrue(cflags & 0x00000008)  # DETACHED_PROCESS
+            self.assertTrue(cflags & 0x00000200)  # CREATE_NEW_PROCESS_GROUP
+            self.assertFalse(cflags & 0x08000000)  # Never CREATE_NO_WINDOW on GUI browsers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            state = repo / ".agent-scheduler"
+            repo.mkdir()
+            ctl.init_workspace(repo_root=repo, state_dir=state)
+            added = ctl.add_task(
+                task_id="browser-job",
+                name="Browser Job",
+                cron="CRON_TZ=UTC 30 * * * *",
+                prompt_text="Run browser automation.",
+                desktop_probe_cmd="custom-probe --check",
+                desktop_launch_cmd="custom-app --gui",
+                desktop_wait_seconds=4,
+                repo_root=repo,
+                state_dir=state,
+            )
+            self.assertEqual(added["task"]["desktop_probe_cmd"], "custom-probe --check")
+            self.assertEqual(added["task"]["desktop_launch_cmd"], "custom-app --gui")
+
+            llm_called: list[bool] = []
+            now = dt.datetime(2026, 12, 2, 9, 30, tzinfo=dt.timezone.utc)
+            res_fail = ctl.execute_task(
+                task_id="browser-job",
+                repo_root=repo,
+                state_dir=state,
+                slot_key="2026-12-02T09:30Z",
+                now_utc=now,
+                runner_fn=lambda *_a, **_k: llm_called.append(True) or subprocess.CompletedProcess([], 0, "", ""),
+                desktop_probe_fn=lambda cmd, _t: subprocess.CompletedProcess([str(cmd)], 1, stdout="", stderr="not running"),
+                desktop_launcher_fn=lambda _p: None,
+                sleep_fn=lambda _s: None,
+            )
+            self.assertTrue(res_fail["ok"])
+            self.assertEqual(res_fail["status"], "needs_human_input")
+            self.assertTrue(res_fail["zero_token"])
+            self.assertEqual(llm_called, [])
+            inbox_txt = (state / "inbox" / "REVIEW_INBOX.md").read_text(encoding="utf-8")
+            self.assertIn("Desktop app not ready", inbox_txt)
 
 
 if __name__ == "__main__":
