@@ -362,7 +362,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 _PIPELINE_RULES_EN = """## Video & Primary-Text Knowledge Pipeline
 
 - Distilling videos/primary texts: load `video-knowledge-ingest` first; inspect repo docs and execution skills before writing.
-- Separate L1/L2/L3 cleanly: keep L1 execution docs/skills minimal and plain-language (no framework jargon), store L2 human-reading illustrated docs under repo-root `视频学习/` (excluded from default daily context, used by humans and as an Agent cross-machine detail cache), and keep L3 raw media/transcripts in `~/.video2agent/` plus optional cloud backup. Present rule conflicts via a 5-part decision card.
+- Separate L1/L2/L3 cleanly: keep L1 execution docs/skills minimal and plain-language (no framework jargon), store L2 human-reading illustrated docs under repo-root `视频学习/` (excluded from default daily context, used by humans and as an Agent cross-machine detail cache via Git/GitHub), and treat `~/.video2agent/` raw media as a short-term rolling cache (14–30 days / 10–15 GB cap, clear media keep text index) with cloud backup (Drive/OneDrive) strictly optional. Present rule conflicts via a 5-part decision card.
 - After distilling into the repository, check live project status/queues and output a concrete **Immediate Actions vs. Deferred Reserve** checklist so insights translate into action immediately.
 - Treat retained knowledge as a supplement, never replacing base world knowledge; cite `[TEXT <ID> § ... @ YYYY-MM-DD]` for policy/legal rules.
 - Verify with `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` (`check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`, `check-skill --path .agents/skills --repo-root .`) plus native repo checks. On a fresh clone, restore generic skills with `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y`.
@@ -374,7 +374,7 @@ _PIPELINE_RULES_EN = """## Video & Primary-Text Knowledge Pipeline
 _PIPELINE_RULES_ZH = """## 视频与文档学习规则
 
 - 学视频或外部文章前先加载 `video-knowledge-ingest`，看懂本仓目录再动笔。
-- 分清三层定位：日常干活只读 L1 执行文档与技能，给人复习的 L2 图文源文档统一放根目录 `视频学习/`（默认不进日常上下文，跨端回查细节时再按需打开），原始视频与逐字稿放 L3 本机 `~/.video2agent/` 与云盘冷备。
+- 分清三层定位：日常干活只读 L1 执行文档与技能，给人复习的 L2 图文源文档统一放根目录 `视频学习/`（默认不进日常上下文，靠 Git 随仓保存即可，跨端回查细节时再按需打开），本机 `~/.video2agent/` 原片只作 14–30 天短期缓存（清媒体留文字索引），云盘冷备纯属可选，没连 Drive 或 OneDrive 直接跳过。
 - 每次视频或外部资料学习落仓后，必须结合项目现状与在途队列，区分“立即启动项”与“后置储备项”，直接给出可马上执行的行动清单。
 - 跟着本仓原有大白话写，不套工程黑话，与现行铁律冲突时列清依据发决策卡请人拍板。
 - 收尾用 `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` 复核（含 `check-anchors --ledger` 覆盖检查与 `check-skill --repo-root .` 防丢检查），并跑通本仓既有校验。新克隆缺目录时先跑 `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y` 装回本地。

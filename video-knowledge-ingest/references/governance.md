@@ -12,7 +12,7 @@
 
 | 层级 | 清理 / 退役触发条件 | 操作方式 |
 |---|---|---|
-| **1. 本机视频缓存与云盘冷备（L3：`~/.video2agent` / Drive）** | 磁盘占用偏高，或需跨设备长期保留原片与逐字稿 | 建议先将原片 `.mp4`、带时间戳逐字稿与图文文档归档至云端冷备（如 Google Drive / OneDrive）；本机清缓存先看 `video2agent stats --json`，清原片留索引用 `video2agent gc --sources --older-than-days 30 --max-gb 10 --json`；连索引彻底删除用 `video2agent gc --purge ...` |
+| **1. 本机视频缓存与可选云盘冷备（L3：`~/.video2agent` / 可选 Drive）** | 磁盘占用偏高或已沉淀完 L2 图文源文档 | 仓库 Git + GitHub 的 L2 图文源文档与核验截图已自洽留档；Google Drive / OneDrive 冷备**纯属可选**，未连接直接跳过。本机原片与中间帧建议设 **14–30 天 / 10–15 GB** 上限（`video2agent gc --auto` 或 `--sources --older-than-days 30 --max-gb 10` 只删大体积媒体、保留 `library.db` 文字索引）；连索引彻底删除才用 `video2agent gc --purge ...` |
 | **2. 已筛账本（`.agents/.video-triage-ledger.json`）** | 早期跳过的日常水片记录超过 1 年无用 | `uv run <技能目录>/scripts/knowledge_guard.py triage-ledger --root . --action prune --older-than-days 365` |
 | **3. 业务文档、图文源文档与过期锚点** | 旧规律被后续实战推翻或已被新版取代 | **废止即删**：直接从现行工作流与索引里删除或覆盖失效内容（Git 历史天然保留旧版，不要在现行正文里同时保留一堆废话误导大模型）；退役或归档过时的 `视频学习/<分类>/<视频ID>-*.md` 时，必须连同其 `assets/<视频ID>/` 子目录一并删除或迁移，不留孤立图片。定期用 `check-anchors --stale-days 180` 扫出超半年未复核的文本锚点与断图链接 |
 | **4. 失效项目技能** | 某项目级 Skill 长期不用或流程已并入主技能 | 从根目录 `.agents/skills/` 与 `.gitignore` 白名单中移除（若已跨项目通用，先上收至 `my-skills` 再从旧仓清理） |

@@ -18,7 +18,7 @@ description: 当需要把视频、播客或一手官方资料里的实用做法�
 3. **三层沉淀（L2 图文源文档 + L1 真增量执行 + L3 冷备）**（详见 [references/source-doc.md](references/source-doc.md) & [references/text-sources.md](references/text-sources.md)）：
    - **L2（Git 图文源文档层）**：每条通过筛选并精学的视频，默认放在仓库根目录 **`视频学习/<平台-作者或专题>/<视频ID>-<短标题>.md`** + `assets/<视频ID>/`（汇总至 `视频学习/README.md`），由 Agent 深度消化、精选核验截图（去隐私、控体积）并含正名表；供人类直接复习与 Agent 跨端按需回查细节，**默认不进入日常上下文**；遇 `>= 8` 条视频批量系列时按 **4–6 条/批**派并行子代理分篇产出再统一汇总索引。
    - **L1（日常执行层只留真增量）**：基座大模型本来就会的常识**一律不写进执行规则**；涉及法规、平台封号政策、税费或统计数据须查一手官方原文，标注 `[TEXT 源ID § 条款 @ YYYY-MM-DD]`。
-   - **L3（原视频与逐字稿冷备）**：首次 0→1 拆解才调 `video2agent`；系列学完建议将原视频、原始逐字稿与图文文档归档至云端冷备（如 Google Drive / OneDrive）。
+   - **L3（原视频临时缓存与可选云盘冷备）**：首次 0→1 拆解才调 `video2agent`；本机 `~/.video2agent/` 原片与中间帧只作短期缓存（推荐保留 14–30 天 / 上限 10–15 GB，定期跑 `video2agent gc --auto` 清重资产保留 `library.db` 文字索引）；Google Drive / OneDrive 等云盘冷备**纯属可选**，未连接时直接跳过，仓库 L1/L2 同步至 Git / GitHub 即自洽完整。
 4. **撞上现行规矩时：发“五要素决策卡”交人拍板**（详见 [references/consumption-and-gates.md](references/consumption-and-gates.md)）：
    - 当视频里的新做法撞上本仓 `AGENTS.md` 铁律、工作流或已有项目技能时，**既不擅自篡改现行规矩，也不盲目丢弃有效纠偏证据**。
    - 必须提供完整决策卡：① 现行规矩原话与位置；② 新做法与依据强弱（视频时间戳/官方原文/本仓实际反馈数据）；③ 分歧点与改/不改各自风险；④ 你的推荐倾向；⑤ 三选一方案（**A 全链路替换 / B 局部试跑 / C 维持现行并写入 `triage-ledger --status rejected_rule`**）。交互会话用提问工具请人抉择；后台运行写进复盘待办置顶提醒。
