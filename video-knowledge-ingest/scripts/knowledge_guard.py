@@ -378,8 +378,8 @@ _PIPELINE_RULES_EN = """## Video & Primary-Text Knowledge Pipeline
 - Separate L1/L2/L3 cleanly: keep L1 execution docs/skills minimal and plain-language (no framework jargon), store L2 human-reading illustrated docs under repo-root `视频学习/` (excluded from default daily context, used by humans and as an Agent cross-machine detail cache via Git/GitHub), and treat `~/.video2agent/` raw media as a short-term rolling cache (14–30 days / 10–15 GB cap, clear media keep text index) with cloud backup (Drive/OneDrive) strictly optional. Present rule conflicts via a 5-part decision card.
 - After distilling into the repository, check live project status/queues and output a concrete **Immediate Actions vs. Deferred Reserve** checklist so insights translate into action immediately.
 - Treat retained knowledge as a supplement, never replacing base world knowledge; cite `[TEXT <ID> § ... @ YYYY-MM-DD]` for policy/legal rules.
-- Verify with `knowledge-guard` (install globally via `uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"`, or fallback `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`: `check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`, `check-skill --path .agents/skills --repo-root .`) plus native repo checks. On a fresh clone, restore generic skills with `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y`.
-- Classify created/updated skills explicitly: allowlist repo-bound skills under `.agents/skills/<name>/` in `.gitignore` (so `git clone` migrates them), and promote reusable domain-agnostic skills to `my-skills`.
+- Verify with `knowledge-guard` (install globally via `uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"`, or fallback `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`: `check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`, `check-skill --path .agents/skills --repo-root .`) plus native repo checks. On a fresh clone, restore generic skills with `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap skill-creator --copy -y`.
+- Classify and verify created/updated skills explicitly: allowlist repo-bound skills under `.agents/skills/<name>/` in `.gitignore` (so `git clone` migrates them), promote reusable domain-agnostic skills to `my-skills`, and follow `skill-authoring.md` tiers to invoke `skill-creator` (`auto` mode by default) on new skills or major rewrites.
 - If a subagent returns `L2_PENDING_ROOT_REVIEW`, the Root Agent must dispatch an independent read-only L2 reviewer and pass `verify-gates --require-semantic` before release.
 - Treat `.dsh-project-memory/` as a local cache only; promote durable cross-Agent insights via `inspect-dsh-memory` into tracked repo files.
 """
@@ -390,8 +390,8 @@ _PIPELINE_RULES_ZH = """## 视频与文档学习规则
 - 分清三层定位：日常干活只读 L1 执行文档与技能，给人复习的 L2 图文源文档统一放根目录 `视频学习/`（默认不进日常上下文，靠 Git 随仓保存即可，跨端回查细节时再按需打开），本机 `~/.video2agent/` 原片只作 14–30 天短期缓存（清媒体留文字索引），云盘冷备纯属可选，没连 Drive 或 OneDrive 直接跳过。
 - 每次视频或外部资料学习落仓后，必须结合项目现状与在途队列，区分“立即启动项”与“后置储备项”，直接给出可马上执行的行动清单。
 - 跟着本仓原有大白话写，不套工程黑话，与现行铁律冲突时列清依据发决策卡请人拍板。
-- 收尾用 `knowledge-guard`（全局装 `uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"`，或回退 `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`）复核（含 `check-anchors --ledger` 覆盖检查与 `check-skill --repo-root .` 防丢检查），并跑通本仓既有校验。新克隆缺目录时先跑 `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y` 装回本地。
-- 技能分流治理：绑定本仓业务的项目专属技能放在 `.agents/skills/<技能名>/` 并加入 `.gitignore` 白名单随仓迁移，剔除私域后可跨项目复用的通用技能上收进 `my-skills`。
+- 收尾用 `knowledge-guard`（全局装 `uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"`，或回退 `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`）复核（含 `check-anchors --ledger` 覆盖检查与 `check-skill --repo-root .` 防丢检查），并跑通本仓既有校验。新克隆缺目录时先跑 `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap skill-creator --copy -y` 装回本地。
+- 技能分流与验收：绑定本仓业务的项目专属技能放在 `.agents/skills/<技能名>/` 并加入 `.gitignore` 白名单随仓迁移，剔除私域后可跨项目复用的通用技能上收进 `my-skills`。新建或大改核心逻辑的技能时，按 `skill-authoring.md` 分级按需调用 `skill-creator`（默认 `auto` 模式）跑 A/B 验收，小补丁只跑 `check-skill`。
 - 子代理若回传 `L2_PENDING_ROOT_REVIEW`，必须由主会话派只读子代理审完并跑过 `verify-gates --require-semantic` 才算放行。
 - `.dsh-project-memory/` 只作本地缓存。跨端通用经验用 `inspect-dsh-memory` 挑出后写进正文。
 """
@@ -402,7 +402,8 @@ _GITIGNORE_ALLOWLIST_BLOCK = (
     "!.agents/skills/\n"
     ".agents/skills/*\n"
     "# Add project-owned skills below, e.g.: !.agents/skills/<your-skill>/\n"
-    "skills-lock.json"
+    "skills-lock.json\n"
+    "*-workspace/"
 )
 
 
@@ -503,7 +504,7 @@ def _wire_gitignore(path: Path, dry_run: bool) -> str:
 def _heal_claude_skills(root: Path, dry_run: bool, upgrade: bool = False) -> tuple[list[str], list[str]]:
     healed_to_agents: list[str] = []
     refreshed_claude: list[str] = []
-    for name in ("video2agent-cli", "video-knowledge-ingest", "knowledge-kit-bootstrap"):
+    for name in ("video2agent-cli", "video-knowledge-ingest", "knowledge-kit-bootstrap", "skill-creator"):
         src = root / ".claude" / "skills" / name
         dst = root / ".agents" / "skills" / name
         if (src / "SKILL.md").is_file() and not (dst / "SKILL.md").is_file():
@@ -513,12 +514,14 @@ def _heal_claude_skills(root: Path, dry_run: bool, upgrade: bool = False) -> tup
             healed_to_agents.append(name)
         elif upgrade and (dst / "SKILL.md").is_file() and (src / "SKILL.md").is_file():
             skill_diff = _read_utf8(dst / "SKILL.md") != _read_utf8(src / "SKILL.md")
-            guard_dst = dst / "scripts" / "knowledge_guard.py"
-            guard_src = src / "scripts" / "knowledge_guard.py"
-            guard_diff = guard_dst.is_file() and (
-                not guard_src.is_file() or _read_utf8(guard_dst) != _read_utf8(guard_src)
-            )
-            if skill_diff or guard_diff:
+            script_diff = False
+            for rel_script in ("scripts/knowledge_guard.py", "scripts/aggregate_benchmark.py"):
+                s_dst = dst / rel_script
+                s_src = src / rel_script
+                if s_dst.is_file() and (not s_src.is_file() or _read_utf8(s_dst) != _read_utf8(s_src)):
+                    script_diff = True
+                    break
+            if skill_diff or script_diff:
                 if not dry_run:
                     shutil.rmtree(src)
                     shutil.copytree(dst, src, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
@@ -1242,6 +1245,10 @@ def cmd_check_feedback(args: argparse.Namespace) -> int:
     return _emit(payload, lines, args.json, 0)
 
 
+_ALLOWED_SKILL_FM_KEYS = frozenset({"name", "description", "license", "allowed-tools", "metadata", "compatibility"})
+_SAFE_DESC_OPS_RE = re.compile(r"(?:->|<-|>=|<=)")
+
+
 def _audit_single_skill(skill_dir: Path) -> dict[str, Any]:
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
@@ -1255,6 +1262,14 @@ def _audit_single_skill(skill_dir: Path) -> dict[str, Any]:
     fm = _parse_frontmatter(content)
     fm_name = fm.get("name", "")
     fm_desc = fm.get("description", "")
+    fm_compat = fm.get("compatibility", "")
+
+    unexpected_keys = sorted(k for k in fm if k not in _ALLOWED_SKILL_FM_KEYS)
+    if unexpected_keys:
+        warnings.append({
+            "code": "UNEXPECTED_FM_KEYS",
+            "detail": f"Unexpected frontmatter key(s): {', '.join(unexpected_keys)}.",
+        })
 
     if not fm_name:
         errors.append({"code": "MISSING_NAME", "detail": "YAML frontmatter missing `name`."})
@@ -1266,6 +1281,14 @@ def _audit_single_skill(skill_dir: Path) -> dict[str, Any]:
 
     if len(fm_desc) < 20:
         errors.append({"code": "SKILL_DESC_TOO_SHORT", "detail": "Frontmatter `description` must be >= 20 chars explaining when to trigger."})
+    elif len(fm_desc) > 1024:
+        errors.append({"code": "SKILL_DESC_TOO_LONG", "detail": f"Frontmatter `description` is {len(fm_desc)} chars (hard limit 1024)."})
+    desc_no_ops = _SAFE_DESC_OPS_RE.sub("", fm_desc)
+    if "<" in desc_no_ops or ">" in desc_no_ops:
+        errors.append({"code": "SKILL_DESC_ANGLE_BRACKETS", "detail": "Frontmatter `description` cannot contain raw angle brackets or XML tags (< or >; operators >=, <=, ->, <- are allowed)."})
+
+    if len(fm_compat) > 500:
+        errors.append({"code": "SKILL_COMPAT_TOO_LONG", "detail": f"Frontmatter `compatibility` is {len(fm_compat)} chars (hard limit 500)."})
 
     if line_count > 300:
         errors.append({"code": "SKILL_TOO_LONG", "detail": f"SKILL.md is {line_count} lines (hard limit 300; move details to references/)."})
@@ -1305,6 +1328,7 @@ _KNOWN_TOOLKIT_SKILLS = frozenset({
     "video2agent-cli",
     "video-knowledge-ingest",
     "knowledge-kit-bootstrap",
+    "skill-creator",
     "layered-documentation-governance",
     "multi-agent-scheduler",
     "soho-opportunity-discovery",

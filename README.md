@@ -11,6 +11,7 @@ Reusable personal skills for Codex, Claude Code, Cursor and other agents that su
 | [layered-documentation-governance](./layered-documentation-governance) | Converge repository docs with implementation in the same change and retire superseded content |
 | [video2agent-cli](./video2agent-cli) | Operate the local `video2agent` CLI (`--json`) for zero-download creator triage, transcription, on-demand OCR, and keyframes |
 | [video-knowledge-ingest](./video-knowledge-ingest) | Repo-aware video & primary-text learning pipeline with PEP 723 `uv run` guardrails (`knowledge_guard.py`) |
+| [skill-creator](./skill-creator) | Cross-OS, cross-Agent, autonomous-first skill creation, refactoring, A/B behavioral benchmarking, routing eval, and quality gating |
 | [knowledge-kit-bootstrap](./knowledge-kit-bootstrap) | Cross-OS bootstrap and distribution guide (`uv` + Python >=3.12 + `npx skills add`) without preset domain directories |
 | [multi-agent-scheduler](./multi-agent-scheduler) | Repo-hosted deterministic scheduler (`UTC` + `CRON_TZ` DST) with async ticks, per-runner model/effort profiles (`agy`/`dsh`/`codex`/`claude`), dynamic `dsh` provider discovery (`max` thinking overlay + `deepseek-official` switch), SQLite slot locks, clean retirement, and plugin export |
 
@@ -36,11 +37,17 @@ Example (install into current project):
 npx skills add deerdeerdeerdee/my-skills@layered-documentation-governance
 ```
 
-Install the Video & Text Knowledge Engineering toolkit into a target repo root (`--copy` prevents Windows symlink issues, `-g` optional):
+Install `skill-creator` globally so any workspace on the machine can create, refactor, and A/B-gate skills on demand:
+
+```bash
+npx --yes skills add deerdeerdeerdee/my-skills --skill skill-creator -g -a antigravity claude-code --copy -y
+```
+
+Install the Video & Text Knowledge Engineering toolkit into a target repo root (`--copy` prevents Windows symlink issues):
 
 ```bash
 cd <target-repo>
-npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -a antigravity claude-code --copy -y
+npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap skill-creator -a antigravity claude-code --copy -y
 knowledge-guard setup-repo --root . --with-commands
 ```
 
@@ -67,9 +74,9 @@ Keep generic capabilities decoupled from business workspaces using a three-tier 
      uv tool upgrade knowledge-guard
      ```
    - **New repository (0 -> 1)**: Run the `npx skills add ... --copy -y` + `setup-repo --root . --with-commands` snippet above.
-   - **Already-onboarded repository — routine skill/prompt update** (refreshes both `.agents/skills/` and `.claude/skills/` with zero Git diff in the business repo):
+   - **Already-onboarded repository — routine skill/prompt update** (refreshes both `.agents/skills/` and `.claude/skills/` with zero Git diff in the business repo; run `npx --yes skills update -g -y` to refresh global `skill-creator`):
      ```bash
-     npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -a antigravity claude-code --copy -y
+     npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap skill-creator -a antigravity claude-code --copy -y
      ```
      *(Under `--copy` mode, `npx --yes skills update ... -p -y` only updates `.agents/skills/`; if you run that instead, follow up with `setup-repo --upgrade` below to refresh `.claude/skills/`.)*
    - **Already-onboarded repository — entry rules or `.claude/commands/` update**:

@@ -38,10 +38,16 @@ Optional offline/login steps (never bypass CAPTCHA/login checks):
 
 ```bash
 cd <target-repo>
-npx skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -a antigravity claude-code --copy -y
+npx skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap skill-creator -a antigravity claude-code --copy -y
 ```
 
-> - Always include `--copy` on Windows; `-g` global install is strictly optional.
+**Recommended global tool install (`skill-creator`)**: Installing `skill-creator` globally ensures any repo on the machine can design and A/B-gate skills even before onboarding the full learning kit:
+
+```bash
+npx skills add deerdeerdeerdee/my-skills --skill skill-creator -g -a antigravity claude-code --copy -y
+```
+
+> - Always include `--copy` on Windows; `-g` global install is optional for repo-specific kits and recommended for `skill-creator`.
 > - If `.claude/skills/` exists without `.agents/skills/`, `setup-repo` copies it across and ignores `skills-lock.json`.
 
 `setup-repo` is a **subcommand of `knowledge-guard`** (or bundled in `video-knowledge-ingest`), run from `<target-repo>` (or ask an Agent *"用 `knowledge-kit-bootstrap` 初始化当前仓库"* / run `/knowledge-setup`):
@@ -59,9 +65,9 @@ knowledge-guard setup-repo --root . --with-commands
    ```bash
    uv tool upgrade knowledge-guard
    ```
-3. **Routine skill/prompt upgrade** (refreshes both `.agents/skills/` and `.claude/skills/` with zero Git diff in business repos):
+3. **Routine skill/prompt upgrade** (refreshes both `.agents/skills/` and `.claude/skills/` with zero Git diff in business repos; run `npx --yes skills update -g -y` to update global `skill-creator`):
    ```bash
-   npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -a antigravity claude-code --copy -y
+   npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap skill-creator -a antigravity claude-code --copy -y
    ```
    *(Keep both `.agents/skills/` and `.claude/skills/` on Windows — never delete `.claude/skills/` as a "duplicate", because Claude Code and multi-agent failover depend on it without symlink pitfalls. Note `npx skills update -p -y` only refreshes `.agents/skills/`; if used, follow with `setup-repo --upgrade` below to sync `.claude/skills/`.)*
 4. **Entry-rule or slash-command template upgrade**:

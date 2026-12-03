@@ -90,6 +90,7 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertIn("node_modules/", gi_txt)
         self.assertTrue((repo / ".agents" / "skills" / "video-knowledge-ingest" / "SKILL.md").is_file())
         self.assertIn("node scripts/check-docs.mjs", d_1["changes"]["native_checks_detected"])
+        self.assertIn("*-workspace/", gi_txt)
         self.assertEqual(len(d_1["changes"]["commands"]["copied"]), 3)
 
         rc_2, d_2 = self._run_json([
@@ -353,12 +354,26 @@ class TestKnowledgeGuard(unittest.TestCase):
         (good / "references").mkdir()
         (good / "references" / "guide.md").write_text("# Guide\n", encoding="utf-8")
         (good / "SKILL.md").write_text(
-            "---\nname: good-skill\ndescription: Valid test skill for automated guardrail checking.\n---\n\nSee [guide](references/guide.md).\n",
+            "---\nname: good-skill\ndescription: Valid test skill (Python >=3.12, agy -> dsh) for guardrail checking.\n---\n\nSee [guide](references/guide.md).\n",
             encoding="utf-8",
         )
         rc_good, d_good = self._run_json(["check-skill", "--path", str(good)])
         self.assertEqual(rc_good, 0)
         self.assertEqual(d_good["error_count"], 0)
+
+        bad_meta = self.tmp / "bad-meta"
+        bad_meta.mkdir()
+        (bad_meta / "SKILL.md").write_text(
+            f"---\nname: bad-meta\ndescription: Contains <tag> {'x' * 1020}\n"
+            f"compatibility: {'c' * 505}\ncustom-extra: warnme\n---\nBody\n",
+            encoding="utf-8",
+        )
+        rc_bm, d_bm = self._run_json(["check-skill", "--path", str(bad_meta)])
+        self.assertEqual(rc_bm, 1)
+        bm_errs = {e["code"] for e in d_bm["skills"][0]["errors"]}
+        bm_warns = {w["code"] for w in d_bm["skills"][0]["warnings"]}
+        self.assertEqual(bm_errs, {"SKILL_DESC_TOO_LONG", "SKILL_DESC_ANGLE_BRACKETS", "SKILL_COMPAT_TOO_LONG"})
+        self.assertEqual(bm_warns, {"UNEXPECTED_FM_KEYS"})
 
     def test_check_anchors_arbitrary_and_indexed(self) -> None:
         notes = self.tmp / "notes"
@@ -649,7 +664,7 @@ class TestKnowledgeGuard(unittest.TestCase):
     def test_check_skill_repo_tracking(self) -> None:
         repo = self.tmp / "skill_track_repo"
         skills_dir = repo / ".agents" / "skills"
-        for name in ("video-knowledge-ingest", "custom-ops", "brand-site"):
+        for name in ("video-knowledge-ingest", "skill-creator", "custom-ops", "brand-site"):
             d = skills_dir / name
             d.mkdir(parents=True)
             (d / "SKILL.md").write_text(
@@ -666,6 +681,17 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertEqual(rc_w, 0)
         self.assertEqual(d_w["tracking"]["untracked_project_skills"], ["custom-ops"])
         self.assertEqual({w["code"] for w in d_w["tracking_warnings"]}, {"UNTRACKED_PROJECT_SKILL"})
+
+        # Verify skill-creator is healed from .claude/skills to .agents/skills by setup-repo
+        sc_claude = repo / ".claude" / "skills" / "skill-creator"
+        sc_claude.mkdir(parents=True)
+        (sc_claude / "SKILL.md").write_text("---\nname: skill-creator\ndescription: Valid skill-creator heal test.\n---\n", encoding="utf-8")
+        sc_agents = skills_dir / "skill-creator"
+        shutil.rmtree(sc_agents)
+        rc_heal, d_heal = self._run_json(["setup-repo", "--root", str(repo), "--skip-doctor"])
+        self.assertEqual(rc_heal, 0)
+        self.assertIn("skill-creator", d_heal["changes"].get("synced_from_claude", []))
+        self.assertTrue((sc_agents / "SKILL.md").is_file())
 
         rc_s, d_s = self._run_json([
             "check-skill", "--path", str(skills_dir), "--repo-root", str(repo), "--strict-tracking",

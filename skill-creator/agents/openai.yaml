@@ -1,0 +1,4 @@
+interface:
+  display_name: "Skill Creator"
+  short_description: "Create, refactor, benchmark, and autonomously quality-gate agent skills"
+  default_prompt: "Use $skill-creator in auto or interactive mode to design, refactor, A/B benchmark, route-test, and quality-gate a skill across OS and agent hosts."

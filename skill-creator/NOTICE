@@ -1,0 +1,15 @@
+Skill Creator (Cross-OS / Cross-Agent / Autonomous Edition)
+
+This skill includes material derived from Anthropics' `skills` repository
+(`skills/skill-creator`), licensed under the Apache License, Version 2.0.
+See `LICENSE.txt` in this directory for the full license terms.
+
+Key adaptations for cross-OS, cross-Agent, and autonomous workflows:
+- Replaced POSIX `select` + single-CLI `claude -p` trigger scripts with a
+  cross-Agent routing-simulation evaluation protocol (`references/trigger-routing-eval.md`).
+- Enforced UTF-8 everywhere (`encoding="utf-8"`, `ensure_ascii=False`) and
+  PEP 723 `uv run` (`Python >= 3.12`) across all bundled scripts.
+- Added `auto` (default autonomous gate + up to 2 self-fix retries + escalation)
+  alongside `interactive` human-in-the-loop mode (`scripts/aggregate_benchmark.py`).
+- Neutralized host-specific UI/tool instructions across `SKILL.md`, `agents/*.md`,
+  and `eval-viewer/viewer.html`.
