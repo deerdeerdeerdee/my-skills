@@ -523,6 +523,82 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertIsNotNone(res_ok)
         self.assertTrue(res_ok["ok"])
 
+    def test_doctor_v2a_05x_fast_asr_and_fallback(self) -> None:
+        from unittest import mock
+
+        fake_home = self.tmp / "fake_home"
+        douyin_profile = fake_home / ".video2agent" / "browser-profiles" / "douyin"
+        douyin_profile.mkdir(parents=True)
+
+        def fake_which(cmd: str) -> str | None:
+            return f"/usr/bin/{cmd}" if cmd in ("uv", "video2agent") else None
+
+        def run_with_report(report: dict):
+            def _runner(argv: list[str]) -> tuple[int, str, str]:
+                if argv[1:3] == ["--version"]:
+                    return (0, "uv 0.6.0", "")
+                if argv[1:3] == ["doctor", "--json"]:
+                    return (0, json.dumps(report), "")
+                return (1, "", "unexpected")
+
+            with (
+                mock.patch.object(kg.shutil, "which", side_effect=fake_which),
+                mock.patch.object(kg, "_run_cmd", side_effect=_runner),
+                mock.patch.object(kg.Path, "home", return_value=fake_home),
+            ):
+                return kg._collect_doctor_status()
+
+        # Case 1: v0.5.x sensevoice active + ready + persistent Douyin profile
+        ok1, payload1, _ = run_with_report({
+            "required_ok": True,
+            "checks": [
+                {"name": "ffmpeg", "ok": True},
+                {"name": "sensevoice", "ok": True},
+                {"name": "asr_model_cached", "ok": True},
+                {"name": "rapidocr", "ok": True},
+                {"name": "browser", "ok": True},
+                {"name": "bilibili_login", "ok": True},
+            ],
+            "python": {"executable": "/usr/bin/python3"},
+        })
+        self.assertTrue(ok1)
+        self.assertIsNone(payload1["local_asr_compat"])
+        self.assertEqual(payload1["remedies"], [])
+
+        # Case 2: sensevoice missing + model uncached + no fallback
+        ok2, payload2, _ = run_with_report({
+            "required_ok": True,
+            "checks": [
+                {"name": "ffmpeg", "ok": True},
+                {"name": "sensevoice", "ok": False},
+                {"name": "asr_model_cached", "ok": False},
+                {"name": "rapidocr", "ok": True},
+                {"name": "browser", "ok": True},
+                {"name": "bilibili_login", "ok": True},
+            ],
+            "python": {"executable": "/usr/bin/python3"},
+        })
+        self.assertTrue(ok2)
+        self.assertTrue(any("video2agent[asr,fast-asr,ocr,browser]" in r for r in payload2["remedies"]))
+        self.assertIn("video2agent models setup", payload2["remedies"])
+
+        # Case 3: primary uncached but asr_model_fallback=True
+        ok3, payload3, _ = run_with_report({
+            "required_ok": True,
+            "checks": [
+                {"name": "ffmpeg", "ok": True},
+                {"name": "sensevoice", "ok": True},
+                {"name": "asr_model_cached", "ok": False},
+                {"name": "asr_model_fallback", "ok": True},
+                {"name": "rapidocr", "ok": True},
+                {"name": "browser", "ok": True},
+                {"name": "bilibili_login", "ok": True},
+            ],
+            "python": {"executable": "/usr/bin/python3"},
+        })
+        self.assertTrue(ok3)
+        self.assertNotIn("video2agent models setup", payload3["remedies"])
+
     def test_pipeline_rules_include_action_list_and_source_docs(self) -> None:
         self.assertIn("立即启动项", kg._PIPELINE_RULES_ZH)
         self.assertIn("视频学习/", kg._PIPELINE_RULES_ZH)

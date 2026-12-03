@@ -297,24 +297,30 @@ def _collect_doctor_status() -> tuple[bool, dict[str, Any], list[str]]:
     if not uv_bin:
         remedies.append("Install uv: https://docs.astral.sh/uv/getting-started/installation/")
     if not v2a_bin:
-        remedies.append('uv tool install --with "av<17" "video2agent[asr,ocr,browser]"')
+        remedies.append('uv tool install --with "av<17" "video2agent[asr,fast-asr,ocr,browser]"')
         remedies.append(ffmpeg_cmd)
     elif v2a_report:
         checks = {c.get("name"): c for c in (v2a_report.get("checks") or []) if isinstance(c, dict)}
         if not (checks.get("ffmpeg") or {}).get("ok", True):
             remedies.append(ffmpeg_cmd)
+        asr_runtime_checks = [checks[k] for k in ("sensevoice", "fast_asr", "faster_whisper") if k in checks]
+        asr_runtime_ok = True if not asr_runtime_checks else any(c.get("ok", False) for c in asr_runtime_checks)
         if (
-            not (checks.get("faster_whisper") or {}).get("ok", True)
+            not asr_runtime_ok
             or not (checks.get("rapidocr") or {}).get("ok", True)
             or not (checks.get("browser") or {}).get("ok", True)
         ):
-            remedies.append('uv tool install --with "av<17" "video2agent[asr,ocr,browser]" --force')
-        if not (checks.get("asr_model_cached") or {}).get("ok", True):
-            remedies.append("video2agent models download --model small")
+            remedies.append('uv tool install --with "av<17" "video2agent[asr,fast-asr,ocr,browser]" --force')
+        asr_model_ok = (checks.get("asr_model_cached") or {}).get("ok", True) or (
+            checks.get("asr_model_fallback") or {}
+        ).get("ok", False)
+        if not asr_model_ok:
+            remedies.append("video2agent models setup")
         if not (checks.get("bilibili_login") or {}).get("ok", True):
             remedies.append("video2agent biliauth")
         douyin_auth_path = Path.home() / ".video2agent" / "cookies" / "douyin.txt"
-        if not douyin_auth_path.is_file():
+        douyin_profile_dir = Path.home() / ".video2agent" / "browser-profiles" / "douyin"
+        if not douyin_auth_path.is_file() and not douyin_profile_dir.is_dir():
             remedies.append("video2agent douyin login  # optional for Douyin profile discovery")
 
     local_asr_compat = _check_v2a_local_asr_compat(v2a_report)

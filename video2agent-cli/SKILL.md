@@ -9,11 +9,11 @@ Operate the local `video2agent` (`v2a`) Python CLI directly with `--json` via sh
 
 ## Cross-OS Setup & Pre-flight
 
-`video2agent` is an Apache-2.0 Python CLI (`Harm0ny-AI/Video2Agent`, `v0.4.0+`). Install or upgrade official releases on **Windows / macOS / Linux**:
+`video2agent` is an Apache-2.0 Python CLI (`Harm0ny-AI/Video2Agent`, `v0.5.0+`). Install or upgrade official releases on **Windows / macOS / Linux**:
 
-- **Install FFmpeg + CLI**: install FFmpeg (`winget install Gyan.FFmpeg` / `brew install ffmpeg` / `sudo apt install -y ffmpeg`), then `uv tool install --with "av<17" "video2agent[asr,ocr,browser]"`
-- **Sync upstream updates**: `uv tool upgrade video2agent` (or from `main`: `uv tool install --python 3.12 --with "av<17" "video2agent[asr,ocr,browser] @ https://github.com/Harm0ny-AI/Video2Agent/archive/refs/heads/main.zip" --force`)
-- **Optional / Settings UI**: `video2agent ui --no-open`, `video2agent models download --model small`, `video2agent biliauth`, `video2agent douyin login`
+- **Install FFmpeg + CLI**: install FFmpeg (`winget install Gyan.FFmpeg` / `brew install ffmpeg` / `sudo apt install -y ffmpeg`), then `uv tool install --with "av<17" "video2agent[asr,fast-asr,ocr,browser]"` (`fast-asr` adds 4-tier `sherpa-onnx` local ASR with `sensevoice` ~229 MB default, `parakeet-v3`, `whisper-turbo`, `firered-asr`; `asr` + `av<17` preserves `faster-whisper` compatibility; Windows/macOS also include built-in OS OCR without `[ocr]`)
+- **Sync upstream updates**: `uv tool upgrade video2agent` (or `--force` reinstall if a previous receipt pinned a version; from `main`: `uv tool install --python 3.12 --with "av<17" "video2agent[asr,fast-asr,ocr,browser] @ https://github.com/Harm0ny-AI/Video2Agent/archive/refs/heads/main.zip" --force`)
+- **Optional / Settings UI**: `video2agent models setup`, `video2agent ui --no-open`, `video2agent biliauth`, `video2agent douyin login` (persists session under `~/.video2agent/browser-profiles/douyin`)
 
 Check readiness anytime with `video2agent doctor --json`. If local ASR fallback fails with `E_ASR: Local speech recognition failed.` while PyAV `>=17` is installed, pin `av<17` in the tool venv (`uv pip install --python <v2a-python> "av<17"`).
 
@@ -29,7 +29,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 | Stage | Command | Key Flags | Purpose |
 |---|---|---|---|
 | **Discover / Resolve** | `video2agent discover "<query>" --json` | `--platform {auto,all,bilibili,douyin,youtube,youtube_bilibili}`, `--uploader`, `--after`, `--before`, `--limit`, `--cookies`, `--no-covers` | Search YouTube/Bilibili/Douyin candidates without downloading |
-| | `video2agent resolve "<url>" --json` | — | Read video title, cover, duration without downloading |
+| | `video2agent resolve "<url>" --json` | `--community`, `--playlist` | Preview title/cover/duration, chapters, Bilibili parts/collections, YouTube playlists, and optional top comments/danmaku without downloading |
 | | `video2agent douyin videos --url "<url-or-sec_uid>" --json` | `--tab {works,likes,favorites}`, `--limit` | List creator's Douyin works for pre-ingest triage |
 | | `video2agent account <action> --json` | `status`, `folders`, `favorites`, `history`, `--folder`, `--limit` | Read Bilibili account library |
 | **Ingest (Serial Only)** | `video2agent ingest "<source>" --json` | `--profile {auto,fast,standard,deep,source_only}`, `--media {auto,lazy,full}`, `--cookies`, `--language`, `--collection`, `--detach`, `--wait` | Download/index one video at a time (**never run concurrent ingests**) |
@@ -45,8 +45,9 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 | | `video2agent frames <video_id> --json` | `--at`, `--start`, `--end`, `--sheet`, `--windows`, `--crop`, `--out` | Extract exact frame or labelled montage sheet |
 | | `video2agent map <video_id> --json` | `--types`, `--start`, `--end`, `--limit` | Visual segment map |
 | | `video2agent candidates <video_id> --json` | `--query`, `--limit`, `--images` | Candidate shots for a query |
-| | `video2agent perceive <video_id> --brief --json` | `--start`, `--end`, `--fps` | Motion/cut/change numeric map (>10m requires window) |
-| **Cache & Cleanup** | `video2agent stats --json` | — | Inspect local `~/.video2agent` storage usage and counts |
+| | `video2agent perceive <video_id> --brief --json` | `--start`, `--end`, `--fps`, `--roi x,y,w,h`, `--compare <VID_B>` | Motion/cut/change numeric map (>10m requires window); `moments[].crop` feeds `frames --crop`; `--roi` focuses small UI regions; `--compare` diffs before/after recordings |
+| **Cache & Models** | `video2agent models <action> --json` | `status`, `setup`, `select`, `download`, `uninstall`, `select-ocr`, `uninstall-ocr`, `--model` | One-step local ASR setup/management (`fast-asr` + legacy Whisper) and OCR model config |
+| | `video2agent stats --json` | — | Inspect local `~/.video2agent` storage usage and counts |
 | | `video2agent gc --json` | `--sources --older-than-days 30 --max-gb 15`, `--purge`, `--dry-run` | Free cached video media (keeping index); pass explicit `--sources --older-than-days --max-gb` with `--dry-run` first (since `--auto` may use built-in `7d/20GB` defaults instead of `config.json`) |
 
 ## Operating Rules

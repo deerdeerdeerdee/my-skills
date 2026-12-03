@@ -7,6 +7,7 @@
 1. **工具零下载取元数据**：
    - 抖音博主：`video2agent douyin videos --url "<主页或sec_uid>" --limit 10 --json`（建议 5–10 条分批）。
    - B 站关键词 / UP 主：`video2agent discover "<关键词>" --platform bilibili --uploader "<UP主>" --limit 20 --json`。
+   - 单视频 / 合集 / 播放列表预审：`video2agent resolve "<链接>" --community --playlist --json`（零下载看 B 站分 P/合集、YouTube 章节/播放列表及可选热评与弹幕高能）。
 2. **用账本自动滤掉已处理/已驳回视频**：
    ```bash
    uv run <技能目录>/scripts/knowledge_guard.py triage-ledger --root . --action filter --ids <候选ID或链接...>
