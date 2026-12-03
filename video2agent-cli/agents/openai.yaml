@@ -1,4 +1,4 @@
 interface:
   display_name: "Video2Agent CLI"
   short_description: "Discover, triage, ingest, transcribe, OCR, and inspect videos via local video2agent CLI"
-  default_prompt: "Use $video2agent-cli to inspect or triage videos via local video2agent --json without blind bulk ingestion."
+  default_prompt: "Use $video2agent-cli in hosts without native/MCP video2agent tools (or for CLI-only tasks like stats, gc, or frames --out) to triage and inspect videos via local video2agent --json without blind bulk ingestion."

@@ -1,11 +1,21 @@
 ---
 name: video2agent-cli
-description: Use the local `video2agent` CLI (`v2a`) to discover, triage, ingest, transcribe, run on-demand OCR, extract keyframes, compare videos, and retrieve timestamped evidence from YouTube, Bilibili, Douyin, or local video files. Trigger whenever the user provides a video URL/ID, creator homepage/collection, local video path, or asks what happens or is shown in a video.
+description: Operate the local `video2agent` CLI (`v2a`) via shell commands with `--json` to discover, preview, triage, ingest, transcribe, run on-demand OCR, extract keyframes, inspect UI motion, compare videos, and retrieve timestamped evidence from YouTube, Bilibili, Douyin, or local video files. Use in terminal/IDE agents without a native Video2Agent plugin or MCP server whenever the user shares a video URL/ID, creator profile, playlist/collection, local recording, or asks what happens or appears on screen. When the host already provides a native `video2agent` tool (e.g., DeepSeek Harness) or Video2Agent MCP tools, defer normal video workflows to those host tools and only use this CLI skill for CLI-only tasks such as `stats`, `gc`, exporting keyframes to a repo path via `frames --out`, `models` maintenance, or diagnosing plugin failures.
 ---
 
 # Video2Agent CLI
 
 Operate the local `video2agent` (`v2a`) Python CLI directly with `--json` via shell commands so Antigravity, Codex, Claude Code, or any terminal agent shares the exact same video index (`~/.video2agent`) and ASR/OCR engine as DeepSeek Harness — without needing the DSH desktop host running.
+
+## Host Routing
+
+If the current host already provides a native `video2agent` tool (e.g. DeepSeek Harness plugin) or connected Video2Agent MCP tools (`video_discover`, `video_ingest`, `video_search`, etc.), prefer those native/MCP tools for normal video tasks. They share the exact same `~/.video2agent` library while serializing ingests through an internal queue, guarding engine updates, and rendering inline frame cards directly in chat (in DSH, use `find(scope:"library")` for in-library full-text search rather than shelling out to `search`).
+
+Use this shell CLI skill only when:
+- running in a host without the plugin or Video2Agent MCP server (e.g. Antigravity, Codex, Claude Code CLI), or
+- running CLI-only operations not exposed by the host tool: cache inspection/cleanup (`stats`, `gc`), exporting verified keyframes directly to a repository file path for Markdown source docs (`frames --out <path>`), direct `models` CLI maintenance, or diagnosing plugin/environment issues (`doctor --json`).
+
+**Queue safety**: Never run a shell `video2agent ingest` while a host plugin ingest or engine update is active, because bypassing the plugin queue races writes to `~/.video2agent` media cache and `library.db`.
 
 ## Cross-OS Setup & Pre-flight
 
@@ -52,7 +62,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 ## Operating Rules
 
-1. **Triage before bulk ingest**: When given a creator URL or collection, list metadata first (`douyin videos` or `discover`), deduct already-indexed items (`list`), filter out irrelevant/out-of-scope videos, and only `ingest` selected items one by one.
+1. **Triage before bulk ingest**: When given a creator URL, collection, playlist, or single video link, preview metadata first (`douyin videos`, `discover`, or `resolve "<url>" --community --playlist --json`), deduct already-indexed items (`list`), filter out irrelevant/out-of-scope videos, and only `ingest` selected items one by one — zero-download preview avoids wasting time and context on off-topic episodes.
 2. **Short vs. long video reading**:
    - Clips under ~6 minutes: call `video2agent transcript <id> --compact --json` directly.
    - Longer videos: call `video2agent digest <id> --compact --json` first, then paginate `transcript` with `--start` / `--end` or search with `--queries`.
@@ -60,4 +70,4 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 4. **Read frames visually when needed**: Use `frames <id> --at <t> --out <scratch_path>` (or `--sheet`) and view the exported image with `read_file` if OCR confidence is low (`OCR_LOW_CONFIDENCE`).
 5. **Respect ASR noise**: Preserve raw ASR quotes in evidence notes and normalize proper nouns/brand names separately so speech errors and ASR mishearings stay distinguishable.
 6. **Never fabricate on error**: If any command outputs `{"ok": false, "error": ...}` or fails login/anti-bot checks, report the exact `code`, `message`, and `remedy` and stop. Never bypass login/CAPTCHA gates.
-7. **Knowledge distillation handoff**: When the user asks to retain video experience for future agent tasks, combine with `video-knowledge-ingest` (filter via `triage-ledger` → `ingest` → verify primary texts → write in repo's plain language & update execution skills → `uv run ... knowledge_guard.py` + native repo checks).
+7. **Knowledge distillation handoff**: When the user asks to retain video experience for future agent tasks, combine with `video-knowledge-ingest` (filter via `triage-ledger` → `ingest` → verify primary texts → write in repo's plain language & update execution skills → `knowledge-guard` or `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` fallback + native repo checks).
