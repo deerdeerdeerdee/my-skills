@@ -5,7 +5,7 @@ description: 当需要把视频、播客或一手官方资料里的实用做法�
 
 # 视频×官方资料学习与落地流程
 
-本技能是轻决策壳：筛选、查证、图文重构、融合和写作由 **Agent** 完成；防重看账本、环境体检、合规底线、锚点图片与过期检查交给 [`scripts/knowledge_guard.py`](scripts/knowledge_guard.py)（使用 `uv run`，随时用 `guide --json` 或 `<子命令> --help` 查参数）。
+本技能是轻决策壳：筛选、查证、图文重构、融合和写作由 **Agent** 完成；防重看账本、环境体检、合规底线、锚点图片与过期检查交给 `knowledge-guard`（已全局安装时直接运行 `knowledge-guard` / `kguard`，或回退至 `uv run` [`scripts/knowledge_guard.py`](scripts/knowledge_guard.py)，随时用 `guide --json` 或 `<子命令> --help` 查参数）。
 
 ## 五步闭环
 

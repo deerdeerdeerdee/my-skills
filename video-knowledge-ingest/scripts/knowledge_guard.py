@@ -38,6 +38,8 @@ for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
+__version__ = "0.1.0"
+
 
 # Constructed dynamically so this file does not trip its own hygiene scanner.
 _SECRET_HOME_RE = re.compile(
@@ -158,7 +160,9 @@ def cmd_guide(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {
         "ok": True,
         "tool": "knowledge-guard",
-        "runtime": "uv run (PEP 723, Python >=3.12)",
+        "cli": "knowledge-guard",
+        "version": __version__,
+        "runtime": "uv tool / uv run (PEP 723, Python >=3.12)",
         "design": "Thin Skill shells delegate routing & judgment to the Agent; this CLI enforces deterministic guardrails.",
         "exit_codes": {
             "0": "All deterministic (and requested semantic) checks passed",
@@ -169,53 +173,54 @@ def cmd_guide(args: argparse.Namespace) -> int:
             {
                 "name": "guide",
                 "when": "Inspect subcommands, flags, and exit-code contract",
-                "example": "uv run <skill>/scripts/knowledge_guard.py guide --json",
+                "example": "knowledge-guard guide --json",
             },
             {
                 "name": "doctor",
                 "when": "Before video/knowledge tasks or on a new machine/OS",
-                "example": "uv run <skill>/scripts/knowledge_guard.py doctor --json",
+                "example": "knowledge-guard doctor --json",
             },
             {
                 "name": "setup-repo",
                 "when": "Idempotently wire AGENTS.md (matching repo language), CLAUDE.md, .gitignore allowlist, and .agents/skills mirror without creating blank folders",
-                "example": "uv run <skill>/scripts/knowledge_guard.py setup-repo --root .",
+                "example": "knowledge-guard setup-repo --root .",
             },
             {
                 "name": "triage-ledger",
                 "when": "Record/filter/prune already-seen, skipped, rejected_rule, or retired videos in .agents/.video-triage-ledger.json",
-                "example": "uv run <skill>/scripts/knowledge_guard.py triage-ledger --action filter --ids 7711320421387518955 BV1STumzxEfN",
+                "example": "knowledge-guard triage-ledger --action filter --ids 7711320421387518955 BV1STumzxEfN",
             },
             {
                 "name": "inspect-dsh-memory",
                 "when": "Read only .dsh-project-memory/insights.json (never shards/) with strict hit/confidence/length caps to promote durable rules across Agents",
-                "example": "uv run <skill>/scripts/knowledge_guard.py inspect-dsh-memory --root .",
+                "example": "knowledge-guard inspect-dsh-memory --root .",
             },
             {
                 "name": "verify-gates",
                 "when": "Before delivering work governed by an explicit gates.json (L1 regex + L2 semantic rubric/report)",
-                "example": "uv run <skill>/scripts/knowledge_guard.py verify-gates --gates path/to/gates.json --input draft.md --emit-rubric rubric.md",
+                "example": "knowledge-guard verify-gates --gates path/to/gates.json --input draft.md --emit-rubric rubric.md",
             },
             {
                 "name": "check-feedback",
                 "when": "Log real-world execution feedback while enforcing >=14-day window, sample_size > 0, and >=2 weak_counter rule",
-                "example": "uv run <skill>/scripts/knowledge_guard.py check-feedback --assertion KE-01 --market DE --stage outreach --batch b1 --groups \"A vs B\" --sample-size 20 --window-days 14 --result \"A 0/12\" --verdict weak_counter --log-file feedback.md",
+                "example": "knowledge-guard check-feedback --assertion KE-01 --market DE --stage outreach --batch b1 --groups \"A vs B\" --sample-size 20 --window-days 14 --result \"A 0/12\" --verdict weak_counter --log-file feedback.md",
             },
             {
                 "name": "check-skill",
                 "when": "After creating or editing any SKILL.md directory (optionally pass --repo-root to catch untracked repo skills)",
-                "example": "uv run <skill>/scripts/knowledge_guard.py check-skill --path .agents/skills --repo-root . --strict-tracking",
+                "example": "knowledge-guard check-skill --path .agents/skills --repo-root . --strict-tracking",
             },
             {
                 "name": "check-anchors",
                 "when": "Scan Markdown files for redirect URLs, broken/aged anchors, privacy leaks, and optional --ledger 1:1 source-doc coverage",
-                "example": "uv run <skill>/scripts/knowledge_guard.py check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage",
+                "example": "knowledge-guard check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage",
             },
         ],
-        "graduation_path": (
-            "Currently packaged as a PEP 723 single-file script alongside video-knowledge-ingest. "
-            "When subcommands grow, add pyproject.toml [project.scripts] without changing the CLI contract "
-            "so Agents can run it unchanged via `uvx` or `uv tool install`."
+        "packaging": (
+            "Packaged via root pyproject.toml (`knowledge-guard` / `kguard`): install globally with "
+            "`uv tool install \"git+https://github.com/deerdeerdeerdee/my-skills.git\"` and upgrade with "
+            "`uv tool upgrade knowledge-guard`. The PEP 723 script invocation "
+            "(`uv run <skill>/scripts/knowledge_guard.py`) remains supported as a fallback."
         ),
         "remedies": [],
     }
@@ -327,6 +332,7 @@ def _collect_doctor_status() -> tuple[bool, dict[str, Any], list[str]]:
     if local_asr_compat and not local_asr_compat.get("ok", True):
         remedies.append(f'uv pip install --python "{local_asr_compat.get("python", "")}" "av<17"')
 
+    kg_bin = shutil.which("knowledge-guard") or shutil.which("kguard")
     v2a_ok = bool(v2a_bin and v2a_report and v2a_report.get("required_ok", False))
     compat_ok = True if local_asr_compat is None else bool(local_asr_compat.get("ok", True))
     ok = bool(uv_bin and v2a_ok and compat_ok)
@@ -335,6 +341,7 @@ def _collect_doctor_status() -> tuple[bool, dict[str, Any], list[str]]:
         "os": os_name,
         "python": py_ver,
         "uv": {"path": uv_bin, "version": uv_ver},
+        "knowledge_guard_cli": kg_bin,
         "video2agent_cli": v2a_bin,
         "video2agent_doctor": v2a_report,
         "video2agent_error": v2a_err,
@@ -371,7 +378,7 @@ _PIPELINE_RULES_EN = """## Video & Primary-Text Knowledge Pipeline
 - Separate L1/L2/L3 cleanly: keep L1 execution docs/skills minimal and plain-language (no framework jargon), store L2 human-reading illustrated docs under repo-root `视频学习/` (excluded from default daily context, used by humans and as an Agent cross-machine detail cache via Git/GitHub), and treat `~/.video2agent/` raw media as a short-term rolling cache (14–30 days / 10–15 GB cap, clear media keep text index) with cloud backup (Drive/OneDrive) strictly optional. Present rule conflicts via a 5-part decision card.
 - After distilling into the repository, check live project status/queues and output a concrete **Immediate Actions vs. Deferred Reserve** checklist so insights translate into action immediately.
 - Treat retained knowledge as a supplement, never replacing base world knowledge; cite `[TEXT <ID> § ... @ YYYY-MM-DD]` for policy/legal rules.
-- Verify with `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` (`check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`, `check-skill --path .agents/skills --repo-root .`) plus native repo checks. On a fresh clone, restore generic skills with `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y`.
+- Verify with `knowledge-guard` (install globally via `uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"`, or fallback `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`: `check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`, `check-skill --path .agents/skills --repo-root .`) plus native repo checks. On a fresh clone, restore generic skills with `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y`.
 - Classify created/updated skills explicitly: allowlist repo-bound skills under `.agents/skills/<name>/` in `.gitignore` (so `git clone` migrates them), and promote reusable domain-agnostic skills to `my-skills`.
 - If a subagent returns `L2_PENDING_ROOT_REVIEW`, the Root Agent must dispatch an independent read-only L2 reviewer and pass `verify-gates --require-semantic` before release.
 - Treat `.dsh-project-memory/` as a local cache only; promote durable cross-Agent insights via `inspect-dsh-memory` into tracked repo files.
@@ -383,7 +390,7 @@ _PIPELINE_RULES_ZH = """## 视频与文档学习规则
 - 分清三层定位：日常干活只读 L1 执行文档与技能，给人复习的 L2 图文源文档统一放根目录 `视频学习/`（默认不进日常上下文，靠 Git 随仓保存即可，跨端回查细节时再按需打开），本机 `~/.video2agent/` 原片只作 14–30 天短期缓存（清媒体留文字索引），云盘冷备纯属可选，没连 Drive 或 OneDrive 直接跳过。
 - 每次视频或外部资料学习落仓后，必须结合项目现状与在途队列，区分“立即启动项”与“后置储备项”，直接给出可马上执行的行动清单。
 - 跟着本仓原有大白话写，不套工程黑话，与现行铁律冲突时列清依据发决策卡请人拍板。
-- 收尾用 `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` 复核（含 `check-anchors --ledger` 覆盖检查与 `check-skill --repo-root .` 防丢检查），并跑通本仓既有校验。新克隆缺目录时先跑 `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y` 装回本地。
+- 收尾用 `knowledge-guard`（全局装 `uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"`，或回退 `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`）复核（含 `check-anchors --ledger` 覆盖检查与 `check-skill --repo-root .` 防丢检查），并跑通本仓既有校验。新克隆缺目录时先跑 `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap --copy -y` 装回本地。
 - 技能分流治理：绑定本仓业务的项目专属技能放在 `.agents/skills/<技能名>/` 并加入 `.gitignore` 白名单随仓迁移，剔除私域后可跨项目复用的通用技能上收进 `my-skills`。
 - 子代理若回传 `L2_PENDING_ROOT_REVIEW`，必须由主会话派只读子代理审完并跑过 `verify-gates --require-semantic` 才算放行。
 - `.dsh-project-memory/` 只作本地缓存。跨端通用经验用 `inspect-dsh-memory` 挑出后写进正文。
@@ -414,7 +421,12 @@ def _detect_native_checks(root: Path) -> list[str]:
             continue
         for match in _NATIVE_CHECK_RE.finditer(_read_utf8(candidate)):
             cmd = match.group(0).strip().rstrip(".,;:")
-            if "knowledge_guard.py" in cmd or "skills add" in cmd or "uv tool" in cmd:
+            if (
+                "knowledge_guard.py" in cmd
+                or "knowledge-guard" in cmd
+                or "skills add" in cmd
+                or "uv tool" in cmd
+            ):
                 continue
             if cmd not in seen:
                 seen.add(cmd)
@@ -430,7 +442,7 @@ def _wire_instruction_file(path: Path, rules_block: str, dry_run: bool, upgrade:
             re.MULTILINE | re.DOTALL,
         )
         m = sec_re.search(text)
-        if m or "knowledge_guard.py" in text:
+        if m or "knowledge_guard.py" in text or "knowledge-guard" in text:
             if not upgrade or not m:
                 return "already_wired"
             existing_num = m.group(2)
@@ -514,6 +526,17 @@ def _heal_claude_skills(root: Path, dry_run: bool, upgrade: bool = False) -> tup
     return healed_to_agents, refreshed_claude
 
 
+def _default_commands_src() -> Path:
+    here = Path(__file__).resolve()
+    candidates = [here.parent / "knowledge_guard_data" / "commands"]
+    if len(here.parents) > 2:
+        candidates.append(here.parents[2] / "knowledge-kit-bootstrap" / "commands")
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return candidates[-1]
+
+
 def cmd_setup_repo(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     if not root.is_dir():
@@ -539,6 +562,7 @@ def cmd_setup_repo(args: argparse.Namespace) -> int:
             and claude_txt != orig_agents
             and "AGENTS.md" in claude_txt
             and "knowledge_guard.py" not in claude_txt
+            and "knowledge-guard" not in claude_txt
         ):
             changes["CLAUDE.md"] = "delegates_to_AGENTS.md"
         else:
@@ -557,7 +581,7 @@ def cmd_setup_repo(args: argparse.Namespace) -> int:
         cmd_src = (
             Path(args.commands_src).resolve()
             if args.commands_src
-            else Path(__file__).resolve().parents[2] / "knowledge-kit-bootstrap" / "commands"
+            else _default_commands_src()
         )
         if not cmd_src.is_dir():
             remedies.append(
@@ -1751,22 +1775,23 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="knowledge_guard.py",
+        prog="knowledge-guard",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "Lightweight, layout-agnostic deterministic guardrails for Video & Text Knowledge Engineering.\n"
-            "Run cleanly with `uv run <script>` on Python >= 3.12 (zero repo directory assumptions).\n"
+            "Run via global `knowledge-guard` / `kguard` or `uv run <script>` on Python >= 3.12 (zero repo directory assumptions).\n"
             "Exit codes: 0=pass, 1=guardrail check failed, 2=usage/input error."
         ),
         epilog=(
             "Examples:\n"
-            "  uv run knowledge_guard.py guide --json\n"
-            "  uv run knowledge_guard.py doctor\n"
-            "  uv run knowledge_guard.py verify-gates --gates gates.json --input draft.md --emit-rubric rubric.md\n"
-            "  uv run knowledge_guard.py check-skill --path path/to/my-skill\n"
-            "  uv run knowledge_guard.py check-anchors --path path/to/notes"
+            "  knowledge-guard guide --json\n"
+            "  knowledge-guard doctor\n"
+            "  knowledge-guard verify-gates --gates gates.json --input draft.md --emit-rubric rubric.md\n"
+            "  knowledge-guard check-skill --path path/to/my-skill\n"
+            "  knowledge-guard check-anchors --path path/to/notes"
         ),
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_guide = sub.add_parser("guide", help="Print structured Agent usage & exit-code contract")

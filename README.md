@@ -16,6 +16,14 @@ Reusable personal skills for Codex, Claude Code, Cursor and other agents that su
 
 ## Installation
 
+### Install `knowledge-guard` CLI globally (recommended across multiple repos)
+
+```bash
+uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"
+```
+
+After installation, `knowledge-guard` (alias `kguard`) works directly in any repo (`knowledge-guard doctor`, `knowledge-guard check-skill --path .agents/skills --repo-root .`, `knowledge-guard setup-repo --root . --with-commands`), and `uv tool upgrade knowledge-guard` updates the guardrail CLI across all repos at once. The bundled PEP 723 script path (`uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`) remains 100% compatible as a zero-install fallback.
+
 ### Install skill instructions
 
 ```bash
@@ -33,7 +41,7 @@ Install the Video & Text Knowledge Engineering toolkit into a target repo root (
 ```bash
 cd <target-repo>
 npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -a antigravity claude-code --copy -y
-uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-repo --root . --with-commands
+knowledge-guard setup-repo --root . --with-commands
 ```
 
 ### Local browser setup
@@ -54,15 +62,19 @@ Keep generic capabilities decoupled from business workspaces using a three-tier 
 1. **Prototype & verify** new workflows in your sandbox repo (`agent_daily_chat`), never inside a production business repo (`foreign-trade`, etc.).
 2. **Publish generic updates here** (`my-skills`), run `uv run video-knowledge-ingest/scripts/test_knowledge_guard.py -v` and `check-skill`, then push to GitHub.
 3. **Sync into target repositories** (from each target repo root):
+   - **Global guardrail CLI upgrade** (updates `knowledge-guard` / `kguard` across all repos in one step):
+     ```bash
+     uv tool upgrade knowledge-guard
+     ```
    - **New repository (0 -> 1)**: Run the `npx skills add ... --copy -y` + `setup-repo --root . --with-commands` snippet above.
-   - **Already-onboarded repository — routine skill/guardrail update** (refreshes both `.agents/skills/` and `.claude/skills/` with zero Git diff in the business repo):
+   - **Already-onboarded repository — routine skill/prompt update** (refreshes both `.agents/skills/` and `.claude/skills/` with zero Git diff in the business repo):
      ```bash
      npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap -a antigravity claude-code --copy -y
      ```
      *(Under `--copy` mode, `npx --yes skills update ... -p -y` only updates `.agents/skills/`; if you run that instead, follow up with `setup-repo --upgrade` below to refresh `.claude/skills/`.)*
    - **Already-onboarded repository — entry rules or `.claude/commands/` update**:
      ```bash
-     uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-repo --root . --with-commands --upgrade
+     knowledge-guard setup-repo --root . --with-commands --upgrade
      ```
    - **Global plugin note**: If `video2agent-cli/SKILL.md` changed, sync any machine-global IDE plugin copy (such as `~/.gemini/config/plugins/video2agent/`).
 

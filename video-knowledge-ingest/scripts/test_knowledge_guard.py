@@ -692,6 +692,27 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertEqual(rc_miss, 1)
         self.assertIn("ALLOWLISTED_SKILL_MISSING", {e["code"] for e in d_miss["tracking_errors"]})
 
+    def test_default_commands_src_and_version(self) -> None:
+        from unittest import mock
+
+        self.assertTrue(isinstance(kg.__version__, str) and "." in kg.__version__)
+        repo_cmds = Path(__file__).resolve().parents[2] / "knowledge-kit-bootstrap" / "commands"
+        self.assertEqual(kg._default_commands_src(), repo_cmds)
+
+        fake_pkg = self.tmp / "site-packages"
+        bundled = fake_pkg / "knowledge_guard_data" / "commands"
+        bundled.mkdir(parents=True)
+        (bundled / "knowledge-setup.md").write_text("# setup\n", encoding="utf-8")
+        with mock.patch.object(kg, "__file__", str(fake_pkg / "knowledge_guard.py")):
+            self.assertEqual(kg._default_commands_src(), bundled)
+
+        parser = kg.build_parser()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+            parser.parse_args(["--version"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn(kg.__version__, buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "knowledge-guard"
+version = "0.1.0"
+description = "Deterministic guardrails CLI for Video & Text Knowledge Engineering."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/deerdeerdeerdee/my-skills"
+
+[project.scripts]
+knowledge-guard = "knowledge_guard:main"
+kguard = "knowledge_guard:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = [
+  "video-knowledge-ingest/scripts/knowledge_guard.py",
+  "knowledge-kit-bootstrap/commands",
+]
+
+[tool.hatch.build.targets.wheel.sources]
+"video-knowledge-ingest/scripts" = ""
+"knowledge-kit-bootstrap/commands" = "knowledge_guard_data/commands"
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "pyproject.toml",
+  "README.md",
+  "video-knowledge-ingest/scripts/knowledge_guard.py",
+  "video-knowledge-ingest/scripts/test_knowledge_guard.py",
+  "knowledge-kit-bootstrap/commands",
+]
