@@ -25,5 +25,5 @@ description: 当需要把视频、播客或一手官方资料里的实用做法�
 5. **穿透执行栈、技能归属分流、1 跳可达与收尾双检**（详见 [references/governance.md](references/governance.md) & [references/skill-authoring.md](references/skill-authoring.md)）：
    - **穿透执行层与技能归属**：同步增量更新同域项目技能或原生质检脚本；新造或大改的**项目专属技能**放在 `.agents/skills/<name>/` 并加入 `.gitignore` 白名单随仓迁移，已剥离私域逻辑可跨仓复用的技能则上收至通用技能仓（`my-skills`）；新建或大改技能按 [references/skill-authoring.md](references/skill-authoring.md) 分级按需调用 `skill-creator`（默认 `auto` 模式）跑 A/B 验收。
    - **零黑话与 1 跳可达**：严格跟随目标仓原本大白话与短句习惯，**严禁把“Delta/闸门/A类B类/原位更新”等内部术语写进业务文档**；确保从根 `AGENTS.md` 或 `视频学习/README.md` 最多 1 跳可达，失效旧规直接删改。
-   - **学后行动转化（立即可用 vs 后置储备）**：落盘收尾时结合仓库实时项目状态、任务看板或在途队列，拆出**“立即启动项”**与**“后置储备项”**清单，直接列出当下就能拍板执行的动作。
+   - **学后行动转化（三栏清楚交账）**：落盘收尾时结合仓库实时状态与在途队列，按**「已顺手落地 / 已备好待触发 / 需人拍板」**三栏分清边界：不碰红线的模板与文档改动直接顺手落地；待客户/订单节点触发的预案列入待触发；涉资金、外部发送或规则冲突单列拍板（避免笼统混称“立即启动项”）。
    - **收尾多检**：运行 `knowledge_guard.py check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`、`check-skill --path .agents/skills --repo-root . --strict-tracking` 与**本仓既有的原生校验脚本**；长视频学完建议 `/compact` 或换新会话再做重执行。

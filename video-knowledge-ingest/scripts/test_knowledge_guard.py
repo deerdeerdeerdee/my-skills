@@ -615,10 +615,10 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertNotIn("video2agent models setup", payload3["remedies"])
 
     def test_pipeline_rules_include_action_list_and_source_docs(self) -> None:
-        self.assertIn("立即启动项", kg._PIPELINE_RULES_ZH)
+        self.assertIn("已顺手落地 / 已备好待触发 / 需人拍板", kg._PIPELINE_RULES_ZH)
         self.assertIn("视频学习/", kg._PIPELINE_RULES_ZH)
         self.assertNotIn("；", kg._PIPELINE_RULES_ZH)
-        self.assertIn("Immediate Actions vs. Deferred Reserve", kg._PIPELINE_RULES_EN)
+        self.assertIn("Already Applied Safely", kg._PIPELINE_RULES_EN)
         self.assertIn("视频学习/", kg._PIPELINE_RULES_EN)
 
     def test_check_anchors_ledger_coverage(self) -> None:
@@ -639,7 +639,9 @@ class TestKnowledgeGuard(unittest.TestCase):
             encoding="utf-8",
         )
         (study_dir / "README.md").write_text("# Index\n", encoding="utf-8")
-        (study_dir / "7680496009134700395-custom.md").write_text("# Doc 1\n", encoding="utf-8")
+        (study_dir / "7680496009134700395-custom.md").write_text(
+            "# Doc 1\nPoint `[7680496009134700395 @ 00:01:00]`.\n", encoding="utf-8"
+        )
 
         rc_warn, d_warn = self._run_json(["check-anchors", "--path", str(study_dir), "--ledger", str(ledger)])
         self.assertEqual(rc_warn, 0)
@@ -653,13 +655,75 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertEqual(rc_strict, 1)
         self.assertEqual({e["code"] for e in d_strict["errors"]}, {"MISSING_SOURCE_DOC"})
 
-        (study_dir / "7682325245856236521-price.md").write_text("# Doc 2\n", encoding="utf-8")
+        (study_dir / "7682325245856236521-price.md").write_text(
+            "# Doc 2\nPoint `[7682325245856236521 @ 00:02:15]`.\n", encoding="utf-8"
+        )
         rc_ok, d_ok = self._run_json([
             "check-anchors", "--path", str(study_dir), "--ledger", str(ledger), "--strict-coverage",
         ])
         self.assertEqual(rc_ok, 0)
         self.assertEqual(d_ok["coverage_stats"]["covered_count"], 2)
         self.assertEqual(d_ok["coverage_stats"]["missing_count"], 0)
+        self.assertEqual(d_ok["warnings"], [])
+
+    def test_check_anchors_zero_video_anchors_in_study_doc(self) -> None:
+        repo = self.tmp / "zero_anchor_repo"
+        study_dir = repo / "视频学习" / "douyin-demo"
+        study_dir.mkdir(parents=True)
+        ledger = repo / ".agents" / ".video-triage-ledger.json"
+        ledger.parent.mkdir(parents=True)
+        ledger.write_text(
+            json.dumps({
+                "version": 1,
+                "entries": {
+                    "douyin:7656769056829579366": {"status": "ingested", "title": "Quote"},
+                    "douyin:7680496009134700395": {"status": "ingested", "title": "Custom"},
+                    "text:handbook-2026": {"status": "ingested", "title": "Text Policy"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        (study_dir / "handbook-2026.md").write_text(
+            "# Text Policy\nRule `[TEXT HB-1 § 1 @ 2026-11-01]`.\n", encoding="utf-8"
+        )
+        ok_doc = study_dir / "7680496009134700395-custom.md"
+        ok_doc.write_text("# Custom\nKey `[7680496009134700395 @ 00:01:20]`.\n", encoding="utf-8")
+
+        # Case 1: Study doc with 0 timestamps triggers ZERO_VIDEO_ANCHORS_IN_STUDY_DOC under --ledger
+        empty_doc = study_dir / "7656769056829579366-quote.md"
+        empty_doc.write_text("# Quote\nPlain summary with no timestamps.\n", encoding="utf-8")
+        rc_zero, d_zero = self._run_json([
+            "check-anchors", "--path", str(study_dir), "--ledger", str(ledger), "--strict-coverage",
+        ])
+        self.assertEqual(rc_zero, 0)
+        self.assertEqual(len(d_zero["warnings"]), 1)
+        self.assertEqual(d_zero["warnings"][0]["code"], "ZERO_VIDEO_ANCHORS_IN_STUDY_DOC")
+        self.assertEqual(d_zero["warnings"][0]["location"], "7656769056829579366-quote.md")
+
+        # Case 2: Backtick / paren non-bracket format warns on single-file check & --require-bracket-anchors
+        bad_bt_doc = empty_doc
+        bad_bt_doc.write_text("# Quote\nBad anchor （`7656769056829579366 @ 00:00:39`）.\n", encoding="utf-8")
+        rc_single, d_single = self._run_json(["check-anchors", "--path", str(bad_bt_doc)])
+        self.assertEqual(rc_single, 0)
+        self.assertEqual([w["code"] for w in d_single["warnings"]], ["ZERO_VIDEO_ANCHORS_IN_STUDY_DOC"])
+        self.assertIn("检测到非方括号时间戳", d_single["warnings"][0]["detail"])
+
+        bad_bt_doc.write_text("# Quote\nBad paren (7656769056829579366 @ 00:00:39).\n", encoding="utf-8")
+        rc_strict_b, d_strict_b = self._run_json([
+            "check-anchors", "--path", str(study_dir), "--ledger", str(ledger), "--require-bracket-anchors",
+        ])
+        self.assertEqual(rc_strict_b, 0)
+        self.assertEqual([w["code"] for w in d_strict_b["warnings"]], ["ZERO_VIDEO_ANCHORS_IN_STUDY_DOC"])
+        self.assertIn("检测到非方括号时间戳", d_strict_b["warnings"][0]["detail"])
+
+        # Case 3: Standard bracket format passes cleanly with 0 warnings
+        bad_bt_doc.write_text("# Quote\nFixed `[7656769056829579366 @ 00:00:39]`.\n", encoding="utf-8")
+        rc_clean, d_clean = self._run_json([
+            "check-anchors", "--path", str(study_dir), "--ledger", str(ledger),
+            "--strict-coverage", "--require-bracket-anchors",
+        ])
+        self.assertEqual(rc_clean, 0)
+        self.assertEqual(d_clean["warnings"], [])
 
     def test_check_skill_repo_tracking(self) -> None:
         repo = self.tmp / "skill_track_repo"

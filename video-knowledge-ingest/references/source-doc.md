@@ -76,7 +76,7 @@
 
 ## 一、<按知识逻辑命名的主题章节>
 
-<完整讲清原理、步骤、参数、案例与关键原话；引用原片节点可标 `[视频ID @ HH:MM:SS]`>
+<完整讲清原理、步骤、参数、案例与关键原话；正文中所有视频时间引用必须统一写成标准方括号格式 `[视频ID @ HH:MM:SS]`（或 `[视频ID @ MM:SS]`），禁止写成 `（`视频ID @ ...`）` 或无方括号纯文本，否则会被 `knowledge_guard.py check-anchors` 漏记并触发 `ZERO_VIDEO_ANCHORS_IN_STUDY_DOC` 警告>
 
 ![<画面说明>（<MM:SS>）](assets/<视频ID>/<MMmSSs>-<简短说明>.jpg)
 
@@ -110,4 +110,8 @@
 
 1. **分批并行与文件隔离**：主 Agent 按 **每批 4–6 条视频** 拆分子任务，明确分配互不重叠的 `<视频ID>-<短标题>.md` 与 `assets/<视频ID>/`；**子 Agent 严禁修改公共 `README.md`**。
 2. **逐条走完拼图核验**：每个子 Agent 仍须逐条查看 8 宫格拼图、挑重点抽帧并用读图工具核对隐私与清晰度、清理临时拼图目录、对每篇自产文档单独跑过 `check-anchors`。
-3. **主 Agent 统一收口**：所有批次返回后，由主 Agent 统一汇总写入 `视频学习/<平台-作者或专题>/README.md` 与 `视频学习/README.md`，跑通全量 `check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`。仅在当前环境已连接 Google Drive / OneDrive 时**按需可选**同步冷备，未连接直接跳过，提交推送 Git 即可；本机原片按 14–30 天滚动清理保留文字索引。
+3. **主 Agent 统一收口（4 项必检）**：所有批次返回后，由主 Agent 逐项核对以下 4 条后再汇总写入 `视频学习/<平台-作者或专题>/README.md` 与 `视频学习/README.md`，跑通全量 `check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`（仅在当前环境已连接 Google Drive / OneDrive 时**按需可选**同步冷备，未连接直接跳过，提交推送 Git 即可；本机原片按 14–30 天滚动清理保留文字索引）：
+   - **只增不删复查**：审校复盘/规划文档的 `git diff`，确认 `-` 删除行未意外砍掉前序批次历史记录；
+   - **双向回链同步**：若精简了 L1 正文，务必反向更新对应 L2 的「本篇已沉淀到仓库哪里」，严禁出现“前文说不进 L1、文末却挂着 L1 沉淀链接”或“挂了未修改文件的沉淀链接”；
+   - **多表与机读配置同频**：同时更新「排期总览表 + 明细行 + 专题 `README.md` + 总 `README.md` + 机读追更配置（如关注博主 JSON 中的 `tracking_mode`）」，并跑通列表命令核对实际生效状态；
+   - **事实与可视化保真**：源信息原标题逐字对照 `video2agent list` 实值；未生成或未实看拼图/帧时绝不写“已逐帧核对 8 宫格”；ASR 正名表只记转写中真实出现过的误听词，严禁凭空补造词条。
