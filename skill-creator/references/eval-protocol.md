@@ -15,6 +15,8 @@ Skip behavioral evals (`L0`) for micro-edits (`<= 15` lines of factual/typo upda
 2. **Spawn in one turn**: Run `new_skill` and `baseline` (`old_skill` or `without_skill`) concurrently in separate subagents (when host allows) saving deliverables to:
    - `<eval-dir>/iteration-N/eval-<id>-<slug>/new_skill/run-1/outputs/`
    - `<eval-dir>/iteration-N/eval-<id>-<slug>/old_skill/run-1/outputs/` (or `without_skill/run-1/outputs/`)
+   - Save each subagent's verbatim deliverable to `outputs/` without condensing or paraphrasing it so blind grading sees authentic outputs.
+   - Keep `without_skill` baseline prompts free of excluded internal skill/script names where blind comparison is intended, instructing the baseline agent not to mention exclusion rules in its final answer.
 3. **Record metrics immediately**: Capture `total_tokens` and `duration_ms` from each subagent notification into `timing.json`, and ensure `transcript.md` (and optional `metrics.json`) is saved cleanly.
 4. **Draft verifiable assertions while runs execute**: Save prompts + assertions to `eval_metadata.json` (`"critical": true` for hard redlines/constraints). Subjective style/design skills should rely on `agents/comparator.md` + `interactive` review instead of brittle assertions.
 5. **Independent read-only Grader**: Dispatch a fresh read-only subagent with [`../agents/grader.md`](../agents/grader.md) (passing only prompt, transcript, outputs, and assertions — never authoring rationale). Grader must write `grading.json` with `"reviewer": "readonly-subagent"`.

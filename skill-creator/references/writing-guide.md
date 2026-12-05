@@ -34,6 +34,7 @@ If a skill spans multiple domains or backends, keep `SKILL.md` as a router and s
 - **Imperative, plain language**: One step per instruction; avoid internal jargon or multi-topic run-on sentences. Follow the target repository's native language and terminology.
 - **Explicit output & example formats**: When structure matters, provide a concrete template or 1–2 short input/output examples.
 - **Extract repeated scripts**: If test runs keep writing similar helper scripts (parsers, validators, exporters), move one tested PEP 723 script into `scripts/` and point to its `--help` / `--json` contract.
+- **Verify documented CLIs & guards against live source**: Whenever a skill documents repo CLI subcommands, flags, enum literals, or validation redlines, check the current script source (`argparse` / `--help` / validator checks) directly in that edit turn—never cite CLI names or validation behavior from pre-compaction memory.
 - **Safety & lack of surprise**: Never embed malware, exploit code, credential bypasses, or undocumented side effects.
 
 ## 4. Generalizing From Eval Feedback
