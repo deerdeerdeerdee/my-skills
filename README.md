@@ -23,7 +23,7 @@ Reusable personal skills for Codex, Claude Code, Cursor and other agents that su
 uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"
 ```
 
-After installation, `knowledge-guard` (alias `kguard`) works directly in any repo (`knowledge-guard doctor`, `knowledge-guard check-skill --path .agents/skills --repo-root .`, `knowledge-guard setup-repo --root . --with-commands`), and `uv tool upgrade knowledge-guard` updates the guardrail CLI across all repos at once. The bundled PEP 723 script path (`uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`) remains 100% compatible as a zero-install fallback.
+After installation, `knowledge-guard` (alias `kguard`) works directly in any repo (`knowledge-guard doctor`, `knowledge-guard check-skill --path .agents/skills --repo-root .`, `knowledge-guard setup-repo --root . --with-commands --with-hooks`, `knowledge-guard check-handoff`), and `uv tool upgrade knowledge-guard` updates the guardrail CLI across all repos at once. The bundled PEP 723 script path (`uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`) remains 100% compatible as a zero-install fallback.
 
 ### Install skill instructions
 
@@ -48,8 +48,12 @@ Install the Video & Text Knowledge Engineering toolkit into a target repo root (
 ```bash
 cd <target-repo>
 npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap skill-creator -a antigravity claude-code --copy -y
-knowledge-guard setup-repo --root . --with-commands
+knowledge-guard setup-repo --root . --with-commands --with-hooks
 ```
+
+### Portable Anti-Recurrence Plugin (`plugins/knowledge-engineering-kit`)
+
+To carry the post-learning business-translation rule (`rules/AGENTS.md`) and Stop lifecycle hook (`knowledge-guard hook-stop`) across any project or machine automatically, copy `plugins/knowledge-engineering-kit/` to your global plugins directory (`~/.gemini/config/plugins/knowledge-engineering-kit/` on Antigravity) or enable it in `.agents/plugins/`.
 
 ### Local browser setup
 

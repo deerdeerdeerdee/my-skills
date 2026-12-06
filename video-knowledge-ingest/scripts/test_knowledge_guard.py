@@ -48,6 +48,8 @@ class TestKnowledgeGuard(unittest.TestCase):
                 "check-feedback",
                 "check-skill",
                 "check-anchors",
+                "check-handoff",
+                "hook-stop",
             },
         )
 
@@ -615,10 +617,12 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertNotIn("video2agent models setup", payload3["remedies"])
 
     def test_pipeline_rules_include_action_list_and_source_docs(self) -> None:
-        self.assertIn("已顺手落地 / 已备好待触发 / 需人拍板", kg._PIPELINE_RULES_ZH)
+        self.assertIn("已顺手落地 / 当下查漏补缺与探索小实验 / 已备好待触发 / 需人拍板", kg._PIPELINE_RULES_ZH)
+        self.assertIn("check-handoff", kg._PIPELINE_RULES_ZH)
         self.assertIn("视频学习/", kg._PIPELINE_RULES_ZH)
         self.assertNotIn("；", kg._PIPELINE_RULES_ZH)
-        self.assertIn("Already Applied Safely", kg._PIPELINE_RULES_EN)
+        self.assertIn("Gap Fixes & Low-Cost Experiments", kg._PIPELINE_RULES_EN)
+        self.assertIn("check-handoff", kg._PIPELINE_RULES_EN)
         self.assertIn("视频学习/", kg._PIPELINE_RULES_EN)
 
     def test_check_anchors_ledger_coverage(self) -> None:
@@ -724,6 +728,178 @@ class TestKnowledgeGuard(unittest.TestCase):
         ])
         self.assertEqual(rc_clean, 0)
         self.assertEqual(d_clean["warnings"], [])
+
+    def test_check_handoff_blocks_doc_only_and_passes_grounded(self) -> None:
+        repo = self.tmp / "handoff_repo"
+        (repo / "项目管理").mkdir(parents=True)
+        (repo / "工作流").mkdir(parents=True)
+        (repo / "工作流" / "04-跟进.md").write_text("# Follow-up\n", encoding="utf-8")
+        review = repo / "项目管理" / "阶段复盘.md"
+        review.write_text(
+            "# Review\n\n"
+            "### 早期记录\n"
+            "旧内容。\n\n"
+            "### 本轮坏交账\n"
+            "- 已顺手落地：写入 10 篇 L2 与 README。\n"
+            "- 已备好待触发：以后再说。\n"
+            "- 需老板拍板：0 项。\n\n"
+            "### 本轮好交账（2026-12-06）\n"
+            "- **现状对标**：当前在途报价 `1` 单、蓄水池 `17/50`（见项目状态）。\n"
+            "- **执行栈核查**：已核对 `prompts/`、`SKILL.md` 与校验脚本，已同步更新。\n"
+            "- **已顺手落地**：补入 2 篇 L2 与 [工作流/04-跟进.md](../工作流/04-跟进.md)。\n"
+            "- **当下查漏补缺与探索小实验**：1. 查 UK 公开批发 PDF 校价 3 份；2. 梳理 12 月沉默老名单跟进新由头。\n"
+            "- **已备好待触发**：正式合同与订舱表等收定金后启用。\n"
+            "- **需老板拍板**：0 项。\n",
+            encoding="utf-8",
+        )
+
+        rc_bad, d_bad = self._run_json([
+            "check-handoff", "--report", str(review), "--section", "本轮坏交账", "--repo-root", str(repo),
+        ])
+        self.assertEqual(rc_bad, 1)
+        bad_codes = {e["code"] for e in d_bad["errors"]}
+        self.assertEqual(
+            bad_codes,
+            {"MISSING_LIVE_STATUS_GROUNDING", "MISSING_EXECUTION_STACK_AUDIT", "MISSING_FOUR_BUCKETS"},
+        )
+
+        rc_doc_only, d_doc_only = self._run_json([
+            "check-handoff",
+            "--text",
+            (
+                "- **现状对标**：在途报价 `1` 单。\n"
+                "- **执行栈核查**：已核对 `prompts/` 提示词 -> 无须改动。\n"
+                "- **已顺手落地**：L2 已入库。\n"
+                "- **当下查漏补缺与探索小实验**：无\n"
+                "- **已备好待触发**：以后再说。\n"
+                "- **需老板拍板**：0 项。\n"
+            ),
+        ])
+        self.assertEqual(rc_doc_only, 1)
+        self.assertEqual({e["code"] for e in d_doc_only["errors"]}, {"DOC_ONLY_HANDOFF"})
+
+        rc_ok, d_ok = self._run_json([
+            "check-handoff", "--report", str(review), "--section", "本轮好交账", "--repo-root", str(repo), "--strict",
+        ])
+        self.assertEqual(rc_ok, 0, msg=f"Expected grounded handoff pass, got: {d_ok}")
+        self.assertEqual(d_ok["errors"], [])
+
+        review_bad_link = repo / "项目管理" / "坏链接.md"
+        review_bad_link.write_text(
+            review.read_text(encoding="utf-8") + "\n- 漏文件：[缺失](../工作流/不存在.md)\n",
+            encoding="utf-8",
+        )
+        rc_lnk, d_lnk = self._run_json([
+            "check-handoff", "--report", str(review_bad_link), "--section", "本轮好交账", "--repo-root", str(repo), "--strict",
+        ])
+        self.assertEqual(rc_lnk, 1)
+        self.assertEqual({e["code"] for e in d_lnk["errors"]}, {"UNVERIFIED_FILE_REF"})
+
+    def test_check_handoff_no_active_gap_reason_and_template(self) -> None:
+        rc_tpl, d_tpl = self._run_json(["check-handoff", "--emit-template", "zh"])
+        self.assertEqual(rc_tpl, 0)
+        self.assertIn("当下查漏补缺与探索小实验", d_tpl["template"])
+
+        rc_lazy, d_lazy = self._run_json([
+            "check-handoff",
+            "--text",
+            (
+                "- **现状对标**：当前仅基建准备（0 队列）。\n"
+                "- **执行栈核查**：已查 `scripts/` 无须改动。\n"
+                "- **已顺手落地**：补齐 L2 文档。\n"
+                "- **当下查漏补缺与探索小实验**：本轮无现阶段动作原因：纯知识归仓\n"
+                "- **已备好待触发**：后续启用。\n"
+                "- **需老板拍板**：0 项。\n"
+            ),
+        ])
+        self.assertEqual(rc_lazy, 1)
+        self.assertEqual({e["code"] for e in d_lazy["errors"]}, {"DOC_ONLY_HANDOFF"})
+
+        rc_valid, d_valid = self._run_json([
+            "check-handoff",
+            "--text",
+            (
+                "- **现状对标**：项目尚处前期建站验证阶段，0 在途报价。\n"
+                "- **执行栈核查**：已核对 `prompts/` 与 `SKILL.md` 无须改动。\n"
+                "- **已顺手落地**：补齐退税流程 L2 文档。\n"
+                "- **当下查漏补缺与探索小实验**：本轮无现阶段动作原因：全篇仅涉及一般纳税人退税实务，当前个体户阶段尚无出口报关业务，全部并入待触发预案。\n"
+                "- **已备好待触发**：接单办进出口权时启用。\n"
+                "- **需老板拍板**：0 项。\n"
+            ),
+        ])
+        self.assertEqual(rc_valid, 0, msg=f"Expected grounded NO_ACTIVE_GAP_REASON pass, got: {d_valid}")
+
+    def test_hook_stop_loop_safe_and_dual_host(self) -> None:
+        from unittest import mock
+
+        repo = self.tmp / "hook_repo"
+        (repo / "视频学习").mkdir(parents=True)
+
+        def run_hook(payload: dict, git_stdout: str = "") -> dict:
+            buf = io.StringIO()
+            stdin_mock = io.StringIO(json.dumps(payload, ensure_ascii=False))
+            with mock.patch("sys.stdin", stdin_mock), mock.patch.object(
+                kg, "_run_cmd", return_value=(0, git_stdout, "")
+            ), contextlib.redirect_stdout(buf):
+                rc = kg.main(["hook-stop"])
+            self.assertEqual(rc, 0)
+            return json.loads(buf.getvalue())
+
+        # Loop guard: continuationActive / stop_hook_active returns empty {}
+        self.assertEqual(run_hook({"cwd": str(repo), "continuationActive": True}, " M 视频学习/a.md"), {})
+        self.assertEqual(run_hook({"cwd": str(repo), "stop_hook_active": True}, " M 视频学习/a.md"), {})
+
+        # Clean git or unrelated changes return empty {}
+        self.assertEqual(run_hook({"cwd": str(repo), "hookEventName": "Stop"}, ""), {})
+        self.assertEqual(run_hook({"cwd": str(repo), "hookEventName": "Stop"}, " M README.md"), {})
+
+        # Dirty learning artifact without check-handoff triggers Antigravity continue & Claude Code block
+        agy_out = run_hook({"cwd": str(repo), "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"}, "?? 视频学习/demo.md")
+        self.assertEqual(agy_out["decision"], "continue")
+        self.assertIn("check-handoff", agy_out["reason"])
+
+        cc_out = run_hook({"cwd": str(repo), "hook_event_name": "Stop"}, " M .agents/.video-triage-ledger.json")
+        self.assertEqual(cc_out["decision"], "block")
+        self.assertIn("check-handoff", cc_out["reason"])
+
+        # Transcript containing check-handoff after lastUserInput passes {}
+        transcript = self.tmp / "transcript.jsonl"
+        transcript.write_text(
+            '{"role":"user","text":"finish learning batch 1"}\n'
+            '{"role":"assistant","tool":"knowledge-guard check-handoff --report x.md"}\n',
+            encoding="utf-8",
+        )
+        done_out = run_hook(
+            {
+                "cwd": str(repo),
+                "hookEventName": "Stop",
+                "terminationReason": "NO_TOOL_CALL",
+                "lastUserInput": "finish learning batch 1",
+                "transcriptPath": str(transcript),
+            },
+            "?? 视频学习/demo.md",
+        )
+        self.assertEqual(done_out, {})
+
+    def test_setup_repo_with_hooks(self) -> None:
+        repo = self.tmp / "hooks_repo"
+        (repo / ".agents").mkdir(parents=True)
+        hooks_file = repo / ".agents" / "hooks.json"
+        hooks_file.write_text(
+            json.dumps({"existing-linter": {"PostToolUse": [{"matcher": "edit_file", "hooks": [{"command": "lint"}]}]}}),
+            encoding="utf-8",
+        )
+        rc, d = self._run_json(["setup-repo", "--root", str(repo), "--with-hooks", "--skip-doctor"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(d["changes"]["hooks"], "added")
+        saved = json.loads(hooks_file.read_text(encoding="utf-8"))
+        self.assertIn("existing-linter", saved)
+        self.assertIn("knowledge-handoff-guard", saved)
+        self.assertEqual(saved["knowledge-handoff-guard"]["Stop"][0]["command"], "knowledge-guard hook-stop")
+
+        rc2, d2 = self._run_json(["setup-repo", "--root", str(repo), "--with-hooks", "--skip-doctor"])
+        self.assertEqual(rc2, 0)
+        self.assertEqual(d2["changes"]["hooks"], "already_configured")
 
     def test_check_skill_repo_tracking(self) -> None:
         repo = self.tmp / "skill_track_repo"

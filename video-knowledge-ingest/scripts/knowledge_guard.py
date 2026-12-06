@@ -87,7 +87,10 @@ def _emit(payload: dict[str, Any], lines: list[str], as_json: bool, exit_code: i
     return exit_code
 
 
-def _run_cmd(cmd: list[str]) -> tuple[int, str, str]:
+def _run_cmd(cmd: list[str], timeout: int = 30) -> tuple[int, str, str]:
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run(
             cmd,
@@ -96,7 +99,8 @@ def _run_cmd(cmd: list[str]) -> tuple[int, str, str]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=30,
+            timeout=timeout,
+            **kwargs,
         )
         return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
     except FileNotFoundError as exc:
@@ -217,6 +221,16 @@ def cmd_guide(args: argparse.Namespace) -> int:
                 "when": "Scan Markdown files for redirect URLs, broken/aged anchors, privacy leaks, and optional --ledger 1:1 source-doc coverage",
                 "example": "knowledge-guard check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage",
             },
+            {
+                "name": "check-handoff",
+                "when": "Verify post-learning wrap-up grounds on live repo status, audits active execution stack (prompts/skills/scripts), and includes Gap Fixes & Low-Cost Experiments",
+                "example": "knowledge-guard check-handoff --report 项目管理/阶段复盘与下一步计划.md --section 本轮复盘 --repo-root . --strict",
+            },
+            {
+                "name": "hook-stop",
+                "when": "Dual-host Stop lifecycle hook (Antigravity + Claude Code) guarding uncommitted learning edits until check-handoff passes",
+                "example": "knowledge-guard hook-stop",
+            },
         ],
         "packaging": (
             "Packaged via root pyproject.toml (`knowledge-guard` / `kguard`): install globally with "
@@ -229,7 +243,7 @@ def cmd_guide(args: argparse.Namespace) -> int:
     lines = [
         "[knowledge-guard] Agent-first PEP 723 guardrails (Python >= 3.12 via uv run)",
         "Exit codes: 0=pass | 1=guardrail failed | 2=usage/input error",
-        "Subcommands: guide | doctor | setup-repo | triage-ledger | inspect-dsh-memory | verify-gates | check-feedback | check-skill | check-anchors",
+        "Subcommands: guide | doctor | setup-repo | triage-ledger | inspect-dsh-memory | verify-gates | check-feedback | check-skill | check-anchors | check-handoff | hook-stop",
         "Run `<subcommand> --help` for exact flags, or pass `--json` for machine output.",
     ]
     return _emit(payload, lines, args.json, 0)
@@ -378,7 +392,7 @@ _PIPELINE_RULES_EN = """## Video & Primary-Text Knowledge Pipeline
 
 - Distilling videos/primary texts: load `video-knowledge-ingest` first; inspect repo docs and execution skills before writing.
 - Separate L1/L2/L3 cleanly: keep L1 execution docs/skills minimal and plain-language (no framework jargon), store L2 human-reading illustrated docs under repo-root `视频学习/` (excluded from default daily context, used by humans and as an Agent cross-machine detail cache via Git/GitHub), and treat `~/.video2agent/` raw media as a short-term rolling cache (14–30 days / 10–15 GB cap, clear media keep text index) with cloud backup (Drive/OneDrive) strictly optional. Present rule conflicts via a 5-part decision card.
-- After distilling into the repository, check live project status/queues and report three clean buckets: **Already Applied Safely**, **Staged for Trigger**, and **Owner Sign-Off Needed** (state 0 items if none; avoid vague "immediate start" lists).
+- After distilling into the repository, inspect live project status/queues and the active execution stack (`prompts/`, skills, scripts), output a 4-bucket handoff (**Already Applied** / **Gap Fixes & Low-Cost Experiments** / **Staged for Trigger** / **Owner Sign-Off Needed** — forbidding archive-only closure), and pass `knowledge-guard check-handoff`.
 - Treat retained knowledge as a supplement, never replacing base world knowledge; cite `[TEXT <ID> § ... @ YYYY-MM-DD]` for policy/legal rules.
 - Verify with `knowledge-guard` (install globally via `uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"`, or fallback `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`: `check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`, `check-skill --path .agents/skills --repo-root .`) plus native repo checks. On a fresh clone, restore generic skills with `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap skill-creator --copy -y`.
 - Classify and verify created/updated skills explicitly: allowlist repo-bound skills under `.agents/skills/<name>/` in `.gitignore` (so `git clone` migrates them), promote reusable domain-agnostic skills to `my-skills`, and follow `skill-authoring.md` tiers to invoke `skill-creator` (`auto` mode by default) on new skills or major rewrites.
@@ -390,7 +404,7 @@ _PIPELINE_RULES_ZH = """## 视频与文档学习规则
 
 - 学视频或外部文章前先加载 `video-knowledge-ingest`，看懂本仓目录再动笔。
 - 分清三层定位：日常干活只读 L1 执行文档与技能，给人复习的 L2 图文源文档统一放根目录 `视频学习/`（默认不进日常上下文，靠 Git 随仓保存即可，跨端回查细节时再按需打开），本机 `~/.video2agent/` 原片只作 14–30 天短期缓存（清媒体留文字索引），云盘冷备纯属可选，没连 Drive 或 OneDrive 直接跳过。
-- 每次视频或外部资料学习落仓后，必须结合项目现状与在途队列，按「已顺手落地 / 已备好待触发 / 需人拍板」三栏分清边界交代清楚（不写含糊的“立即启动项”）。
+- 每次视频或外部资料学习落仓后，必须先对照项目现状与在途队列、同步核查实际执行栈（`prompts/`、项目技能与脚本），按「已顺手落地 / 当下查漏补缺与探索小实验 / 已备好待触发 / 需人拍板」四栏交账并通过 `knowledge-guard check-handoff`（严禁只把写完文档当收尾）。
 - 跟着本仓原有大白话写，不套工程黑话，与现行铁律冲突时列清依据发决策卡请人拍板。
 - 收尾用 `knowledge-guard`（全局装 `uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"`，或回退 `uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`）复核（含 `check-anchors --ledger` 覆盖检查与 `check-skill --repo-root .` 防丢检查），并跑通本仓既有校验。新克隆缺目录时先跑 `npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap skill-creator --copy -y` 装回本地。
 - 技能分流与验收：绑定本仓业务的项目专属技能放在 `.agents/skills/<技能名>/` 并加入 `.gitignore` 白名单随仓迁移，剔除私域后可跨项目复用的通用技能上收进 `my-skills`。新建或大改核心逻辑的技能时，按 `skill-authoring.md` 分级按需调用 `skill-creator`（默认 `auto` 模式）跑 A/B 验收，小补丁只跑 `check-skill`。
@@ -624,6 +638,9 @@ def cmd_setup_repo(args: argparse.Namespace) -> int:
                 "already_current": current,
                 "skipped_customized": skipped,
             }
+
+    if args.with_hooks:
+        changes["hooks"] = _wire_hooks_json(root / ".agents" / "hooks.json", args.dry_run, upgrade=args.upgrade)
 
     doctor_payload: dict[str, Any] | None = None
     doc_ok = True
@@ -1861,6 +1878,427 @@ def cmd_check_anchors(args: argparse.Namespace) -> int:
     )
 
 
+_HOOK_STOP_NAME = "knowledge-handoff-guard"
+_HOOK_STOP_SPEC: dict[str, Any] = {
+    "Stop": [
+        {
+            "type": "command",
+            "command": "knowledge-guard hook-stop",
+            "timeout": 10,
+        }
+    ]
+}
+
+
+def _wire_hooks_json(hooks_path: Path, dry_run: bool, upgrade: bool = False) -> str:
+    """Idempotently register the knowledge-handoff-guard Stop hook without touching user hooks."""
+    existed = hooks_path.is_file()
+    data: dict[str, Any] = {}
+    if existed:
+        try:
+            loaded = json.loads(_read_utf8(hooks_path))
+            if isinstance(loaded, dict):
+                data = loaded
+            else:
+                return "skipped_non_object"
+        except json.JSONDecodeError:
+            return "skipped_invalid_json"
+
+    if _HOOK_STOP_NAME not in data:
+        status = "created" if not existed else "added"
+    elif data[_HOOK_STOP_NAME] == _HOOK_STOP_SPEC:
+        return "already_configured"
+    elif upgrade:
+        status = "upgraded"
+    else:
+        return "already_configured"
+
+    if not dry_run:
+        data[_HOOK_STOP_NAME] = _HOOK_STOP_SPEC
+        hooks_path.parent.mkdir(parents=True, exist_ok=True)
+        hooks_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return status
+
+
+_HANDOFF_LIVE_RE = re.compile(
+    r"(?:现状对标|当前现状|项目现状|实时现状|在途队列|Live\s+Status|Current\s+Bottleneck|Active\s+Queue|Project\s+Status)",
+    re.IGNORECASE,
+)
+_HANDOFF_GROUNDED_SIGNAL_RE = re.compile(
+    r"(?:\d+|项目状态|任务看板|\.db|queue|待发|在途|报价|冷静期|backlog|PR|CI|test)",
+    re.IGNORECASE,
+)
+_HANDOFF_EXEC_LABEL_RE = re.compile(
+    r"(?:执行栈(?:核查|排查|对齐|同步)|Execution\s+Stack(?:\s+Audit)?|Active\s+Stack\s+Audit)",
+    re.IGNORECASE,
+)
+_HANDOFF_EXEC_ARTIFACT_RE = re.compile(
+    r"(?:prompts/|SKILL\.md|hooks\.json|\.agents/skills/|自动化提示词|项目技能|scripts/[^\s`]*\.(?:py|mjs|sh|ps1))",
+    re.IGNORECASE,
+)
+_HANDOFF_EXEC_OUTCOME_RE = re.compile(
+    r"(?:已同步|已更新|已接入|已对齐|无须改动|无需改动|无需修改|no\s+change\s+needed|already\s+aligned|verified)",
+    re.IGNORECASE,
+)
+_HANDOFF_BUCKET_SPECS: list[tuple[str, str, re.Pattern[str]]] = [
+    ("applied", "已顺手落地 / Already Applied", re.compile(r"已顺手落地|Already\s+Applied", re.IGNORECASE)),
+    (
+        "active_push",
+        "当下查漏补缺与探索小实验 / Gap Fixes & Low-Cost Experiments",
+        re.compile(
+            r"当下查漏补缺(?:与|及|\/|、)?探索小实验|查漏补缺与探索小实验|当下查漏补缺|探索小实验|现阶段业务推进|Gap\s+Fixes\s*&?\s*Low-Cost\s+Experiments|Gap\s+Fixes",
+            re.IGNORECASE,
+        ),
+    ),
+    ("staged", "已备好待触发 / Staged for Trigger", re.compile(r"已备好待触发|Staged\s+for\s+Trigger", re.IGNORECASE)),
+    ("signoff", "需人拍板 / Owner Sign-Off", re.compile(r"需(?:老板|人)拍板|Owner\s+Sign-Off", re.IGNORECASE)),
+]
+_NO_ACTIVE_GAP_RE = re.compile(r"(?:NO_ACTIVE_GAP_REASON|本轮无现阶段动作原因)\s*[:：]\s*(.+)")
+_LAZY_EXCUSE_RE = re.compile(
+    r"^(?:纯知识归仓|纯存档|仅作笔记|仅归档|只写文档|docs\s*only|archive\s*only|just\s*learning|none|无|暂无|n/?a)[。.\s!！]*$",
+    re.IGNORECASE,
+)
+_EMPTY_BUCKET_RE = re.compile(r"^(?:0\s*项|无|暂无|none|n/?a|nil|待定|TBD|-|—)$", re.IGNORECASE)
+
+
+def _extract_markdown_section(text: str, heading_query: str) -> str | None:
+    """Extract the first ATX heading section whose title contains heading_query."""
+    lines = text.splitlines()
+    query_low = heading_query.strip().lower()
+    in_fence = False
+    start_idx: int | None = None
+    start_level = 7
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+        if not m:
+            continue
+        lvl = len(m.group(1))
+        title = m.group(2).strip()
+        if start_idx is None:
+            if query_low in title.lower():
+                start_idx = idx
+                start_level = lvl
+        elif lvl <= start_level:
+            return "\n".join(lines[start_idx:idx])
+    if start_idx is not None:
+        return "\n".join(lines[start_idx:])
+    return None
+
+
+def _split_four_buckets(text: str) -> dict[str, str]:
+    """Slice handoff Markdown into the 4 closure bucket blocks in document order."""
+    hits: list[tuple[int, str, str]] = []
+    seen_keys: set[str] = set()
+    for line_idx, raw_line in enumerate(text.splitlines()):
+        cleaned = re.sub(r"^[\s>#*\-\d.、]+", "", raw_line).strip()
+        label_head = re.sub(r"^(?:[一二三四五六七八九十]+、|\*+|`+)", "", cleaned).strip()
+        # Match only lines that open with one of the 4 bucket headers (not prose mentions).
+        for key, label, pat in _HANDOFF_BUCKET_SPECS:
+            if key not in seen_keys and pat.match(label_head):
+                hits.append((line_idx, key, label))
+                seen_keys.add(key)
+                break
+    lines = text.splitlines()
+    buckets: dict[str, str] = {}
+    for pos, (start_line, key, _) in enumerate(hits):
+        end_line = hits[pos + 1][0] if pos + 1 < len(hits) else len(lines)
+        buckets[key] = "\n".join(lines[start_line:end_line]).strip()
+    return buckets
+
+
+def _render_handoff_template(lang: str) -> str:
+    if lang == "en":
+        return (
+            "### Post-Learning Review & Action Handoff (YYYY-MM-DD)\n\n"
+            "- **Live Status Grounding**: Cite current project status, open bottlenecks, and active queues.\n"
+            "- **Execution Stack Audit**: Checked `prompts/`, project `SKILL.md`s, and scripts -> list updated files or exact paths verified aligned.\n"
+            "- **Already Applied**: <Repo docs, L2 sources, skill/prompt/script updates completed this pass>\n"
+            "- **Gap Fixes & Low-Cost Experiments**: <1-N concrete checks/fixes/zero-cost experiments advancing live goals; or `NO_ACTIVE_GAP_REASON: <12+ chars grounded reason>` if none apply>\n"
+            "- **Staged for Trigger**: <Playbooks reserved for future milestones (post-sample / shipping / scale)>\n"
+            "- **Owner Sign-Off Needed**: <Explicit decisions, money, outbound sends, or `0 items`>\n"
+        )
+    return (
+        "### 本轮学习收口与业务推进（YYYY-MM-DD）\n\n"
+        "- **现状对标**：引用当前 `项目状态.md`、在途队列与真实卡点。\n"
+        "- **执行栈核查**：已核对 `prompts/`、项目 `SKILL.md` 与校验脚本 -> 写明具体同步文件或核查结论。\n"
+        "- **已顺手落地**：<本轮完成的 L2 图文、手册、项目技能、提示词与脚本改动>\n"
+        "- **当下查漏补缺与探索小实验**：<至少 1 项对照今日现状可执行、不碰红线的查漏或探索动作；如确无现阶段动作，须写 `本轮无现阶段动作原因：<结合现状说明，至少12字>` >\n"
+        "- **已备好待触发**：<等后续接单、出货或放量节点才启用的预案>\n"
+        "- **需老板拍板**：<需决策的红线/资金/外发项，无则写 `0 项`>\n"
+    )
+
+
+def cmd_check_handoff(args: argparse.Namespace) -> int:
+    if args.emit_template:
+        tpl = _render_handoff_template(args.emit_template)
+        return _emit(
+            {"ok": True, "lang": args.emit_template, "template": tpl, "remedies": []},
+            [tpl.rstrip()],
+            args.json,
+            0,
+        )
+
+    source_count = sum([bool(args.report), args.text is not None, bool(args.stdin)])
+    if source_count != 1:
+        return _emit(
+            {
+                "ok": False,
+                "error": "Provide exactly one of --report, --text, --stdin (or use --emit-template).",
+                "remedies": ["Pass --report path/to/review.md or --stdin or --emit-template zh"],
+            },
+            ["[ERROR] Provide exactly one of --report, --text, --stdin (or --emit-template)."],
+            args.json,
+            2,
+        )
+
+    report_path: Path | None = None
+    location_label = "handoff"
+    if args.report:
+        report_path = Path(args.report)
+        if not report_path.is_file():
+            return _emit(
+                {"ok": False, "error": f"Report file not found: {report_path}", "remedies": ["Pass an existing Markdown report"]},
+                [f"[ERROR] Report file not found: {report_path}"],
+                args.json,
+                2,
+            )
+        raw_text = _read_utf8(report_path)
+        location_label = report_path.name
+    elif args.text is not None:
+        raw_text = args.text
+    else:
+        raw_text = sys.stdin.read()
+
+    check_text = raw_text
+    if args.section:
+        extracted = _extract_markdown_section(raw_text, args.section)
+        if extracted is None:
+            return _emit(
+                {
+                    "ok": False,
+                    "error": f"Section heading matching `{args.section}` not found.",
+                    "remedies": ["Pass an exact substring of the target Markdown heading"],
+                },
+                [f"[ERROR] Section heading matching `{args.section}` not found."],
+                args.json,
+                2,
+            )
+        check_text = extracted
+
+    errors: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+
+    live_match = _HANDOFF_LIVE_RE.search(check_text)
+    if not live_match or not _HANDOFF_GROUNDED_SIGNAL_RE.search(check_text):
+        errors.append({
+            "code": "MISSING_LIVE_STATUS_GROUNDING",
+            "location": location_label,
+            "detail": "Handoff must reference live repo status/queues (`现状对标`/`Live Status` + real status metrics or files).",
+        })
+
+    has_exec_label = bool(_HANDOFF_EXEC_LABEL_RE.search(check_text))
+    has_exec_artifact = bool(_HANDOFF_EXEC_ARTIFACT_RE.search(check_text))
+    has_exec_outcome = bool(_HANDOFF_EXEC_OUTCOME_RE.search(check_text))
+    if not ((has_exec_label and (has_exec_artifact or has_exec_outcome)) or (has_exec_artifact and has_exec_outcome)):
+        errors.append({
+            "code": "MISSING_EXECUTION_STACK_AUDIT",
+            "location": location_label,
+            "detail": "Handoff must explicitly audit active execution layers (`执行栈核查` / `prompts/` / `SKILL.md` / `scripts/`) and state synced files or verified alignment.",
+        })
+
+    buckets = _split_four_buckets(check_text)
+    missing_buckets = [label for key, label, _ in _HANDOFF_BUCKET_SPECS if key not in buckets]
+    if missing_buckets:
+        errors.append({
+            "code": "MISSING_FOUR_BUCKETS",
+            "location": location_label,
+            "detail": f"Missing required 4-bucket section(s): {', '.join(missing_buckets)}",
+        })
+
+    if "active_push" in buckets:
+        active_block = buckets["active_push"]
+        reason_match = _NO_ACTIVE_GAP_RE.search(active_block)
+        if reason_match:
+            reason_val = reason_match.group(1).strip()
+            compact_len = len(re.sub(r"\s+", "", reason_val))
+            if compact_len < 12 or _LAZY_EXCUSE_RE.match(reason_val):
+                errors.append({
+                    "code": "DOC_ONLY_HANDOFF",
+                    "location": location_label,
+                    "detail": "`NO_ACTIVE_GAP_REASON` / `本轮无现阶段动作原因` must explain in >=12 non-space chars why no live-status action applies right now (rejecting doc-only excuses).",
+                })
+        else:
+            # Strip the leading bucket heading label to inspect substantive payload.
+            first_line, *rest_lines = active_block.splitlines()
+            after_colon = ""
+            if "：" in first_line:
+                after_colon = first_line.split("：", 1)[1].strip()
+            elif ":" in first_line:
+                after_colon = first_line.split(":", 1)[1].strip()
+            payload_text = "\n".join([after_colon, *rest_lines]).strip()
+            stripped_payload = re.sub(r"^[\s>*\-\d.、]+", "", payload_text, flags=re.MULTILINE).strip()
+            compact_payload = re.sub(r"\s+", "", stripped_payload)
+            if not compact_payload or _EMPTY_BUCKET_RE.match(stripped_payload) or _LAZY_EXCUSE_RE.match(stripped_payload) or len(compact_payload) < 10:
+                errors.append({
+                    "code": "DOC_ONLY_HANDOFF",
+                    "location": location_label,
+                    "detail": "Gap Fixes & Low-Cost Experiments bucket cannot be empty or doc-only; add concrete checks/experiments or provide a grounded `NO_ACTIVE_GAP_REASON: ...`.",
+                })
+
+    if args.repo_root:
+        repo_root = Path(args.repo_root).resolve()
+        search_roots: list[Path] = []
+        if report_path is not None:
+            search_roots.append(report_path.resolve().parent)
+        search_roots.append(repo_root)
+        stripped_md = _FENCED_CODE_RE.sub("", check_text)
+        for m in _MD_LINK_RE.finditer(stripped_md):
+            raw_target = unquote(m.group(1).strip())
+            if raw_target.startswith(("http://", "https://", "mailto:", "#", "{", "<")):
+                continue
+            rel_target = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
+            if not rel_target:
+                continue
+            if not any((base / rel_target).exists() for base in search_roots):
+                item = {
+                    "code": "UNVERIFIED_FILE_REF",
+                    "location": location_label,
+                    "detail": f"Referenced local link `{rel_target}` does not exist under repository root.",
+                }
+                if args.strict:
+                    errors.append(item)
+                else:
+                    warnings.append(item)
+
+    ok = len(errors) == 0
+    remedies = [f"{e['location']}: {e['detail']}" for e in errors]
+    lines = [
+        f"[check-handoff] {'OK' if ok else 'FAIL'} | buckets={len(buckets)}/4 | ERROR={len(errors)} | WARN={len(warnings)}"
+    ]
+    for e in errors:
+        lines.append(f"  [ERROR] ({e['code']}) {e['location']}: {e['detail']}")
+    for w in warnings:
+        lines.append(f"  [WARN ] ({w['code']}) {w['location']}: {w['detail']}")
+    return _emit(
+        {
+            "ok": ok,
+            "buckets_found": sorted(buckets.keys()),
+            "errors": errors,
+            "warnings": warnings,
+            "remedies": remedies,
+        },
+        lines,
+        args.json,
+        0 if ok else 1,
+    )
+
+
+def _is_learning_artifact_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").strip().strip('"')
+    return norm.startswith("视频学习/") or norm == "视频学习" or norm == ".agents/.video-triage-ledger.json"
+
+
+def _turn_already_verified_handoff(payload: dict[str, Any]) -> bool:
+    tpath_raw = payload.get("transcriptPath") or payload.get("transcript_path")
+    if not isinstance(tpath_raw, str) or not tpath_raw.strip():
+        return False
+    tpath = Path(tpath_raw)
+    if not tpath.is_file():
+        return False
+    try:
+        with tpath.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 65536))
+            tail = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    last_input = payload.get("lastUserInput") or payload.get("prompt")
+    if isinstance(last_input, str) and len(last_input.strip()) >= 6:
+        idx = tail.rfind(last_input.strip()[:48])
+        if idx != -1:
+            tail = tail[idx:]
+    return "check-handoff" in tail
+
+
+def cmd_hook_stop(args: argparse.Namespace) -> int:
+    """Dual-host Stop hook (Antigravity + Claude Code): fail-open on errors, guard learning edits until check-handoff runs."""
+    if args.dry_run_payload:
+        raw_stdin = _read_utf8(Path(args.dry_run_payload))
+    else:
+        raw_stdin = sys.stdin.read()
+    try:
+        payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
+    except json.JSONDecodeError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+
+    if payload.get("continuationActive") or payload.get("stop_hook_active"):
+        print("{}")
+        return 0
+    term_reason = payload.get("terminationReason")
+    if isinstance(term_reason, str) and term_reason and term_reason != "NO_TOOL_CALL":
+        print("{}")
+        return 0
+
+    root_raw = payload.get("cwd")
+    if not root_raw and isinstance(payload.get("workspacePaths"), list) and payload["workspacePaths"]:
+        root_raw = payload["workspacePaths"][0]
+    if not isinstance(root_raw, str) or not root_raw.strip():
+        print("{}")
+        return 0
+    root = Path(root_raw)
+    if not root.is_dir():
+        print("{}")
+        return 0
+
+    if not ((root / "视频学习").is_dir() or (root / ".agents" / ".video-triage-ledger.json").is_file()):
+        print("{}")
+        return 0
+
+    rc, git_out, _ = _run_cmd(
+        ["git", "-c", "core.quotepath=false", "-C", str(root), "status", "--porcelain"],
+        timeout=4,
+    )
+    if rc != 0 or not git_out:
+        print("{}")
+        return 0
+
+    dirty_learning: list[str] = []
+    for line in git_out.splitlines():
+        if len(line) < 4:
+            continue
+        raw_path = line[3:].strip()
+        parts = raw_path.split(" -> ")
+        if any(_is_learning_artifact_path(p) for p in parts):
+            dirty_learning.append(parts[-1].replace("\\", "/"))
+
+    if not dirty_learning:
+        print("{}")
+        return 0
+
+    if _turn_already_verified_handoff(payload):
+        print("{}")
+        return 0
+
+    reason = (
+        f"检测到知识入库改动（{', '.join(dirty_learning[:3])}），但本轮尚未执行 `knowledge-guard check-handoff` 收口门禁。"
+        "请先对照实时项目状态与在途队列、同步核查 `prompts/` 与项目技能/脚本等实际执行栈，写出四栏交账"
+        "（已顺手落地 / 当下查漏补缺与探索小实验 / 已备好待触发 / 需老板拍板）并跑过 `knowledge-guard check-handoff` 后再结束。"
+    )
+    is_claude = "hook_event_name" in payload and "hookEventName" not in payload
+    out_obj = {"decision": "block" if is_claude else "continue", "reason": reason}
+    print(json.dumps(out_obj, ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="knowledge-guard",
@@ -1896,6 +2334,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_set.add_argument("--root", default=".", help="Target repository root directory (default: .)")
     p_set.add_argument("--with-commands", action="store_true", help="Copy bundled thin slash commands into .claude/commands/")
+    p_set.add_argument("--with-hooks", action="store_true", help="Install portable knowledge-handoff Stop hook into .agents/hooks.json")
     p_set.add_argument("--commands-src", help="Optional custom source folder for command .md files")
     p_set.add_argument("--upgrade", action="store_true", help="Refresh existing wired rules block and bundled .claude/commands/*.md in place")
     p_set.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
@@ -1984,6 +2423,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--list-stale", action="store_true", help="List file:line locations for all stale markers found")
     p_an.add_argument("--json", action="store_true", help="Emit JSON output")
     p_an.set_defaults(func=cmd_check_anchors)
+
+    p_ho = sub.add_parser("check-handoff", help="Verify post-learning closure includes live status grounding, execution-stack audit, and 4 buckets")
+    p_ho.add_argument("--report", help="Path to Markdown review/closure report")
+    p_ho.add_argument("--text", help="Inline Markdown handoff text to check")
+    p_ho.add_argument("--stdin", action="store_true", help="Read handoff Markdown text from stdin")
+    p_ho.add_argument("--section", help="Substring of Markdown heading to isolate the target closure section")
+    p_ho.add_argument("--repo-root", help="Optional repository root to verify relative Markdown links")
+    p_ho.add_argument("--strict", action="store_true", help="Treat broken local links as ERROR instead of WARN")
+    p_ho.add_argument("--emit-template", choices=["zh", "en"], help="Print a compliant 4-bucket handoff template and exit")
+    p_ho.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_ho.set_defaults(func=cmd_check_handoff)
+
+    p_hs = sub.add_parser("hook-stop", help="Dual-host Stop hook entrypoint reading JSON on stdin")
+    p_hs.add_argument("--dry-run-payload", help="Optional JSON file path to simulate stdin payload")
+    p_hs.set_defaults(func=cmd_hook_stop)
 
     return parser
 

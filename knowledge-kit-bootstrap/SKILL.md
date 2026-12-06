@@ -53,8 +53,8 @@ npx skills add deerdeerdeerdee/my-skills --skill skill-creator -g -a antigravity
 `setup-repo` is a **subcommand of `knowledge-guard`** (or bundled in `video-knowledge-ingest`), run from `<target-repo>` (or ask an Agent *"用 `knowledge-kit-bootstrap` 初始化当前仓库"* / run `/knowledge-setup`):
 
 ```bash
-knowledge-guard setup-repo --root . --with-commands
-# or fallback: uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-repo --root . --with-commands
+knowledge-guard setup-repo --root . --with-commands --with-hooks
+# or fallback: uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py setup-repo --root . --with-commands --with-hooks
 ```
 
 ## 3. Iterate & Upgrade Existing Repositories (Zero Business Pollution)
@@ -72,9 +72,9 @@ knowledge-guard setup-repo --root . --with-commands
    *(Keep both `.agents/skills/` and `.claude/skills/` on Windows — never delete `.claude/skills/` as a "duplicate", because Claude Code and multi-agent failover depend on it without symlink pitfalls. Note `npx skills update -p -y` only refreshes `.agents/skills/`; if used, follow with `setup-repo --upgrade` below to sync `.claude/skills/`.)*
 4. **Entry-rule or slash-command template upgrade**:
    ```bash
-   knowledge-guard setup-repo --root . --with-commands --upgrade
+   knowledge-guard setup-repo --root . --with-commands --with-hooks --upgrade
    ```
-   *(If `video2agent-cli/SKILL.md` changed, refresh any global IDE plugin copy separately.)*
+   *(If `video2agent-cli/SKILL.md` changed, refresh any global IDE plugin copy separately. Passing `--with-hooks` also registers `knowledge-guard hook-stop` in `.agents/hooks.json` so Agents with uncommitted `视频学习/` or triage-ledger edits cannot stop without running `knowledge-guard check-handoff`; copy `plugins/knowledge-engineering-kit` globally for zero-setup portability across repos and machines.)*
 
 ## 4. Two-Tier Skill Assets (`my-skills` vs Repo-Owned) & CLI Graduation
 
