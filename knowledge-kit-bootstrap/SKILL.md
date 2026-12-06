@@ -74,7 +74,7 @@ knowledge-guard setup-repo --root . --with-commands --with-hooks
    ```bash
    knowledge-guard setup-repo --root . --with-commands --with-hooks --upgrade
    ```
-   *(If `video2agent-cli/SKILL.md` changed, refresh any global IDE plugin copy separately. Passing `--with-hooks` also registers `knowledge-guard hook-stop` in `.agents/hooks.json` so Agents with uncommitted `视频学习/` or triage-ledger edits cannot stop without running `knowledge-guard check-handoff`; copy `plugins/knowledge-engineering-kit` globally for zero-setup portability across repos and machines.)*
+   *(If `video2agent-cli/SKILL.md` changed, refresh any global IDE plugin copy separately. Passing `--with-hooks` also registers `knowledge-guard hook-stop` in `.agents/hooks.json` so Agents with uncommitted `视频学习/` or triage-ledger edits cannot stop without running `knowledge-guard check-handoff`. Keep rules and hooks repo-scoped via `--with-hooks` rather than a global IDE plugin so pure software repositories stay untouched across Antigravity, DSH, Claude Code, and Codex.)*
 
 ## 4. Two-Tier Skill Assets (`my-skills` vs Repo-Owned) & CLI Graduation
 

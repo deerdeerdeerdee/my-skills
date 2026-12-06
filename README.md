@@ -51,9 +51,9 @@ npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-kno
 knowledge-guard setup-repo --root . --with-commands --with-hooks
 ```
 
-### Portable Anti-Recurrence Plugin (`plugins/knowledge-engineering-kit`)
+### Zero-Pollution Scope Across Agents & Repos
 
-To carry the post-learning business-translation rule (`rules/AGENTS.md`) and Stop lifecycle hook (`knowledge-guard hook-stop`) across any project or machine automatically, copy `plugins/knowledge-engineering-kit/` to your global plugins directory (`~/.gemini/config/plugins/knowledge-engineering-kit/` on Antigravity) or enable it in `.agents/plugins/`.
+Keep the knowledge toolkit strictly opt-in per repository (`knowledge-guard setup-repo --root . --with-commands --with-hooks`) rather than installing a global IDE plugin: universal skills (`video-knowledge-ingest`, `knowledge-kit-bootstrap`) and the `knowledge-guard` CLI work identically across Antigravity, DeepSeek Harness (DSH), Claude Code, and Codex, while pure software repositories pay zero prompt-token or Stop-hook overhead.
 
 ### Local browser setup
 
