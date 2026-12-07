@@ -14,6 +14,7 @@ Reusable personal skills for Codex, Claude Code, Cursor and other agents that su
 | [skill-creator](./skill-creator) | Cross-OS, cross-Agent, autonomous-first skill creation, refactoring, A/B behavioral benchmarking, routing eval, and quality gating |
 | [knowledge-kit-bootstrap](./knowledge-kit-bootstrap) | Cross-OS bootstrap and distribution guide (`uv` + Python >=3.12 + `npx skills add`) without preset domain directories |
 | [multi-agent-scheduler](./multi-agent-scheduler) | Repo-hosted deterministic scheduler (`UTC` + `CRON_TZ` DST) with async ticks, per-runner model/effort profiles (`agy`/`dsh`/`codex`/`claude`), dynamic `dsh` provider discovery (`max` thinking overlay + `deepseek-official` switch), SQLite slot locks, clean retirement, and plugin export |
+| [deep-research](./deep-research) | Channel-agnostic, multi-perspective DeepResearch workflow with compressed worker synthesis, adaptive contradiction follow-up, and strict citation auditing |
 
 ## Installation
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Deep Research"
+  short_description: "跨渠道多视角深度调研、冲突复核与引用审计报告技能"
+  default_prompt: "Use $deep-research for multi-perspective, citation-audited investigation and structured synthesis reports across any available search/fetch tools. Do not use for single-fact lookups, single-URL summaries, or routine code edits."
