@@ -1,0 +1,3 @@
+interface:
+  display_name: "Agent Web Gateway"
+  short_description: "Cross-agent zero-cost-first web search, Markdown fetch, proxy/TUN routing, and quota MCP"

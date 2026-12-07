@@ -15,16 +15,26 @@ Reusable personal skills for Codex, Claude Code, Cursor and other agents that su
 | [knowledge-kit-bootstrap](./knowledge-kit-bootstrap) | Cross-OS bootstrap and distribution guide (`uv` + Python >=3.12 + `npx skills add`) without preset domain directories |
 | [multi-agent-scheduler](./multi-agent-scheduler) | Repo-hosted deterministic scheduler (`UTC` + `CRON_TZ` DST) with async ticks, per-runner model/effort profiles (`agy`/`dsh`/`codex`/`claude`), dynamic `dsh` provider discovery (`max` thinking overlay + `deepseek-official` switch), SQLite slot locks, clean retirement, and plugin export |
 | [deep-research](./deep-research) | Channel-agnostic, multi-perspective DeepResearch workflow with compressed worker synthesis, adaptive contradiction follow-up, and strict citation auditing |
+| [agent-web-gateway](./agent-web-gateway) | Cross-agent global `web-gateway` CLI and 4-tool stdio MCP setup, zero-cost-first multi-provider routing, TUN/proxy diagnostics, and SearXNG/quota management |
 
 ## Installation
 
-### Install `knowledge-guard` CLI globally (recommended across multiple repos)
+### Install `knowledge-guard` & `web-gateway` CLI globally (recommended across multiple repos)
 
 ```bash
 uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"
 ```
 
-After installation, `knowledge-guard` (alias `kguard`) works directly in any repo (`knowledge-guard doctor`, `knowledge-guard check-skill --path .agents/skills --repo-root .`, `knowledge-guard setup-repo --root . --with-commands --with-hooks`, `knowledge-guard check-handoff`), and `uv tool upgrade knowledge-guard` updates the guardrail CLI across all repos at once. The bundled PEP 723 script path (`uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`) remains 100% compatible as a zero-install fallback.
+After installation:
+- `knowledge-guard` (alias `kguard`) works directly in any repo (`knowledge-guard doctor`, `knowledge-guard check-skill --path .agents/skills --repo-root .`, `knowledge-guard setup-repo --root . --with-commands --with-hooks`, `knowledge-guard check-handoff`).
+- `web-gateway` (alias `wgate`) provides one machine-wide `~/.web-gateway/` search/fetch cache, budget circuit-breaker ledger, and 4-tool stdio MCP server across Antigravity, Claude Code, Codex, and DeepSeek Harness:
+  ```bash
+  web-gateway init --with-searxng
+  web-gateway install-mcp --all --dry-run
+  web-gateway install-mcp --all
+  web-gateway doctor
+  ```
+`uv tool upgrade knowledge-guard` updates both CLIs across all repos at once. The bundled PEP 723 script paths (`uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` and `uv run agent-web-gateway/scripts/web_gateway.py`) remain 100% compatible as zero-install fallbacks.
 
 ### Install skill instructions
 
@@ -72,7 +82,7 @@ cp -r my-skills/<skill-name> ~/.claude/skills/
 Keep generic capabilities decoupled from business workspaces using a three-tier loop:
 
 1. **Prototype & verify** new workflows in your sandbox repo (`agent_daily_chat`), never inside a production business repo (`foreign-trade`, etc.).
-2. **Publish generic updates here** (`my-skills`), run `uv run video-knowledge-ingest/scripts/test_knowledge_guard.py -v` and `check-skill`, then push to GitHub.
+2. **Publish generic updates here** (`my-skills`), run `uv run video-knowledge-ingest/scripts/test_knowledge_guard.py -v`, `uv run --with pyyaml agent-web-gateway/scripts/test_web_gateway.py -v`, and `check-skill`, then push to GitHub.
 3. **Sync into target repositories** (from each target repo root):
    - **Global guardrail CLI upgrade** (updates `knowledge-guard` / `kguard` across all repos in one step):
      ```bash

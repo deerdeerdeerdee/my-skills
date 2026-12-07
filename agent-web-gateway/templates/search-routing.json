@@ -1,0 +1,47 @@
+{
+  "version": "1.0",
+  "calibrated_from": "multi-provider-benchmark-v1",
+  "budgets": {
+    "deepseek_monthly_rmb_cap": 20.0,
+    "deepseek_warn_ratio": 0.8,
+    "deepseek_search_cost_rmb": 0.005,
+    "deepseek_fetch_cost_rmb": 0.005,
+    "firecrawl_monthly_allowance": 1000,
+    "firecrawl_reserve_floor_credits": 200,
+    "tavily_monthly_allowance": 1000,
+    "brightdata_monthly_allowance": 5000,
+    "exa_starting_usd": 20.0
+  },
+  "cache_ttl_days": {
+    "search": 7,
+    "maps": 7,
+    "fetch": 14,
+    "directory": 30
+  },
+  "circuit_breaker": {
+    "failure_threshold": 3,
+    "cooldown_seconds": 600
+  },
+  "network": {
+    "default_timeout_seconds": 15.0,
+    "fetch_l4_timeout_seconds": 30.0,
+    "searxng_url": "http://127.0.0.1:8888",
+    "searxng_probe_timeout_ms": 300
+  },
+  "search_routes": {
+    "google_serp": ["searxng", "exa", "tavily", "deepseek"],
+    "lookalike": ["exa_similar", "tavily", "deepseek"],
+    "company_verify": ["searxng", "deepseek", "tavily"],
+    "general": ["tavily", "searxng", "exa", "deepseek"],
+    "zh_supply": ["deepseek", "tavily"]
+  },
+  "maps_routes": {
+    "default": ["browser_handoff"]
+  },
+  "fetch_routes": {
+    "auto": ["python_l1", "jina_l2", "brightdata_fetch", "deepseek_fetch", "firecrawl_scrape"],
+    "markdown": ["python_l1", "jina_l2", "brightdata_fetch", "deepseek_fetch", "firecrawl_scrape"],
+    "contacts": ["python_l1", "jina_l2", "brightdata_fetch"],
+    "directory": ["python_l1", "jina_l2", "brightdata_fetch"]
+  }
+}
