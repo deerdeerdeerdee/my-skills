@@ -118,20 +118,73 @@
     .pill-bad { background: var(--danger-soft); color: #991b1b; border-color: #fecaca; }
     .pill-neutral { background: #f4f4f5; color: #3f3f46; border-color: #e4e4e7; }
 
-    .split-grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; align-items: start; }
+    .split-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; align-items: start; }
     .profile-box { border: 1px solid var(--border); border-radius: 9px; padding: 12px; margin-bottom: 12px; background: var(--surface-alt); }
     .target-row {
-      display: grid; grid-template-columns: 56px 76px 110px 1fr 90px 68px; gap: 6px; align-items: center;
+      display: grid; grid-template-columns: 56px 74px minmax(0,1fr) 88px 62px 28px; gap: 6px; align-items: center;
       background: var(--surface); border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; margin-top: 6px;
     }
     .target-row input, .target-row select { width: 100%; min-width: 0; padding: 4px 6px; font-size: 12px; }
     .pool-row {
-      display: grid; grid-template-columns: 56px 1fr 72px 68px 92px; gap: 8px; align-items: center;
+      display: grid; grid-template-columns: 56px minmax(0,1fr) 76px 62px 78px 28px; gap: 6px; align-items: center;
+      padding: 7px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); margin-bottom: 8px;
+    }
+    .pool-row select { width: 100%; min-width: 0; padding: 4px 6px; font-size: 12px; }
+    .prov-sys-row {
+      display: grid; grid-template-columns: minmax(0,1fr) 68px 72px 86px; gap: 8px; align-items: center;
       padding: 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); margin-bottom: 8px;
     }
+    .prov-sys-row input[type="number"] { width: 100%; padding: 4px 6px; text-align: center; }
     .chk-inline { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; }
     .chk-inline input { width: auto; }
-    .pool-row input[type="number"] { width: 100%; padding: 4px 6px; text-align: center; }
+    .btn-icon {
+      width: 26px; height: 26px; padding: 0; display: grid; place-items: center;
+      border: 1px solid transparent; background: transparent; border-radius: 6px; color: var(--muted); font-size: 14px;
+    }
+    .btn-icon:hover:not(:disabled) { background: var(--danger-soft); color: var(--danger); border-color: #fecaca; }
+    .btn-icon:disabled { opacity: .3; cursor: not-allowed; }
+    .ep-trigger {
+      width: 100%; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      background: var(--surface); border: 1px solid var(--border-strong); border-radius: 6px;
+      padding: 4px 8px; font-size: 12px; text-align: left;
+    }
+    .ep-trigger:hover { border-color: var(--accent); }
+    .ep-trigger-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ep-trigger-sub { color: var(--muted); font-size: 11px; }
+    .pill-mini {
+      display: inline-block; padding: 0 5px; border-radius: 4px; font-size: 10px; font-weight: 600;
+      background: var(--accent-soft); color: var(--accent); border: 1px solid #a7f3d0; margin-right: 4px;
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .dot-ok { background: #10b981; }
+    .dot-warn { background: #f59e0b; }
+    .dot-bad { background: #ef4444; }
+    .ep-popover {
+      position: fixed; z-index: 70; width: min(370px, 92vw); max-height: 410px; display: none; flex-direction: column;
+      background: var(--surface); border: 1px solid var(--border-strong); border-radius: 10px;
+      box-shadow: 0 12px 32px rgba(24,24,27,.18); overflow: hidden;
+    }
+    .ep-popover.open { display: flex; }
+    .ep-search-wrap { padding: 8px; border-bottom: 1px solid var(--border); background: var(--surface-alt); }
+    .ep-search-wrap input { width: 100%; padding: 6px 8px; font-size: 12px; }
+    .ep-list { overflow-y: auto; flex: 1; padding: 6px 0; }
+    .ep-group-hd {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 6px 12px 3px; font-size: 11px; font-weight: 600; color: var(--muted);
+    }
+    .ep-item {
+      width: 100%; border: 0; background: transparent; padding: 6px 12px; display: flex; align-items: center;
+      justify-content: space-between; gap: 8px; text-align: left; font-size: 12px;
+    }
+    .ep-item:hover { background: var(--accent-soft); }
+    .ep-item.active { font-weight: 600; color: var(--accent); }
+    .ep-item-id { font-family: var(--mono); font-size: 11px; color: var(--muted); max-width: 155px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ep-custom { padding: 8px; border-top: 1px solid var(--border); background: var(--surface-alt); display: flex; gap: 6px; align-items: center; }
+    .ep-custom select { width: 105px; font-size: 11px; padding: 4px; }
+    .ep-custom input { flex: 1; min-width: 0; font-size: 12px; padding: 4px 6px; }
+    .subpanel-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 10px; }
+    .subpanel-bar select { min-width: 0; max-width: 210px; font-size: 12px; padding: 4px 6px; }
+    .prov-models-list { margin-top: 4px; padding: 5px 8px; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 6px; font-size: 11px; color: var(--muted); }
     .actions-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
     .col-dim { opacity: .42; transition: opacity .15s; }
     .route-tag { font-size: 11px; color: var(--muted); margin-left: 4px; white-space: nowrap; }
@@ -146,8 +199,9 @@
     .task-details[open] summary::before { content: "▾ "; color: var(--accent); }
     .task-detail-full { margin-top: 4px; padding: 6px 8px; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 6px; font-size: 12px; color: var(--muted); }
     .hdr-row { display: grid; gap: 6px; font-size: 11px; color: var(--muted); font-weight: 600; padding: 0 8px 4px; }
-    .hdr-targets { grid-template-columns: 56px 76px 110px 1fr 90px 68px; margin-top: 4px; }
-    .hdr-pool { grid-template-columns: 56px 1fr 72px 68px 92px; gap: 8px; }
+    .hdr-targets { grid-template-columns: 56px 74px minmax(0,1fr) 88px 62px 28px; margin-top: 4px; }
+    .hdr-pool { grid-template-columns: 56px minmax(0,1fr) 76px 62px 78px 28px; gap: 6px; }
+    .hdr-prov { grid-template-columns: minmax(0,1fr) 68px 72px 86px; gap: 8px; }
     .drift-bar {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
       padding: 8px 10px; border-radius: 8px; background: var(--warn-soft); border: 1px solid #fde68a;
@@ -181,8 +235,8 @@
     @media (max-width: 640px) {
       .topbar, main, .nav-tabs { padding-left: 12px; padding-right: 12px; }
       .kpi-grid { grid-template-columns: 1fr; }
-      .target-row { grid-template-columns: 1fr 1fr; }
-      .pool-row { grid-template-columns: 1fr 1fr; }
+      .target-row, .pool-row, .prov-sys-row { grid-template-columns: 1fr 1fr; }
+      .target-row .ep-trigger, .pool-row .ep-trigger { grid-column: 1 / -1; }
       .hdr-row { display: none; }
       .task-details summary { max-width: 220px; }
     }
@@ -273,15 +327,14 @@
     </section>
 
     <section id="tab-routing" class="tab-panel">
-      <datalist id="models-agy"></datalist>
-      <datalist id="models-dsh"></datalist>
-      <datalist id="models-claude"></datalist>
-      <datalist id="models-codex"></datalist>
       <div class="split-grid">
         <div class="card">
           <div class="card-hd">
             <h2>执行档位</h2>
-            <button class="btn btn-sm" id="btn-refresh-models" type="button" title="重新探测各 CLI 与 dsh 当前可用模型">拉取可用模型</button>
+            <div class="actions-row">
+              <button class="btn btn-sm" id="btn-refresh-models" type="button" title="重新探测各 Agent 可用模型">拉取可用模型</button>
+              <button class="btn btn-sm btn-primary" id="btn-open-add-profile" type="button">+ 新建档位</button>
+            </div>
           </div>
           <div id="profiles-editor"></div>
         </div>
@@ -289,20 +342,42 @@
         <div>
           <div class="card">
             <div class="card-hd">
-              <h2>dsh 渠道池</h2>
+              <div class="seg" id="right-subtabs" role="tablist" aria-label="路由池与供应商视图切换">
+                <button type="button" data-rtab="pools" class="active">路由池</button>
+                <button type="button" data-rtab="providers">供应商总控</button>
+              </div>
               <div class="actions-row">
-                <button class="btn btn-sm" id="btn-sync-dsh" type="button" title="从 ~/.dsh/profiles 拉取最新供应商并更新渠道池">同步供应商</button>
+                <button class="btn btn-sm" id="btn-sync-dsh" type="button" title="从 ~/.dsh/profiles 拉取最新供应商清单">同步供应商</button>
                 <button class="btn btn-sm" id="btn-reset-health" type="button">重置健康</button>
                 <button class="btn btn-sm btn-primary" id="btn-smoke-routing" type="button">测活</button>
               </div>
             </div>
             <div id="dsh-drift-bar"></div>
-            <div class="hdr-row hdr-pool">
-              <span>顺序</span><span>渠道</span><span>并发</span><span>启用</span><span>状态</span>
+            <div id="rtab-pools">
+              <div class="subpanel-bar">
+                <div class="actions-row">
+                  <select id="pool-select" aria-label="选择路由池"></select>
+                  <button class="btn btn-sm" id="btn-open-add-pool" type="button">+ 新建池</button>
+                  <button class="btn btn-sm btn-danger" id="btn-delete-pool" type="button">删除池</button>
+                </div>
+              </div>
+              <div class="hdr-row hdr-pool">
+                <span>顺序</span><span>供应商 · 模型</span><span>思考</span><span>启用</span><span>状态</span><span></span>
+              </div>
+              <div id="pool-editor"></div>
+              <div class="actions-row" style="margin-top:10px;justify-content:space-between;">
+                <button class="btn btn-sm" id="btn-add-pool-route" type="button">+ 添加路由</button>
+                <button class="btn btn-primary" id="btn-save-pool" type="button">保存路由池</button>
+              </div>
             </div>
-            <div id="pool-editor"></div>
-            <div class="actions-row" style="margin-top:10px;justify-content:flex-end;">
-              <button class="btn btn-primary" id="btn-save-pool" type="button">保存渠道池</button>
+            <div id="rtab-providers" style="display:none;">
+              <div class="hdr-row hdr-prov">
+                <span>供应商</span><span>并发</span><span>总开关</span><span>状态</span>
+              </div>
+              <div id="provider-settings-editor"></div>
+              <div class="actions-row" style="margin-top:10px;justify-content:flex-end;">
+                <button class="btn btn-primary" id="btn-save-provider-settings" type="button">保存供应商设置</button>
+              </div>
             </div>
             <div id="smoke-results" style="margin-top:12px;"></div>
           </div>
@@ -329,11 +404,14 @@
   <div class="modal-backdrop" id="modal-backdrop" role="dialog" aria-modal="true">
     <div class="modal" id="modal-box"></div>
   </div>
+  <div class="ep-popover" id="ep-popover" role="dialog" aria-label="选择供应商与模型"></div>
   <div class="toast" id="toast" role="status"></div>
 
   <script>
     const TOKEN = document.querySelector('meta[name="asched-token"]')?.getAttribute('content') || '';
-    const STATE = { data: null, activeTab: 'overview', selectedRepo: '', taskFilter: '' };
+    const STATE = { data: null, activeTab: 'overview', selectedRepo: '', taskFilter: '', selectedPool: '', rightSubTab: 'pools' };
+    const SYSTEM_PROFILES = new Set(['all-agy', 'escalation-pro']);
+    const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'off'];
 
     function esc(v) {
       return String(v ?? '').replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
@@ -376,9 +454,20 @@
       document.getElementById('modal-backdrop').classList.remove('open');
     }
 
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+    function closePicker() {
+      const pop = document.getElementById('ep-popover');
+      if (pop) pop.classList.remove('open');
+    }
+
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); closePicker(); } });
     document.getElementById('modal-backdrop').addEventListener('click', (e) => {
       if (e.target.id === 'modal-backdrop') closeModal();
+    });
+    document.addEventListener('click', (e) => {
+      const pop = document.getElementById('ep-popover');
+      if (pop && pop.classList.contains('open') && !pop.contains(e.target) && !e.target.closest('[data-open-picker]')) {
+        closePicker();
+      }
     });
 
     function modeLabel(mode) {
@@ -386,15 +475,144 @@
     }
 
     function healthPill(info) {
-      const st = info?.effective_status || info?.status || 'healthy';
-      const errMsg = String(info?.last_error || '').trim();
+      const st = info?.rollup_status || info?.effective_status || info?.status || 'healthy';
+      const errMsg = String(info?.rollup_error || info?.last_error || '').trim();
       const cd = (info?.in_cooldown && info?.cooldown_until_utc) ? `冷却至 ${info.cooldown_until_utc}` : '';
       const tip = [cd, errMsg].filter(Boolean).join('\n');
       const tipAttr = tip ? ` title="${esc(tip)}" style="cursor:help;"` : '';
       if (st === 'disabled_balance') return `<span class="pill pill-bad"${tipAttr}>额度/鉴权受限</span>`;
       if (st === 'disabled_manual') return `<span class="pill pill-neutral"${tipAttr}>手动停用</span>`;
+      if (st === 'partial_cooldown') return `<span class="pill pill-warn"${tipAttr}>部分冷却</span>`;
       if (info?.in_cooldown || st === 'cooldown') return `<span class="pill pill-warn"${tipAttr}>冷却中</span>`;
       return '<span class="pill pill-ok">健康</span>';
+    }
+
+    function healthDotClass(info) {
+      const st = info?.rollup_status || info?.effective_status || info?.status || 'healthy';
+      if (st === 'disabled_balance') return 'dot-bad';
+      if (st === 'disabled_manual') return 'dot-warn';
+      if (info?.in_cooldown || st === 'cooldown' || st === 'partial_cooldown') return 'dot-warn';
+      return 'dot-ok';
+    }
+
+    function findCatalogModel(agent, provider, modelId) {
+      const pmeta = (STATE.data?.catalog?.[agent] || {})[provider];
+      const mods = pmeta?.models || [];
+      return { pmeta, mmeta: mods.find(m => m.id === modelId) || null };
+    }
+
+    function effortSelectOptions(agent, provider, modelId, curVal, allowInherit = false) {
+      let opts = [];
+      if (allowInherit) {
+        opts.push(`<option value="" ${!curVal ? 'selected' : ''}>按池配置</option>`);
+      }
+      const { mmeta } = findCatalogModel(agent, provider, modelId);
+      if (mmeta && mmeta.efforts === false) {
+        if (!allowInherit) return '<option value="" selected>无</option>';
+      }
+      const list = (mmeta && Array.isArray(mmeta.efforts) && mmeta.efforts.length) ? mmeta.efforts : DEFAULT_EFFORTS;
+      const chosen = allowInherit ? curVal : (list.includes(curVal) ? curVal : (list.includes('high') ? 'high' : list[0]));
+      opts = opts.concat(list.map(ev => `<option value="${esc(ev)}" ${ev === chosen ? 'selected' : ''}>${esc(ev)}</option>`));
+      return opts.join('');
+    }
+
+    function openEndpointPicker(anchorEl, opts) {
+      const { agent, currentMode, currentPool, currentProvider, currentModel, allowPools, onPick } = opts;
+      const pop = document.getElementById('ep-popover');
+      const d = STATE.data || {};
+      const cfg = d.global_config || {};
+      const agentCat = (d.catalog || {})[agent] || {};
+      const pools = Object.entries(cfg.provider_pools || {}).filter(([_, pc]) => (pc.agent || 'dsh') === agent);
+
+      const renderList = (kw = '') => {
+        const q = kw.trim().toLowerCase();
+        let html = '';
+        if (allowPools && pools.length) {
+          const matchedPools = pools.filter(([pn, pc]) => !q || pn.toLowerCase().includes(q) || (pc.display_name || '').toLowerCase().includes(q));
+          if (matchedPools.length) {
+            html += `<div class="ep-group-hd"><span>路由池</span><span>按优先级容灾</span></div>`;
+            html += matchedPools.map(([pn, pc]) => {
+              const enCnt = (pc.routes || []).filter(r => r.enabled !== false).length;
+              const isAct = currentMode === 'pool' && currentPool === pn;
+              return `<button type="button" class="ep-item ${isAct ? 'active' : ''}" data-pick-pool="${esc(pn)}">
+                <span><span class="pill-mini">池</span>${esc(pn)}</span>
+                <span class="ep-item-id">${esc(pc.display_name || pn)} (${enCnt}路)${isAct ? ' ✓' : ''}</span>
+              </button>`;
+            }).join('');
+          }
+        }
+
+        const provOrder = Object.entries(agentCat).sort((a, b) => Number(b[1].enabled !== false) - Number(a[1].enabled !== false));
+        provOrder.forEach(([provName, pmeta]) => {
+          const mods = pmeta.models || [];
+          const pMatch = !q || provName.toLowerCase().includes(q) || (pmeta.display_name || '').toLowerCase().includes(q);
+          const filteredMods = pMatch ? mods : mods.filter(m => (m.id || '').toLowerCase().includes(q) || (m.name || '').toLowerCase().includes(q));
+          if (!filteredMods.length) return;
+          const dot = pmeta.enabled === false ? 'dot-warn' : healthDotClass(pmeta.health);
+          const subTag = pmeta.enabled === false ? '已停用' : provName;
+          html += `<div class="ep-group-hd"><span style="display:inline-flex;align-items:center;gap:6px;"><span class="dot ${dot}"></span>${esc(pmeta.display_name || provName)}</span><span>${esc(subTag)}</span></div>`;
+          html += filteredMods.map(m => {
+            const isAct = currentMode !== 'pool' && currentProvider === provName && currentModel === m.id;
+            const titleTxt = m.name && m.name !== m.id ? m.name : m.id;
+            const subId = m.name && m.name !== m.id ? m.id : '';
+            return `<button type="button" class="ep-item ${isAct ? 'active' : ''}" data-pick-prov="${esc(provName)}" data-pick-mod="${esc(m.id)}" title="${esc(provName + ' / ' + m.id)}">
+              <span>${esc(titleTxt)}</span>
+              <span class="ep-item-id">${esc(subId)}${isAct ? ' ✓' : ''}</span>
+            </button>`;
+          }).join('');
+        });
+        if (!html) html = '<div class="muted" style="padding:12px;">没有匹配的模型</div>';
+        pop.querySelector('.ep-list').innerHTML = html;
+      };
+
+      const provOpts = Object.keys(agentCat).map(p => `<option value="${esc(p)}" ${p === currentProvider ? 'selected' : ''}>${esc(p)}</option>`).join('');
+      pop.innerHTML = `
+        <div class="ep-search-wrap"><input type="text" placeholder="搜索供应商或模型..." autocomplete="off"></div>
+        <div class="ep-list"></div>
+        <div class="ep-custom">
+          <select title="供应商">${provOpts || `<option value="${esc(currentProvider || 'native')}">${esc(currentProvider || 'native')}</option>`}</select>
+          <input type="text" placeholder="自定义模型 ID" value="${esc(currentMode !== 'pool' ? (currentModel || '') : '')}">
+          <button type="button" class="btn btn-sm btn-primary" data-pick-custom>确定</button>
+        </div>
+      `;
+      renderList('');
+      pop.classList.add('open');
+
+      const rect = anchorEl.getBoundingClientRect();
+      const popW = Math.min(370, window.innerWidth * 0.92);
+      const popH = Math.min(410, pop.scrollHeight || 360);
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - popW - 8));
+      const top = (rect.bottom + 6 + popH <= window.innerHeight) ? rect.bottom + 6 : Math.max(8, rect.top - popH - 6);
+      pop.style.left = `${left}px`;
+      pop.style.top = `${top}px`;
+
+      const searchEl = pop.querySelector('.ep-search-wrap input');
+      searchEl.focus();
+      searchEl.oninput = (ev) => renderList(ev.target.value);
+
+      pop.onclick = (ev) => {
+        const poolBtn = ev.target.closest('[data-pick-pool]');
+        if (poolBtn) {
+          closePicker();
+          onPick({ route_mode: 'pool', provider_pool: poolBtn.dataset.pickPool });
+          return;
+        }
+        const modBtn = ev.target.closest('[data-pick-mod]');
+        if (modBtn) {
+          const pv = modBtn.dataset.pickProv, md = modBtn.dataset.pickMod;
+          const { mmeta } = findCatalogModel(agent, pv, md);
+          closePicker();
+          onPick({ route_mode: 'direct', provider: pv, model: md, efforts: mmeta?.efforts });
+          return;
+        }
+        if (ev.target.closest('[data-pick-custom]')) {
+          const pv = pop.querySelector('.ep-custom select').value;
+          const md = pop.querySelector('.ep-custom input').value.trim();
+          if (!md) return;
+          closePicker();
+          onPick({ route_mode: 'direct', provider: pv, model: md, efforts: null });
+        }
+      };
     }
 
     async function refreshState() {
@@ -511,7 +729,7 @@
           </tr>`).join('') + '</tbody></table>';
       }
 
-      const ph = d.provider_health || {};
+      const ph = d.provider_health_summary || d.provider_health || {};
       const keys = Object.keys(ph);
       const ovH = document.getElementById('overview-health-body');
       if (!keys.length) {
@@ -618,46 +836,73 @@
       const d = STATE.data;
       const cfg = d.global_config;
       const profs = cfg.profiles || {};
-      const avail = d.available_models || {};
-      ['agy', 'dsh', 'claude', 'codex'].forEach(ag => {
-        const dl = document.getElementById(`models-${ag}`);
-        if (dl) {
-          dl.innerHTML = (avail[ag] || []).map(m => `<option value="${esc(m)}"></option>`).join('');
-        }
-      });
+      const pools = cfg.provider_pools || {};
+      const catalog = d.catalog || {};
+      const psMap = cfg.provider_settings || {};
+      const healthRaw = d.provider_health || {};
+      const healthSum = d.provider_health_summary || {};
 
+      // Left column: Profiles with direct (provider·model) or pool picker
       const pe = document.getElementById('profiles-editor');
       pe.innerHTML = Object.entries(profs).map(([pname, pdata]) => {
         const targets = pdata.targets || [];
         const rowsHtml = targets.map((t, idx) => {
-          const provLabel = t.provider_pool ? `池:${t.provider_pool}` : (t.provider || 'native');
-          const effVal = t.effort || 'high';
+          const ag = (t.agent || 'dsh').toLowerCase();
+          const rmode = t.route_mode || (t.provider_pool ? 'pool' : 'direct');
+          let btnHtml = '';
+          let titleAttr = '';
+          let effOpts = '';
+          if (rmode === 'pool') {
+            const pObj = pools[t.provider_pool] || {};
+            const sub = pObj.display_name && pObj.display_name !== t.provider_pool ? ` · ${pObj.display_name}` : '';
+            btnHtml = `<span class="ep-trigger-text"><span class="pill-mini">池</span>${esc(t.provider_pool || '未选')}<span class="ep-trigger-sub">${esc(sub)}</span></span>`;
+            titleAttr = `池: ${t.provider_pool || ''}`;
+            effOpts = effortSelectOptions(ag, '', '', t.effort || '', true);
+          } else {
+            const pv = t.provider || (ag === 'agy' ? 'native' : 'cc-switch');
+            const md = t.model || '';
+            const { pmeta, mmeta } = findCatalogModel(ag, pv, md);
+            const pLabel = pmeta?.display_name || pv;
+            const mLabel = mmeta?.name || md || '(默认)';
+            btnHtml = ag === 'dsh'
+              ? `<span class="ep-trigger-text"><strong>${esc(pLabel)}</strong> · ${esc(mLabel)}</span>`
+              : `<span class="ep-trigger-text">${esc(mLabel)}</span>`;
+            titleAttr = `${ag}:${pv} / ${md}`;
+            effOpts = effortSelectOptions(ag, pv, md, t.effort || 'high', false);
+          }
+          const isLockedSingle = targets.length <= 1;
           return `<div class="target-row" data-profile="${esc(pname)}" data-idx="${idx}">
             <div class="actions-row">
               <button type="button" class="btn btn-sm" data-move-tgt="${esc(pname)}:${idx}:-1" ${idx === 0 ? 'disabled' : ''}>↑</button>
               <button type="button" class="btn btn-sm" data-move-tgt="${esc(pname)}:${idx}:1" ${idx === targets.length - 1 ? 'disabled' : ''}>↓</button>
             </div>
-            <div><code>${esc(t.agent)}</code></div>
-            <div class="muted"><code>${esc(provLabel)}</code></div>
-            <input type="text" data-tgt-model list="models-${esc(t.agent)}" value="${esc(t.model || '')}" placeholder="默认模型">
-            <select data-tgt-effort>
-              ${['off','low','medium','high','xhigh','max'].map(ev => `<option value="${ev}" ${ev === effVal ? 'selected' : ''}>${ev}</option>`).join('')}
+            <select data-tgt-agent="${esc(pname)}:${idx}">
+              ${['agy', 'dsh', 'claude', 'codex'].map(optAg => `<option value="${optAg}" ${optAg === ag ? 'selected' : ''}>${optAg}</option>`).join('')}
             </select>
-            <label class="chk-inline">
-              <input type="checkbox" data-tgt-enabled ${t.enabled !== false ? 'checked' : ''}>启用
-            </label>
+            <button type="button" class="ep-trigger" data-open-picker="target:${esc(pname)}:${idx}" title="${esc(titleAttr)}">${btnHtml}<span>▾</span></button>
+            <select data-tgt-effort>${effOpts}</select>
+            <label class="chk-inline"><input type="checkbox" data-tgt-enabled ${t.enabled !== false ? 'checked' : ''}>启用</label>
+            <button type="button" class="btn-icon" data-del-tgt="${esc(pname)}:${idx}" title="删除步骤" ${isLockedSingle ? 'disabled' : ''}>×</button>
           </div>`;
         }).join('');
+        const canDel = !SYSTEM_PROFILES.has(pname);
         return `<div class="profile-box" data-profile-box="${esc(pname)}">
           <div class="card-hd" style="margin-bottom:4px;">
             <div><code>${esc(pname)}</code></div>
-            <button type="button" class="btn btn-sm btn-primary" data-save-profile="${esc(pname)}">保存档位</button>
+            <div class="actions-row">
+              ${canDel ? `<button type="button" class="btn btn-sm btn-danger" data-del-profile="${esc(pname)}">删除</button>` : ''}
+              <button type="button" class="btn btn-sm btn-primary" data-save-profile="${esc(pname)}">保存档位</button>
+            </div>
           </div>
-          <div class="hdr-row hdr-targets"><span>顺序</span><span>Agent</span><span>来源</span><span>模型</span><span>思考</span><span>启用</span></div>
+          <div class="hdr-row hdr-targets"><span>顺序</span><span>Agent</span><span>目标（路由池 / 供应商·模型）</span><span>思考</span><span>启用</span><span></span></div>
           ${rowsHtml}
+          <div style="margin-top:8px;">
+            <button type="button" class="btn btn-sm" data-add-target="${esc(pname)}">+ 添加步骤</button>
+          </div>
         </div>`;
       }).join('');
 
+      // Drift bar
       const drift = d.dsh_drift || {};
       const driftBar = document.getElementById('dsh-drift-bar');
       if (driftBar) {
@@ -673,27 +918,83 @@
         }
       }
 
-      const routes = ((cfg.provider_pools || {}).dsh_default || {}).routes || [];
-      const health = d.provider_health || {};
-      const disc = d.dsh_discovered || {};
+      // Right column subtabs
+      document.querySelectorAll('#right-subtabs button').forEach(b => {
+        b.classList.toggle('active', b.dataset.rtab === STATE.rightSubTab);
+      });
+      document.getElementById('rtab-pools').style.display = STATE.rightSubTab === 'pools' ? 'block' : 'none';
+      document.getElementById('rtab-providers').style.display = STATE.rightSubTab === 'providers' ? 'block' : 'none';
+
+      // Pool selector & routes
+      const poolNames = Object.keys(pools);
+      if (!STATE.selectedPool || !pools[STATE.selectedPool]) {
+        STATE.selectedPool = poolNames.includes('dsh_default') ? 'dsh_default' : (poolNames[0] || '');
+      }
+      const poolSel = document.getElementById('pool-select');
+      poolSel.innerHTML = poolNames.map(pn => {
+        const pc = pools[pn];
+        return `<option value="${esc(pn)}" ${pn === STATE.selectedPool ? 'selected' : ''}>${esc(pn)} (${esc(pc.agent || 'dsh')})</option>`;
+      }).join('');
+      document.getElementById('btn-delete-pool').disabled = !STATE.selectedPool || STATE.selectedPool === 'dsh_default';
+
+      const curPool = pools[STATE.selectedPool] || { agent: 'dsh', routes: [] };
+      const poolAgent = (curPool.agent || 'dsh').toLowerCase();
+      const routes = curPool.routes || [];
       const poolEl = document.getElementById('pool-editor');
-      poolEl.innerHTML = routes.map((rt, idx) => {
-        const h = health[`dsh:${rt.provider}`] || {};
-        const dmeta = disc[rt.provider] || {};
-        const label = dmeta.display_name ? `${rt.provider} (${dmeta.display_name})` : rt.provider;
-        return `<div class="pool-row" data-pool-idx="${idx}">
+      poolEl.innerHTML = routes.length ? routes.map((rt, idx) => {
+        const prov = rt.provider || '';
+        const mod = rt.model || '';
+        const { pmeta, mmeta } = findCatalogModel(poolAgent, prov, mod);
+        const pLabel = pmeta?.display_name || prov;
+        const mLabel = mmeta?.name || mod || '(未选模型)';
+        const psDisabled = pmeta && pmeta.enabled === false;
+        const epKey = `${poolAgent}:${prov}::${mod}`;
+        const pvKey = `${poolAgent}:${prov}`;
+        const hInfo = (healthRaw[pvKey]?.effective_status && healthRaw[pvKey].effective_status !== 'healthy') || healthRaw[pvKey]?.in_cooldown
+          ? healthRaw[pvKey]
+          : (healthRaw[epKey] || healthRaw[pvKey] || {});
+        return `<div class="pool-row ${psDisabled ? 'col-dim' : ''}" data-pool-idx="${idx}">
           <div class="actions-row">
             <button type="button" class="btn btn-sm" data-move-pool="${idx}:-1" ${idx === 0 ? 'disabled' : ''}>↑</button>
             <button type="button" class="btn btn-sm" data-move-pool="${idx}:1" ${idx === routes.length - 1 ? 'disabled' : ''}>↓</button>
           </div>
-          <div><code style="font-weight:600;">${esc(label)}</code></div>
-          <input type="number" min="1" max="16" data-pool-conc value="${Number(rt.max_concurrency || 2)}" title="最大并发">
-          <label class="chk-inline">
-            <input type="checkbox" data-pool-en ${rt.enabled !== false ? 'checked' : ''}>启用
-          </label>
-          <div>${healthPill(h)}</div>
+          <button type="button" class="ep-trigger" data-open-picker="pool:${esc(STATE.selectedPool)}:${idx}" title="${esc(prov + ' / ' + mod)}">
+            <span class="ep-trigger-text"><strong>${esc(pLabel)}</strong> · ${esc(mLabel)}</span><span>▾</span>
+          </button>
+          <select data-pool-effort>${effortSelectOptions(poolAgent, prov, mod, rt.effort || 'max', false)}</select>
+          <label class="chk-inline"><input type="checkbox" data-pool-en ${rt.enabled !== false ? 'checked' : ''}>启用</label>
+          <div>${healthPill(hInfo)}</div>
+          <button type="button" class="btn-icon" data-del-pool-route="${idx}" title="移除路由">×</button>
         </div>`;
-      }).join('');
+      }).join('') : '<div class="muted" style="padding:8px;">当前池暂无路由，点击「+ 添加路由」。</div>';
+
+      // Right sub-tab 2: Provider settings overview
+      const psEl = document.getElementById('provider-settings-editor');
+      const rowsPs = [];
+      ['dsh', 'agy', 'claude', 'codex'].forEach(ag => {
+        Object.entries(catalog[ag] || {}).forEach(([prov, pmeta]) => {
+          const pkey = `${ag}:${prov}`;
+          const ps = psMap[pkey] || {};
+          const en = ps.enabled !== undefined ? ps.enabled !== false : (pmeta.enabled !== false);
+          const conc = Number(ps.max_concurrency || pmeta.max_concurrency || 2);
+          const hInfo = healthSum[pkey] || pmeta.health || {};
+          const mods = pmeta.models || [];
+          const modChips = mods.map(m => `<div><code>${esc(m.id)}</code>${m.name && m.name !== m.id ? ` <span class="muted">${esc(m.name)}</span>` : ''}</div>`).join('');
+          rowsPs.push(`<div class="prov-sys-row" data-ps-key="${esc(pkey)}">
+            <div>
+              <div><code>${esc(pkey)}</code> <span class="muted">${esc(pmeta.display_name && pmeta.display_name !== prov ? pmeta.display_name : '')}</span></div>
+              <details class="task-details">
+                <summary>${mods.length} 个模型</summary>
+                <div class="prov-models-list">${modChips || '暂无模型'}</div>
+              </details>
+            </div>
+            <input type="number" min="1" max="16" data-ps-conc value="${conc}" title="全局并发上限">
+            <label class="chk-inline"><input type="checkbox" data-ps-en ${en ? 'checked' : ''}>启用</label>
+            <div>${healthPill(hInfo)}</div>
+          </div>`);
+        });
+      });
+      psEl.innerHTML = rowsPs.join('');
     }
 
     function renderAudit() {
@@ -886,63 +1187,163 @@
       };
     });
 
-    async function runSmoke() {
-      showToast('正在对已启用渠道执行测活...');
+    async function runSmoke(poolFilter = '') {
+      showToast('正在对已启用路由执行测活...');
       try {
-        const res = await apiPost('/api/provider/smoke', {});
+        const res = await apiPost('/api/provider/smoke', poolFilter ? { pool: poolFilter } : {});
         const html = (res.results || []).map(r => `
           <div style="display:flex;justify-content:space-between;padding:4px 8px;border-bottom:1px solid var(--border);font-size:12px;">
             <span><code>${esc(r.provider_key)}</code>${r.model ? ` <span class="muted">${esc(r.model)}</span>` : ''}</span>
             <span>${r.ok ? '<span class="pill pill-ok">通过</span>' : '<span class="pill pill-bad">失败</span>'} ${r.elapsed_sec}s ${esc((r.error || '').slice(0, 60))}</span>
           </div>`).join('');
         document.getElementById('smoke-results').innerHTML = html;
-        showToast(res.all_ok ? '全渠道测活全部通过' : '部分渠道未通过，已自动更新健康灯', !res.all_ok);
+        showToast(res.all_ok ? '测活全部通过' : '部分路由未通过，已更新健康灯', !res.all_ok);
         await refreshState();
       } catch (err) { showToast(err.message, true); }
     }
 
-    document.getElementById('btn-smoke-overview').addEventListener('click', runSmoke);
-    document.getElementById('btn-smoke-routing').addEventListener('click', runSmoke);
+    document.getElementById('btn-smoke-overview').addEventListener('click', () => runSmoke(''));
+    document.getElementById('btn-smoke-routing').addEventListener('click', () => {
+      runSmoke(STATE.rightSubTab === 'pools' ? STATE.selectedPool : '');
+    });
     document.getElementById('btn-refresh-models').addEventListener('click', async () => {
       showToast('正在拉取各 Agent 可用模型...');
       try {
-        const res = await apiPost('/api/models/refresh', {});
-        if (STATE.data) STATE.data.available_models = res.available_models || {};
-        renderRouting();
+        await apiPost('/api/models/refresh', {});
+        await refreshState();
         showToast('可用模型列表已刷新');
       } catch (err) { showToast(err.message, true); }
     });
     document.getElementById('btn-sync-dsh').addEventListener('click', async () => {
       try {
         const res = await apiPost('/api/provider/sync-dsh', {});
-        const addLen = (res.added || []).length, remLen = (res.removed || []).length;
-        showToast(`已同步 dsh 供应商（新增 ${addLen}，移除 ${remLen}）`);
+        const addLen = (res.added_providers || res.added || []).length, remLen = (res.removed || []).length;
+        showToast(`已同步 dsh 目录（新增供应商 ${addLen}，移除 ${remLen}）`);
         await refreshState();
       } catch (err) { showToast(err.message, true); }
     });
     document.getElementById('btn-reset-health').addEventListener('click', async () => {
       try {
         await apiPost('/api/provider/update', { reset_all_health: true });
-        showToast('已清除全部冷却与余额停用记录');
+        showToast('已清除全部冷却与受限记录');
         await refreshState();
       } catch (err) { showToast(err.message, true); }
     });
 
+    document.getElementById('right-subtabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-rtab]');
+      if (!btn) return;
+      STATE.rightSubTab = btn.dataset.rtab;
+      renderRouting();
+    });
+
+    document.getElementById('pool-select').addEventListener('change', (e) => {
+      STATE.selectedPool = e.target.value;
+      renderRouting();
+    });
+
+    document.getElementById('btn-open-add-profile').addEventListener('click', () => {
+      openModal(`
+        <h3>新建执行档位</h3>
+        <div class="field"><label>档位 ID (英文短横线)</label><input id="np-name" placeholder="budget-mix"></div>
+        <div class="actions-row" style="justify-content:flex-end;">
+          <button type="button" class="btn" onclick="closeModal()">取消</button>
+          <button type="button" class="btn btn-primary" id="btn-submit-add-profile">创建档位</button>
+        </div>
+      `);
+      document.getElementById('btn-submit-add-profile').onclick = async () => {
+        try {
+          await apiPost('/api/profile/create', { name: document.getElementById('np-name').value });
+          closeModal();
+          showToast('已创建执行档位');
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+      };
+    });
+
+    document.getElementById('btn-open-add-pool').addEventListener('click', () => {
+      openModal(`
+        <h3>新建路由池</h3>
+        <div class="field"><label>路由池 ID (英文短横线)</label><input id="npool-name" placeholder="dsh-pro"></div>
+        <div class="field"><label>所属 Agent</label>
+          <select id="npool-agent"><option value="dsh">dsh</option><option value="agy">agy</option><option value="claude">claude</option><option value="codex">codex</option></select>
+        </div>
+        <div class="field"><label>显示名称（可选）</label><input id="npool-disp" placeholder="强模型池"></div>
+        <div class="actions-row" style="justify-content:flex-end;">
+          <button type="button" class="btn" onclick="closeModal()">取消</button>
+          <button type="button" class="btn btn-primary" id="btn-submit-add-pool">创建路由池</button>
+        </div>
+      `);
+      document.getElementById('btn-submit-add-pool').onclick = async () => {
+        try {
+          const r = await apiPost('/api/pool/create', {
+            name: document.getElementById('npool-name').value,
+            agent: document.getElementById('npool-agent').value,
+            display_name: document.getElementById('npool-disp').value,
+          });
+          STATE.selectedPool = r.name;
+          closeModal();
+          showToast(`已创建路由池 ${r.name}`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+      };
+    });
+
+    document.getElementById('btn-delete-pool').addEventListener('click', async () => {
+      const pn = STATE.selectedPool;
+      if (!pn || pn === 'dsh_default') return;
+      try {
+        await apiPost('/api/pool/delete', { name: pn });
+        STATE.selectedPool = 'dsh_default';
+        showToast(`已删除路由池 ${pn}`);
+        await refreshState();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('btn-add-pool-route').addEventListener('click', () => {
+      const poolObj = (STATE.data?.global_config?.provider_pools || {})[STATE.selectedPool];
+      if (!poolObj) return;
+      const ag = (poolObj.agent || 'dsh').toLowerCase();
+      const agentCat = (STATE.data?.catalog || {})[ag] || {};
+      const firstProv = Object.keys(agentCat).find(p => agentCat[p]?.enabled !== false) || Object.keys(agentCat)[0] || '';
+      const firstMod = (agentCat[firstProv]?.models || [])[0]?.id || '';
+      const routes = poolObj.routes || [];
+      routes.push({ id: `r${Date.now().toString(36).slice(-4)}`, provider: firstProv, model: firstMod, effort: 'high', enabled: true, max_concurrency: 2, priority: routes.length + 1 });
+      renderRouting();
+    });
+
     document.getElementById('btn-save-pool').addEventListener('click', async () => {
-      const orig = (((STATE.data?.global_config?.provider_pools || {}).dsh_default || {}).routes) || [];
+      const pn = STATE.selectedPool || 'dsh_default';
+      const orig = (((STATE.data?.global_config?.provider_pools || {})[pn] || {}).routes) || [];
       const rows = Array.from(document.querySelectorAll('#pool-editor .pool-row')).map((rowEl, i) => {
         const idx = Number(rowEl.dataset.poolIdx);
         const base = orig[idx] || {};
         return {
           ...base,
           priority: i + 1,
+          effort: rowEl.querySelector('[data-pool-effort]').value,
           enabled: rowEl.querySelector('[data-pool-en]').checked,
-          max_concurrency: Math.max(1, Number(rowEl.querySelector('[data-pool-conc]').value || 2)),
         };
       });
       try {
-        await apiPost('/api/provider/update', { pool: 'dsh_default', routes: rows });
-        showToast('渠道池配置已保存');
+        await apiPost('/api/pool/save', { name: pn, routes: rows });
+        showToast(`路由池 ${pn} 已保存`);
+        await refreshState();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('btn-save-provider-settings').addEventListener('click', async () => {
+      const settings = {};
+      document.querySelectorAll('#provider-settings-editor .prov-sys-row').forEach(el => {
+        const pk = el.dataset.psKey;
+        settings[pk] = {
+          enabled: el.querySelector('[data-ps-en]').checked,
+          max_concurrency: Math.max(1, Number(el.querySelector('[data-ps-conc]').value || 2)),
+        };
+      });
+      try {
+        await apiPost('/api/provider/settings', { settings });
+        showToast('供应商总控设置已保存');
         await refreshState();
       } catch (err) { showToast(err.message, true); }
     });
@@ -1072,6 +1473,109 @@
         return;
       }
 
+      const openPick = e.target.closest('[data-open-picker]');
+      if (openPick) {
+        const parts = openPick.dataset.openPicker.split(':');
+        const kind = parts[0];
+        if (kind === 'target') {
+          const pname = parts[1], idx = Number(parts[2]);
+          const tgt = STATE.data.global_config.profiles[pname].targets[idx];
+          const ag = (tgt.agent || 'dsh').toLowerCase();
+          const curMode = tgt.route_mode || (tgt.provider_pool ? 'pool' : 'direct');
+          openEndpointPicker(openPick, {
+            agent: ag,
+            currentMode: curMode,
+            currentPool: tgt.provider_pool || '',
+            currentProvider: tgt.provider || (ag === 'agy' ? 'native' : 'cc-switch'),
+            currentModel: tgt.model || '',
+            allowPools: true,
+            onPick: (picked) => {
+              if (picked.route_mode === 'pool') {
+                tgt.route_mode = 'pool';
+                tgt.provider_pool = picked.provider_pool;
+                delete tgt.provider;
+                tgt.model = '';
+                tgt.effort = '';
+              } else {
+                tgt.route_mode = 'direct';
+                delete tgt.provider_pool;
+                tgt.provider = picked.provider;
+                tgt.model = picked.model;
+                if (Array.isArray(picked.efforts) && picked.efforts.length && !picked.efforts.includes(tgt.effort)) {
+                  tgt.effort = picked.efforts.includes('high') ? 'high' : picked.efforts[0];
+                } else if (picked.efforts === false) {
+                  tgt.effort = '';
+                } else if (!tgt.effort) {
+                  tgt.effort = 'high';
+                }
+              }
+              renderRouting();
+            },
+          });
+        } else if (kind === 'pool') {
+          const poolName = parts[1], idx = Number(parts[2]);
+          const poolObj = STATE.data.global_config.provider_pools[poolName];
+          const ag = (poolObj.agent || 'dsh').toLowerCase();
+          const rt = poolObj.routes[idx];
+          openEndpointPicker(openPick, {
+            agent: ag,
+            currentMode: 'direct',
+            currentProvider: rt.provider || '',
+            currentModel: rt.model || '',
+            allowPools: false,
+            onPick: (picked) => {
+              rt.provider = picked.provider;
+              rt.model = picked.model;
+              if (Array.isArray(picked.efforts) && picked.efforts.length && !picked.efforts.includes(rt.effort)) {
+                rt.effort = picked.efforts.includes('max') ? 'max' : (picked.efforts.includes('high') ? 'high' : picked.efforts[0]);
+              } else if (picked.efforts === false) {
+                rt.effort = '';
+              } else if (!rt.effort) {
+                rt.effort = 'max';
+              }
+              renderRouting();
+            },
+          });
+        }
+        return;
+      }
+
+      const addTgt = e.target.closest('[data-add-target]');
+      if (addTgt) {
+        const pname = addTgt.dataset.addTarget;
+        const list = STATE.data.global_config.profiles[pname].targets;
+        const pools = STATE.data.global_config.provider_pools || {};
+        const defPool = pools.dsh_default ? 'dsh_default' : Object.keys(pools).find(p => (pools[p].agent || 'dsh') === 'dsh') || '';
+        const newTgt = defPool
+          ? { id: `step-${Date.now().toString(36).slice(-4)}`, agent: 'dsh', route_mode: 'pool', provider_pool: defPool, model: '', effort: '', enabled: true }
+          : { id: `step-${Date.now().toString(36).slice(-4)}`, agent: 'agy', route_mode: 'direct', provider: 'native', model: 'gemini-4-neon', effort: 'high', mode: 'accept-edits', skip_permissions: true, enabled: true };
+        list.push(newTgt);
+        renderRouting();
+        return;
+      }
+
+      const delTgt = e.target.closest('[data-del-tgt]');
+      if (delTgt) {
+        const [pname, idxStr] = delTgt.dataset.delTgt.split(':');
+        const list = STATE.data.global_config.profiles[pname].targets;
+        if (list.length > 1) {
+          list.splice(Number(idxStr), 1);
+          renderRouting();
+        }
+        return;
+      }
+
+      const delProf = e.target.closest('[data-del-profile]');
+      if (delProf) {
+        const pname = delProf.dataset.delProfile;
+        try {
+          await apiPost('/api/profile/delete', { name: pname });
+          showToast(`已删除档位 ${pname}`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+
       const moveTgt = e.target.closest('[data-move-tgt]');
       if (moveTgt) {
         const [pname, idxStr, deltaStr] = moveTgt.dataset.moveTgt.split(':');
@@ -1092,7 +1596,6 @@
         const orig = STATE.data.global_config.profiles[pname];
         const newTargets = Array.from(box.querySelectorAll('.target-row')).map((rowEl, i) => ({
           ...orig.targets[i],
-          model: rowEl.querySelector('[data-tgt-model]').value.trim(),
           effort: rowEl.querySelector('[data-tgt-effort]').value,
           enabled: rowEl.querySelector('[data-tgt-enabled]').checked,
         }));
@@ -1108,12 +1611,20 @@
       if (movePool) {
         const [idxStr, deltaStr] = movePool.dataset.movePool.split(':');
         const idx = Number(idxStr), delta = Number(deltaStr);
-        const routes = STATE.data.global_config.provider_pools.dsh_default.routes;
+        const routes = STATE.data.global_config.provider_pools[STATE.selectedPool].routes;
         const swap = idx + delta;
         if (swap >= 0 && swap < routes.length) {
           [routes[idx], routes[swap]] = [routes[swap], routes[idx]];
           renderRouting();
         }
+        return;
+      }
+
+      const delPoolRt = e.target.closest('[data-del-pool-route]');
+      if (delPoolRt) {
+        const idx = Number(delPoolRt.dataset.delPoolRoute);
+        STATE.data.global_config.provider_pools[STATE.selectedPool].routes.splice(idx, 1);
+        renderRouting();
         return;
       }
 
@@ -1177,6 +1688,35 @@
         } catch (err) { showToast(err.message, true); }
         return;
       }
+      const tag = e.target.closest('[data-tgt-agent]');
+      if (tag) {
+        const [pname, idxStr] = tag.dataset.tgtAgent.split(':');
+        const tgt = STATE.data.global_config.profiles[pname].targets[Number(idxStr)];
+        const newAg = tag.value;
+        tgt.agent = newAg;
+        const pools = STATE.data.global_config.provider_pools || {};
+        const matchPool = Object.keys(pools).find(p => (pools[p].agent || 'dsh') === newAg);
+        if (matchPool && newAg === 'dsh') {
+          tgt.route_mode = 'pool';
+          tgt.provider_pool = matchPool;
+          delete tgt.provider;
+          tgt.model = '';
+          tgt.effort = '';
+        } else {
+          const agCat = (STATE.data?.catalog || {})[newAg] || {};
+          const pv = Object.keys(agCat)[0] || (newAg === 'agy' ? 'native' : 'cc-switch');
+          const md = (agCat[pv]?.models || [])[0]?.id || '';
+          tgt.route_mode = 'direct';
+          delete tgt.provider_pool;
+          tgt.provider = pv;
+          tgt.model = md;
+          tgt.effort = newAg === 'claude' ? 'max' : 'high';
+          if (newAg === 'agy') { tgt.mode = tgt.mode || 'accept-edits'; tgt.skip_permissions = true; }
+        }
+        renderRouting();
+        return;
+      }
+
       const ct = e.target.closest('[data-canary-toggle]');
       if (ct) {
         try {

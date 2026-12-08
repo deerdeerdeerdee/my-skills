@@ -35,7 +35,7 @@ if str(SCRIPTS_HERE) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_HERE))
 
 import agent_scheduler_pkg as v2_pkg  # noqa: E402
-from agent_scheduler_pkg import config_store, quality_gate, runner_engine, web_console  # noqa: E402
+from agent_scheduler_pkg import config_store, quality_gate, repo_adapter, runner_engine, web_console  # noqa: E402
 
 STATE_DIRNAME = ".agent-scheduler"
 DEFAULT_RUNNER_ORDER = ["agy", "dsh", "codex", "claude"]
@@ -1438,6 +1438,312 @@ def discover_available_models(
         "dsh": dsh_models,
         "claude": claude_models,
         "codex": codex_models,
+    }
+
+
+def _dedupe_catalog_models(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for it in items:
+        mid = str(it.get("id") or "").strip()
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        out.append(it)
+    return out
+
+
+def build_unified_catalog(
+    global_dir: str | Path | None = None,
+    *,
+    dsh_home: Path | None = None,
+    dsh_discovered: dict[str, Any] | None = None,
+    available_models: dict[str, list[str]] | None = None,
+    probe_agy: bool = False,
+    agy_models_fn: Callable[[], list[str]] | None = None,
+    home_dir: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build cross-agent N x M catalog[agent][provider] merging live providers, models, settings, and health."""
+    gdir = config_store.resolve_global_dir(global_dir)
+    cfg = config_store.load_global_config(gdir, create_if_missing=False)
+    ps_map = cfg.get("provider_settings") or {}
+    health_sum = runner_engine.summarize_provider_health(runner_engine.get_provider_health(gdir))
+
+    dsh_disc = dsh_discovered if dsh_discovered is not None else discover_dsh_providers(dsh_home=dsh_home)
+    avail = (
+        available_models
+        if available_models is not None
+        else discover_available_models(
+            dsh_discovered=dsh_disc,
+            probe_agy=probe_agy,
+            agy_models_fn=agy_models_fn,
+            home_dir=home_dir,
+        )
+    )
+
+    def _entry(
+        agent: str,
+        prov: str,
+        *,
+        display_name: str,
+        api: str,
+        base_url: str = "",
+        credential_ref: str = "",
+        has_credential_ref: bool = True,
+        sources: list[str] | None = None,
+        is_builtin: bool = False,
+        models: list[dict[str, Any]],
+        default_enabled: bool = True,
+        default_conc: int = 2,
+    ) -> dict[str, Any]:
+        pkey = f"{agent}:{prov}"
+        ps = ps_map.get(pkey) if isinstance(ps_map.get(pkey), dict) else {}
+        hinfo = health_sum.get(pkey) or {
+            "provider_key": pkey,
+            "status": "healthy",
+            "effective_status": "healthy",
+            "rollup_status": "healthy",
+            "rollup_error": "",
+            "in_cooldown": False,
+            "total_calls": 0,
+            "total_failures": 0,
+            "endpoints": [],
+        }
+        return {
+            "agent": agent,
+            "provider": prov,
+            "provider_key": pkey,
+            "display_name": display_name,
+            "api": api,
+            "base_url": base_url,
+            "credential_ref": credential_ref,
+            "has_credential_ref": has_credential_ref,
+            "sources": list(sources or []),
+            "is_builtin": is_builtin,
+            "enabled": bool(ps.get("enabled", default_enabled)),
+            "max_concurrency": max(1, int(ps.get("max_concurrency", default_conc))),
+            "health": hinfo,
+            "models": _dedupe_catalog_models(models),
+        }
+
+    catalog: dict[str, dict[str, Any]] = {"agy": {}, "dsh": {}, "claude": {}, "codex": {}}
+
+    for pname, meta in sorted(dsh_disc.items()):
+        if not isinstance(meta, dict):
+            continue
+        catalog["dsh"][pname] = _entry(
+            "dsh",
+            pname,
+            display_name=str(meta.get("display_name") or pname),
+            api=str(meta.get("api") or "openai-responses"),
+            base_url=str(meta.get("base_url") or ""),
+            credential_ref=str(meta.get("credential_ref") or ""),
+            has_credential_ref=bool(meta.get("has_credential_ref", True)),
+            sources=list(meta.get("sources") or []),
+            is_builtin=bool(meta.get("is_builtin")),
+            models=list(meta.get("models") or []),
+            default_enabled=not bool(meta.get("is_builtin")),
+            default_conc=2,
+        )
+
+    agy_models = [
+        {
+            "id": mid,
+            "name": mid,
+            "efforts": ["low", "medium", "high"] if "carbon" in mid else ["low", "medium", "high", "xhigh", "max"],
+        }
+        for mid in (avail.get("agy") or ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"])
+    ]
+    catalog["agy"]["native"] = _entry(
+        "agy",
+        "native",
+        display_name="Antigravity Native",
+        api="antigravity-native",
+        sources=["native"],
+        models=agy_models,
+        default_enabled=True,
+        default_conc=4,
+    )
+
+    claude_models = [
+        {"id": mid, "name": mid, "efforts": ["off", "low", "medium", "high", "max"]}
+        for mid in (avail.get("claude") or ["opus", "sonnet", "haiku"])
+    ]
+    catalog["claude"]["cc-switch"] = _entry(
+        "claude",
+        "cc-switch",
+        display_name="CC Switch (Claude)",
+        api="anthropic-messages",
+        sources=["cc-switch"],
+        models=claude_models,
+        default_enabled=True,
+        default_conc=4,
+    )
+
+    codex_models = [
+        {"id": mid, "name": mid, "efforts": ["low", "medium", "high", "xhigh"]}
+        for mid in (avail.get("codex") or ["gpt-6.1-sol"])
+    ]
+    catalog["codex"]["cc-switch"] = _entry(
+        "codex",
+        "cc-switch",
+        display_name="CC Switch (Codex)",
+        api="openai-responses",
+        sources=["cc-switch"],
+        models=codex_models,
+        default_enabled=True,
+        default_conc=2,
+    )
+
+    return catalog
+
+
+def validate_endpoint_against_catalog(
+    catalog: dict[str, dict[str, Any]],
+    agent: str,
+    provider: str,
+    model: str,
+    effort: str = "",
+) -> dict[str, Any]:
+    """Validate an (agent, provider, model, effort) tuple against Catalog and suggest exact IDs on mismatch."""
+    ag = (agent or "").strip().lower()
+    prov = (provider or "").strip()
+    mod = (model or "").strip()
+    agent_cat = catalog.get(ag) or {}
+    if not prov or prov not in agent_cat:
+        return {
+            "ok": False,
+            "error": f"Unknown provider {prov!r} for agent {ag!r}",
+            "valid_providers": sorted(agent_cat.keys()),
+        }
+
+    models = agent_cat[prov].get("models") or []
+    ids = [str(m.get("id") or "") for m in models if isinstance(m, dict) and str(m.get("id") or "").strip()]
+    if mod not in ids:
+        sugs: list[str] = []
+        best = config_store.resolve_model_in_catalog(mod, models, provider_name=prov, prefer_direct=True)
+        if best in ids:
+            sugs.append(best)
+        tail = mod.split("/")[-1].lower()
+        for mid in ids:
+            ml = mid.lower()
+            if mid not in sugs and (mod.lower() in ml or (tail and tail in ml)):
+                sugs.append(mid)
+        return {
+            "ok": False,
+            "error": f"Unknown model {mod!r} for {ag}:{prov}",
+            "suggestions": sugs[:6] or ids[:8],
+            "valid_models": ids,
+        }
+
+    m_meta = next((m for m in models if m.get("id") == mod), {})
+    eff_list = m_meta.get("efforts")
+    eff_req = (effort or "").strip().lower()
+    if eff_req and eff_list is False:
+        return {"ok": False, "error": f"Model {mod!r} on {ag}:{prov} does not accept reasoning effort", "valid_efforts": []}
+    if eff_req and isinstance(eff_list, list) and eff_list and eff_req not in eff_list:
+        return {"ok": False, "error": f"Unsupported effort {eff_req!r} for {ag}:{prov}:{mod}", "valid_efforts": eff_list}
+    return {
+        "ok": True,
+        "resolved_effort": config_store.resolve_effort_for_model(eff_req or "high", "high", eff_list),
+    }
+
+
+def build_global_status_brief(
+    global_dir: str | Path | None = None,
+    *,
+    repo_slug: str = "",
+    dsh_home: Path | None = None,
+    probe_agy: bool = False,
+    agy_models_fn: Callable[[], list[str]] | None = None,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Single-command operational brief designed for agents and scripts."""
+    gdir = config_store.resolve_global_dir(global_dir)
+    cfg = config_store.load_global_config(gdir, create_if_missing=False)
+    catalog = build_unified_catalog(
+        gdir,
+        dsh_home=dsh_home,
+        probe_agy=probe_agy,
+        agy_models_fn=agy_models_fn,
+        home_dir=home_dir,
+    )
+    score = quality_gate.build_profile_scorecard(gdir, repo_slug=repo_slug, days=7)
+    health_sum = runner_engine.summarize_provider_health(runner_engine.get_provider_health(gdir))
+    slots = runner_engine.list_active_provider_slots(gdir)
+    drift = inspect_dsh_profile_drift(dsh_home=dsh_home)
+
+    pools_summary: dict[str, Any] = {}
+    for pname, pcfg in (cfg.get("provider_pools") or {}).items():
+        routes = pcfg.get("routes") or []
+        pools_summary[pname] = {
+            "agent": pcfg.get("agent", "dsh"),
+            "display_name": pcfg.get("display_name", pname),
+            "total_routes": len(routes),
+            "enabled_routes": sum(1 for r in routes if r.get("enabled", True)),
+            "routes": [
+                {
+                    "id": r.get("id", ""),
+                    "provider": r.get("provider", ""),
+                    "model": r.get("model", ""),
+                    "effort": r.get("effort", ""),
+                    "enabled": bool(r.get("enabled", True)),
+                    "priority": int(r.get("priority", 99)),
+                }
+                for r in routes
+            ],
+        }
+
+    profiles_summary: dict[str, Any] = {}
+    for prof_name, prof_data in (cfg.get("profiles") or {}).items():
+        tgts = prof_data.get("targets") or []
+        profiles_summary[prof_name] = {
+            "target_count": len(tgts),
+            "enabled_count": sum(1 for t in tgts if t.get("enabled", True)),
+            "steps": [
+                {
+                    "id": t.get("id", ""),
+                    "agent": t.get("agent", ""),
+                    "route_mode": t.get("route_mode") or ("pool" if t.get("provider_pool") else "direct"),
+                    "target": t.get("provider_pool") if t.get("provider_pool") else f"{t.get('provider', '')}/{t.get('model', '')}",
+                    "effort": t.get("effort", ""),
+                    "enabled": bool(t.get("enabled", True)),
+                }
+                for t in tgts
+            ],
+        }
+
+    repos_summary: dict[str, Any] = {}
+    for slug, rmeta in (cfg.get("repos") or {}).items():
+        if repo_slug and slug != repo_slug:
+            continue
+        try:
+            snap = repo_adapter.inspect_repo(rmeta, cfg, gdir)
+            repos_summary[slug] = {
+                "adapter": rmeta.get("adapter"),
+                "paused_all": snap.get("paused_all", False),
+                "task_count": len(snap.get("tasks") or []),
+                "enabled_tasks": sum(1 for t in (snap.get("tasks") or []) if t.get("enabled")),
+                "canary_tasks": list((cfg.get("canary_tasks") or {}).get(slug) or []),
+            }
+        except Exception as exc:
+            repos_summary[slug] = {"error": str(exc)}
+
+    return {
+        "ok": True,
+        "schema_version": cfg.get("schema_version", 3),
+        "global_dir": str(gdir),
+        "mode": cfg.get("mode"),
+        "single_primary_profile": cfg.get("single_primary_profile"),
+        "default_escalation_profile": cfg.get("default_escalation_profile"),
+        "pools_summary": pools_summary,
+        "profiles_summary": profiles_summary,
+        "provider_health_summary": health_sum,
+        "active_slots": slots,
+        "dsh_drift": drift,
+        "catalog_provider_counts": {ag: len(provs) for ag, provs in catalog.items()},
+        "repos": repos_summary,
+        "open_circuit_breakers": score.get("open_circuit_breakers") or [],
     }
 
 
@@ -3151,6 +3457,126 @@ def _handle_v2_cli(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
     gdir = config_store.resolve_global_dir(getattr(args, "global_dir", "") or None)
     cmd = args.cmd
 
+    if cmd == "status":
+        return build_global_status_brief(
+            gdir,
+            repo_slug=getattr(args, "repo", "") or "",
+            probe_agy=bool(getattr(args, "refresh", False)),
+        )
+
+    if cmd == "catalog":
+        subcmd = getattr(args, "subcmd", None) or "list"
+        if subcmd == "list":
+            cat = build_unified_catalog(gdir, probe_agy=bool(getattr(args, "refresh", False)))
+            ag = (getattr(args, "agent", "") or "").strip().lower()
+            if ag:
+                if ag not in config_store.VALID_AGENTS:
+                    return {"ok": False, "error": f"Invalid agent {ag!r}; valid={config_store.VALID_AGENTS}"}
+                return {"ok": True, "agent": ag, "catalog": {ag: cat.get(ag) or {}}}
+            return {"ok": True, "catalog": cat}
+
+    if cmd == "pool":
+        subcmd = getattr(args, "subcmd", None) or "list"
+        cfg = config_store.load_global_config(gdir, create_if_missing=(subcmd not in {"list", "show"}))
+        pools = cfg.get("provider_pools") or {}
+        if subcmd == "list":
+            ag = (getattr(args, "agent", "") or "").strip().lower()
+            filtered = {
+                k: v for k, v in pools.items()
+                if not ag or str((v or {}).get("agent") or "dsh").lower() == ag
+            }
+            return {"ok": True, "pools": filtered}
+        if subcmd == "show":
+            if args.name not in pools:
+                return {"ok": False, "error": f"Unknown pool: {args.name}"}
+            return {"ok": True, "name": args.name, "pool": pools[args.name]}
+        if subcmd == "create":
+            try:
+                return config_store.create_pool(
+                    gdir,
+                    args.name,
+                    agent=args.agent,
+                    display_name=args.display_name,
+                    actor="cli",
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if subcmd == "delete":
+            try:
+                return config_store.delete_pool(gdir, args.name, actor="cli")
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if subcmd == "add-route":
+            pool_obj = pools.get(args.pool)
+            if not pool_obj:
+                return {"ok": False, "error": f"Unknown pool: {args.pool}"}
+            p_agent = str(pool_obj.get("agent") or "dsh").strip().lower()
+            if not getattr(args, "force", False):
+                cat = build_unified_catalog(gdir, probe_agy=False)
+                val = validate_endpoint_against_catalog(cat, p_agent, args.provider, args.model, args.effort)
+                if not val.get("ok"):
+                    return val
+            try:
+                return config_store.upsert_pool_route(
+                    gdir,
+                    args.pool,
+                    provider=args.provider,
+                    model=args.model,
+                    effort=args.effort,
+                    enabled=(args.enabled == "true"),
+                    route_id=args.route_id,
+                    priority=args.priority,
+                    max_concurrency=args.concurrency,
+                    actor="cli",
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if subcmd == "remove-route":
+            try:
+                return config_store.remove_pool_route(gdir, args.pool, args.route_id, actor="cli")
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if subcmd == "toggle-route":
+            try:
+                return config_store.toggle_pool_route(
+                    gdir, args.pool, args.route_id, enabled=(args.enabled == "true"), actor="cli"
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if subcmd == "reorder":
+            try:
+                ids = [x.strip() for x in args.ordered_ids_csv.split(",") if x.strip()]
+                return config_store.reorder_pool_routes(gdir, args.pool, ids, actor="cli")
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if subcmd == "set-routes":
+            pool_obj = pools.get(args.pool)
+            if not pool_obj:
+                return {"ok": False, "error": f"Unknown pool: {args.pool}"}
+            p_agent = str(pool_obj.get("agent") or "dsh").strip().lower()
+            try:
+                parsed = json.loads(args.routes_json)
+            except json.JSONDecodeError as exc:
+                return {"ok": False, "error": f"Invalid --routes-json: {exc}"}
+            if not isinstance(parsed, list):
+                return {"ok": False, "error": "--routes-json must be a JSON array"}
+            if not getattr(args, "force", False):
+                cat = build_unified_catalog(gdir, probe_agy=False)
+                for idx, rt in enumerate(parsed):
+                    if not isinstance(rt, dict):
+                        return {"ok": False, "error": f"route[{idx}] must be an object"}
+                    val = validate_endpoint_against_catalog(
+                        cat, p_agent, str(rt.get("provider") or ""), str(rt.get("model") or ""), str(rt.get("effort") or "")
+                    )
+                    if not val.get("ok"):
+                        return val
+            try:
+                return config_store.set_pool_routes(
+                    gdir, args.pool, parsed, display_name=args.display_name, actor="cli"
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+
     if cmd == "mode":
         subcmd = getattr(args, "subcmd", None) or "show"
         if subcmd == "show":
@@ -3175,7 +3601,10 @@ def _handle_v2_cli(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
 
     if cmd == "profile":
         subcmd = getattr(args, "subcmd", None) or "list"
-        cfg = config_store.load_global_config(gdir, create_if_missing=(subcmd in {"set-targets", "toggle-target"}))
+        cfg = config_store.load_global_config(
+            gdir,
+            create_if_missing=(subcmd in {"set-targets", "toggle-target", "create", "delete", "add-target", "remove-target", "reorder"}),
+        )
         profs = cfg.get("profiles") or {}
         if subcmd == "list":
             return {"ok": True, "profiles": profs}
@@ -3183,6 +3612,77 @@ def _handle_v2_cli(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
             if args.name not in profs:
                 return {"ok": False, "error": f"Unknown profile: {args.name}"}
             return {"ok": True, "name": args.name, "profile": profs[args.name]}
+        if subcmd == "create":
+            parsed_targets = None
+            if args.targets_json:
+                try:
+                    parsed_targets = json.loads(args.targets_json)
+                except json.JSONDecodeError as exc:
+                    return {"ok": False, "error": f"Invalid --targets-json: {exc}"}
+                if not isinstance(parsed_targets, list):
+                    return {"ok": False, "error": "--targets-json must be a JSON array"}
+            try:
+                return config_store.create_profile(
+                    gdir, args.name, description=args.description, targets=parsed_targets, actor="cli"
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if subcmd == "delete":
+            try:
+                return config_store.delete_profile(gdir, args.name, actor="cli")
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if subcmd == "add-target":
+            ag = args.agent.strip().lower()
+            pool_name = (args.pool or "").strip()
+            prov = (args.provider or "").strip()
+            mod = (args.model or "").strip()
+            eff = (args.effort or "").strip()
+            if pool_name:
+                tgt: dict[str, Any] = {
+                    "id": args.target_id or f"{ag}-{pool_name}",
+                    "agent": ag,
+                    "route_mode": "pool",
+                    "provider_pool": pool_name,
+                    "model": "",
+                    "effort": eff,
+                    "enabled": args.enabled == "true",
+                }
+            else:
+                if not prov:
+                    prov = config_store._default_provider_for_agent(ag)
+                if not mod:
+                    return {"ok": False, "error": "--model is required when adding a direct target without --pool"}
+                if not getattr(args, "force", False):
+                    cat = build_unified_catalog(gdir, probe_agy=False)
+                    val = validate_endpoint_against_catalog(cat, ag, prov, mod, eff)
+                    if not val.get("ok"):
+                        return val
+                tgt = {
+                    "id": args.target_id or f"{ag}-{prov}",
+                    "agent": ag,
+                    "route_mode": "direct",
+                    "provider": prov,
+                    "model": mod,
+                    "effort": eff or "high",
+                    "enabled": args.enabled == "true",
+                }
+            idx_val = args.index if args.index >= 0 else None
+            try:
+                return config_store.add_profile_target(gdir, args.name, tgt, index=idx_val, actor="cli")
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if subcmd == "remove-target":
+            try:
+                return config_store.remove_profile_target(gdir, args.name, args.target_id, actor="cli")
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if subcmd == "reorder":
+            try:
+                ids = [x.strip() for x in args.ordered_ids_csv.split(",") if x.strip()]
+                return config_store.reorder_profile_targets(gdir, args.name, ids, actor="cli")
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
         if subcmd == "set-targets":
             if args.name not in profs:
                 profs[args.name] = {"description": args.description or args.name, "targets": []}
@@ -3218,33 +3718,107 @@ def _handle_v2_cli(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
         subcmd = getattr(args, "subcmd", None) or "list"
         cfg = config_store.load_global_config(
             gdir,
-            create_if_missing=(subcmd in {"enable", "disable", "set-order", "set-concurrency"}),
+            create_if_missing=(subcmd in {"enable", "disable", "set-order", "set-concurrency", "set", "sync-dsh", "align-dsh"}),
         )
         pool_name = getattr(args, "pool", "dsh_default")
         pools = cfg.setdefault("provider_pools", {})
-        pool = pools.setdefault(pool_name, {"auto_discover": True, "routes": []})
+        pool = pools.setdefault(pool_name, {"agent": "dsh", "display_name": pool_name, "auto_discover": False, "routes": []})
         routes = pool.setdefault("routes", [])
         if subcmd == "list":
             health = runner_engine.get_provider_health(gdir)
-            return {"ok": True, "pool": pool_name, "routes": routes, "health": health}
+            return {
+                "ok": True,
+                "pool": pool_name,
+                "routes": routes,
+                "provider_settings": cfg.get("provider_settings") or {},
+                "health": health,
+                "health_summary": runner_engine.summarize_provider_health(health),
+            }
         if subcmd == "health":
-            return {"ok": True, "health": runner_engine.get_provider_health(gdir), "active_slots": runner_engine.list_active_provider_slots(gdir)}
+            health = runner_engine.get_provider_health(gdir)
+            return {
+                "ok": True,
+                "health": health,
+                "health_summary": runner_engine.summarize_provider_health(health),
+                "active_slots": runner_engine.list_active_provider_slots(gdir),
+            }
+        if subcmd == "set":
+            try:
+                en_arg = None if not args.enabled else (args.enabled == "true")
+                conc_arg = args.concurrency if args.concurrency > 0 else None
+                res = config_store.set_provider_setting(
+                    gdir,
+                    args.provider_key,
+                    enabled=en_arg,
+                    max_concurrency=conc_arg,
+                    disabled_reason=args.reason if args.reason else None,
+                    actor="cli",
+                )
+                pkey = res["provider_key"]
+                if en_arg is not None:
+                    runner_engine.set_provider_manual_status(gdir, pkey, enabled=en_arg, reason=args.reason)
+                return res
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if subcmd == "sync-dsh":
+            return web_console._sync_dsh_pool_into_global(
+                gdir, prune_missing=(args.prune_missing == "true"), actor="cli"
+            )
+        if subcmd == "align-dsh":
+            try:
+                al = align_dsh_profiles(args.source)
+                sy = web_console._sync_dsh_pool_into_global(gdir, prune_missing=True, actor="cli")
+                return {
+                    "ok": True,
+                    "source": al["source"],
+                    "updated_profiles": al["updated_profiles"],
+                    "backups": al["backups"],
+                    "sync": sy,
+                    "dsh_drift": al["drift"],
+                }
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if subcmd == "smoke":
+            parsed_targets: list[dict[str, str]] | None = None
+            raw_targets = getattr(args, "targets", None) or []
+            if raw_targets:
+                parsed_targets = []
+                for spec in raw_targets:
+                    parts = [p.strip() for p in str(spec).split(":", 2)]
+                    if len(parts) < 2 or not parts[0] or not parts[1]:
+                        return {"ok": False, "error": f"Invalid --target {spec!r}; expected 'agent:provider[:model]'"}
+                    parsed_targets.append(
+                        {
+                            "runner": parts[0].lower(),
+                            "provider": parts[1],
+                            "model": parts[2] if len(parts) == 3 else "",
+                        }
+                    )
+            return web_console.run_smoke_targets(
+                gdir,
+                targets=parsed_targets,
+                pool_name=getattr(args, "pool", "") or "",
+            )
         if subcmd in {"enable", "disable"}:
             want_en = subcmd == "enable"
             pname = args.name.strip()
-            matched = False
+            pkey = pname if ":" in pname else f"dsh:{pname}"
+            bare_prov = pkey.split(":", 1)[1]
             for rt in routes:
-                if str(rt.get("provider") or "") == pname:
+                if str(rt.get("provider") or "") == bare_prov:
                     rt["enabled"] = want_en
                     if want_en:
                         rt.pop("disabled_reason", None)
                     elif args.reason:
                         rt["disabled_reason"] = args.reason
-                    matched = True
-            if not matched:
-                routes.append({"provider": pname, "enabled": want_en, "max_concurrency": 2, "priority": len(routes) + 1})
+            cfg.setdefault("provider_settings", {})[pkey] = {
+                **dict((cfg.get("provider_settings") or {}).get(pkey) or {"max_concurrency": 2}),
+                "enabled": want_en,
+                **({"disabled_reason": args.reason} if (not want_en and args.reason) else {}),
+            }
+            if want_en:
+                cfg["provider_settings"][pkey].pop("disabled_reason", None)
             res = config_store.save_global_config(gdir, cfg, actor="cli", reason=f"provider:{subcmd}:{pname}")
-            pkey = pname if ":" in pname else f"dsh:{pname}"
             hres = runner_engine.set_provider_manual_status(gdir, pkey, enabled=want_en, reason=getattr(args, "reason", ""))
             return {"ok": True, "provider": pname, "enabled": want_en, "health": hres, "snapshot_id": res["snapshot_id"]}
         if subcmd == "set-order":
@@ -3252,7 +3826,7 @@ def _handle_v2_cli(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
             by_name = {str(rt.get("provider") or ""): rt for rt in routes}
             new_routes: list[dict[str, Any]] = []
             for idx, pname in enumerate(wanted, start=1):
-                item = dict(by_name.pop(pname, {"provider": pname, "enabled": True, "max_concurrency": 2}))
+                item = dict(by_name.pop(pname, {"provider": pname, "model": "deepseek-v4.1-flash", "effort": "max", "enabled": True, "max_concurrency": 2}))
                 item["priority"] = idx
                 new_routes.append(item)
             offset = len(new_routes)
@@ -3266,17 +3840,24 @@ def _handle_v2_cli(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
         if subcmd == "set-concurrency":
             if int(args.max_concurrency) < 1:
                 return {"ok": False, "error": "max_concurrency must be >= 1"}
+            pname = args.name.strip()
+            pkey = pname if ":" in pname else f"dsh:{pname}"
+            bare_prov = pkey.split(":", 1)[1]
             matched = False
             for rt in routes:
-                if str(rt.get("provider") or "") == args.name.strip():
+                if str(rt.get("provider") or "") == bare_prov:
                     rt["max_concurrency"] = int(args.max_concurrency)
                     matched = True
             if not matched:
                 routes.append(
-                    {"provider": args.name.strip(), "enabled": True, "max_concurrency": int(args.max_concurrency), "priority": len(routes) + 1}
+                    {"provider": bare_prov, "model": "deepseek-v4.1-flash", "effort": "max", "enabled": True, "max_concurrency": int(args.max_concurrency), "priority": len(routes) + 1}
                 )
-            res = config_store.save_global_config(gdir, cfg, actor="cli", reason=f"provider:concurrency:{args.name}")
-            return {"ok": True, "provider": args.name.strip(), "max_concurrency": int(args.max_concurrency), "snapshot_id": res["snapshot_id"]}
+            cfg.setdefault("provider_settings", {})[pkey] = {
+                **dict((cfg.get("provider_settings") or {}).get(pkey) or {"enabled": True}),
+                "max_concurrency": int(args.max_concurrency),
+            }
+            res = config_store.save_global_config(gdir, cfg, actor="cli", reason=f"provider:concurrency:{pname}")
+            return {"ok": True, "provider": pname, "max_concurrency": int(args.max_concurrency), "snapshot_id": res["snapshot_id"]}
         if subcmd == "reset":
             cleared = runner_engine.reset_provider_health(gdir, args.provider or "")
             return {"ok": True, "cleared": cleared, "provider": args.provider or "all"}
@@ -3512,6 +4093,65 @@ def main(argv: list[str] | None = None) -> int:
     p_desk.add_argument("--wait", type=int, default=20)
     p_desk.add_argument("--json", action="store_true")
 
+    p_status = sub.add_parser("status")
+    p_status.add_argument("--repo", default="")
+    p_status.add_argument("--refresh", action="store_true")
+    p_status.add_argument("--json", action="store_true")
+
+    p_cat = sub.add_parser("catalog")
+    cat_sub = p_cat.add_subparsers(dest="subcmd")
+    c_list = cat_sub.add_parser("list")
+    c_list.add_argument("--agent", default="")
+    c_list.add_argument("--refresh", action="store_true")
+    c_list.add_argument("--json", action="store_true")
+
+    p_pool = sub.add_parser("pool")
+    pool_sub = p_pool.add_subparsers(dest="subcmd")
+    pl_list = pool_sub.add_parser("list")
+    pl_list.add_argument("--agent", default="")
+    pl_list.add_argument("--json", action="store_true")
+    pl_show = pool_sub.add_parser("show")
+    pl_show.add_argument("name")
+    pl_show.add_argument("--json", action="store_true")
+    pl_cr = pool_sub.add_parser("create")
+    pl_cr.add_argument("name")
+    pl_cr.add_argument("--agent", default="dsh", choices=config_store.VALID_AGENTS)
+    pl_cr.add_argument("--display-name", default="")
+    pl_cr.add_argument("--json", action="store_true")
+    pl_del = pool_sub.add_parser("delete")
+    pl_del.add_argument("name")
+    pl_del.add_argument("--json", action="store_true")
+    pl_add = pool_sub.add_parser("add-route")
+    pl_add.add_argument("pool")
+    pl_add.add_argument("--provider", required=True)
+    pl_add.add_argument("--model", required=True)
+    pl_add.add_argument("--effort", default="max")
+    pl_add.add_argument("--enabled", default="true", choices=("true", "false"))
+    pl_add.add_argument("--route-id", default="")
+    pl_add.add_argument("--priority", type=int, default=0)
+    pl_add.add_argument("--concurrency", type=int, default=2)
+    pl_add.add_argument("--force", action="store_true")
+    pl_add.add_argument("--json", action="store_true")
+    pl_rm = pool_sub.add_parser("remove-route")
+    pl_rm.add_argument("pool")
+    pl_rm.add_argument("route_id")
+    pl_rm.add_argument("--json", action="store_true")
+    pl_tog = pool_sub.add_parser("toggle-route")
+    pl_tog.add_argument("pool")
+    pl_tog.add_argument("route_id")
+    pl_tog.add_argument("--enabled", required=True, choices=("true", "false"))
+    pl_tog.add_argument("--json", action="store_true")
+    pl_ro = pool_sub.add_parser("reorder")
+    pl_ro.add_argument("pool")
+    pl_ro.add_argument("ordered_ids_csv")
+    pl_ro.add_argument("--json", action="store_true")
+    pl_sr = pool_sub.add_parser("set-routes")
+    pl_sr.add_argument("pool")
+    pl_sr.add_argument("--routes-json", required=True)
+    pl_sr.add_argument("--display-name", default="")
+    pl_sr.add_argument("--force", action="store_true")
+    pl_sr.add_argument("--json", action="store_true")
+
     p_mode = sub.add_parser("mode")
     mode_sub = p_mode.add_subparsers(dest="subcmd")
     m_show = mode_sub.add_parser("show")
@@ -3528,6 +4168,34 @@ def main(argv: list[str] | None = None) -> int:
     vp_show = vprof_sub.add_parser("show")
     vp_show.add_argument("name")
     vp_show.add_argument("--json", action="store_true")
+    vp_cr = vprof_sub.add_parser("create")
+    vp_cr.add_argument("name")
+    vp_cr.add_argument("--description", default="")
+    vp_cr.add_argument("--targets-json", default="")
+    vp_cr.add_argument("--json", action="store_true")
+    vp_del = vprof_sub.add_parser("delete")
+    vp_del.add_argument("name")
+    vp_del.add_argument("--json", action="store_true")
+    vp_add = vprof_sub.add_parser("add-target")
+    vp_add.add_argument("name")
+    vp_add.add_argument("--agent", required=True, choices=config_store.VALID_AGENTS)
+    vp_add.add_argument("--pool", default="")
+    vp_add.add_argument("--provider", default="")
+    vp_add.add_argument("--model", default="")
+    vp_add.add_argument("--effort", default="")
+    vp_add.add_argument("--target-id", default="")
+    vp_add.add_argument("--index", type=int, default=-1)
+    vp_add.add_argument("--enabled", default="true", choices=("true", "false"))
+    vp_add.add_argument("--force", action="store_true")
+    vp_add.add_argument("--json", action="store_true")
+    vp_rm = vprof_sub.add_parser("remove-target")
+    vp_rm.add_argument("name")
+    vp_rm.add_argument("target_id")
+    vp_rm.add_argument("--json", action="store_true")
+    vp_ro = vprof_sub.add_parser("reorder")
+    vp_ro.add_argument("name")
+    vp_ro.add_argument("ordered_ids_csv")
+    vp_ro.add_argument("--json", action="store_true")
     vp_set = vprof_sub.add_parser("set-targets")
     vp_set.add_argument("name")
     vp_set.add_argument("--targets-json", required=True)
@@ -3546,6 +4214,22 @@ def main(argv: list[str] | None = None) -> int:
     pr_list.add_argument("--json", action="store_true")
     pr_hlth = prov_sub.add_parser("health")
     pr_hlth.add_argument("--json", action="store_true")
+    pr_set = prov_sub.add_parser("set")
+    pr_set.add_argument("provider_key")
+    pr_set.add_argument("--enabled", default="", choices=("", "true", "false"))
+    pr_set.add_argument("--concurrency", type=int, default=0)
+    pr_set.add_argument("--reason", default="")
+    pr_set.add_argument("--json", action="store_true")
+    pr_sync = prov_sub.add_parser("sync-dsh")
+    pr_sync.add_argument("--prune-missing", default="true", choices=("true", "false"))
+    pr_sync.add_argument("--json", action="store_true")
+    pr_al = prov_sub.add_parser("align-dsh")
+    pr_al.add_argument("--source", required=True, choices=("desktop", "web", "headless"))
+    pr_al.add_argument("--json", action="store_true")
+    pr_smk = prov_sub.add_parser("smoke")
+    pr_smk.add_argument("--target", dest="targets", action="append", default=[])
+    pr_smk.add_argument("--pool", default="")
+    pr_smk.add_argument("--json", action="store_true")
     for act_name in ("enable", "disable"):
         pr_tog = prov_sub.add_parser(act_name)
         pr_tog.add_argument("name")
@@ -3645,7 +4329,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if cmd in {"mode", "profile", "provider", "task-route", "repo", "audit"}:
+    if cmd in {"status", "catalog", "pool", "mode", "profile", "provider", "task-route", "repo", "audit"}:
         return _emit(_handle_v2_cli(args, repo_root))
 
     if cmd == "init":
@@ -3727,7 +4411,8 @@ def main(argv: list[str] | None = None) -> int:
         _write_json_atomic(sdir / "config.json", cfg)
         return _emit({"ok": True, "runner": args.runner, "profile": prof})
     if cmd == "dsh-providers":
-        _, cfg = _load_registry_and_config(sdir)
+        cfg_file = sdir / "config.json"
+        cfg = _read_json(cfg_file, {}) if cfg_file.is_file() else {}
         dsh_prof = dict((cfg.get("runner_profiles") or {}).get("dsh", {}))
         prof_name = (args.profile or dsh_prof.get("profile") or "headless").strip()
         return _emit(

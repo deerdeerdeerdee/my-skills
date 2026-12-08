@@ -17,7 +17,9 @@ from .config_store import (
     file_lock,
     open_health_db,
     read_json,
+    resolve_effort_for_model,
     resolve_global_dir,
+    resolve_model_in_catalog,
     to_utc_iso,
     utc_now,
     write_json_atomic,
@@ -43,6 +45,35 @@ RATE_OR_TRANSIENT_RE = re.compile(
     re.IGNORECASE,
 )
 TIMEOUT_RE = re.compile(r"(?:timed?\s*out|timeout)", re.IGNORECASE)
+PROVIDER_WIDE_CONN_RE = re.compile(
+    r"(?:ECONNREFUSED|connection refused|failed to connect|actively refused|connect error|winerror 10061)",
+    re.IGNORECASE,
+)
+PROVIDER_SERVER_5XX_RE = re.compile(
+    r"(?:API error \(50[234]\)|\b50[234]\b|Service temporarily unavailable)",
+    re.IGNORECASE,
+)
+MODEL_SPECIFIC_RE = re.compile(
+    r"(?:UNKNOWN_MODEL|UNSUPPORTED_REASONING_EFFORT|has no configured model|model.*not found)",
+    re.IGNORECASE,
+)
+
+
+def endpoint_health_key(agent: str, provider: str, model: str = "") -> str:
+    base = f"{(agent or '').strip().lower()}:{(provider or '').strip()}"
+    mod = (model or "").strip()
+    return f"{base}::{mod}" if mod else base
+
+
+def is_provider_wide_error(err_text: str, *, err_kind: str = "") -> bool:
+    txt = str(err_text or "")
+    if MODEL_SPECIFIC_RE.search(txt):
+        return False
+    if PROVIDER_WIDE_CONN_RE.search(txt) or PROVIDER_SERVER_5XX_RE.search(txt):
+        return True
+    if err_kind == "balance_or_auth":
+        return True
+    return False
 
 
 def classify_provider_error(err_text: str, *, provider_key: str = "") -> str:
@@ -54,6 +85,8 @@ def classify_provider_error(err_text: str, *, provider_key: str = "") -> str:
         return "rolling_quota"
     if BALANCE_OR_AUTH_RE.search(txt):
         return "balance_or_auth"
+    if MODEL_SPECIFIC_RE.search(txt):
+        return "model_error"
     if RATE_OR_TRANSIENT_RE.search(txt):
         return "rate_or_transient"
     if TIMEOUT_RE.search(txt):
@@ -126,6 +159,9 @@ def record_provider_outcome(
             elif err_kind == "rate_or_transient":
                 status = "cooldown"
                 cd_until = to_utc_iso(ref + dt.timedelta(minutes=max(1, int(cooldown_minutes))))
+            elif err_kind == "model_error":
+                status = "cooldown"
+                cd_until = to_utc_iso(ref + dt.timedelta(minutes=max(1, int(error_cooldown_minutes))))
             elif consec >= 2:
                 status = "cooldown"
                 cd_until = to_utc_iso(ref + dt.timedelta(minutes=max(1, int(error_cooldown_minutes))))
@@ -203,17 +239,29 @@ def reset_provider_health(
     now_utc: dt.datetime | None = None,
 ) -> int:
     ref_iso = to_utc_iso(now_utc or utc_now())
+    key = (provider_key or "").strip()
     with open_health_db(global_dir) as conn:
-        if (provider_key or "").strip():
-            cur = conn.execute(
-                """
-                UPDATE provider_health
-                SET status = 'healthy', cooldown_until_utc = '', consecutive_failures = 0,
-                    last_error_kind = '', last_error = '', updated_at_utc = ?
-                WHERE provider_key = ?
-                """,
-                (ref_iso, provider_key.strip()),
-            )
+        if key:
+            if "::" in key:
+                cur = conn.execute(
+                    """
+                    UPDATE provider_health
+                    SET status = 'healthy', cooldown_until_utc = '', consecutive_failures = 0,
+                        last_error_kind = '', last_error = '', updated_at_utc = ?
+                    WHERE provider_key = ?
+                    """,
+                    (ref_iso, key),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE provider_health
+                    SET status = 'healthy', cooldown_until_utc = '', consecutive_failures = 0,
+                        last_error_kind = '', last_error = '', updated_at_utc = ?
+                    WHERE provider_key = ? OR provider_key LIKE ?
+                    """,
+                    (ref_iso, key, f"{key}::%"),
+                )
         else:
             cur = conn.execute(
                 """
@@ -225,6 +273,135 @@ def reset_provider_health(
             )
         conn.commit()
         return int(cur.rowcount)
+
+
+def record_endpoint_outcome(
+    global_dir: str | Path | None,
+    agent: str,
+    provider: str,
+    model: str = "",
+    *,
+    ok: bool,
+    error_text: str = "",
+    cooldown_minutes: int = 30,
+    error_cooldown_minutes: int = 15,
+    rolling_quota_cooldown_minutes: int = 60,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Record health outcome at either provider level (gateway/auth/5xx) or model endpoint level."""
+    ref = now_utc or utc_now()
+    ag = (agent or "").strip().lower()
+    prov = (provider or "").strip()
+    mod = (model or "").strip()
+    prov_key = f"{ag}:{prov}"
+    ep_key = endpoint_health_key(ag, prov, mod)
+
+    if ok:
+        res = record_provider_outcome(global_dir, prov_key, ok=True, now_utc=ref)
+        if ep_key != prov_key:
+            with open_health_db(global_dir) as conn:
+                has_ep = conn.execute("SELECT 1 FROM provider_health WHERE provider_key = ?", (ep_key,)).fetchone()
+            if has_ep:
+                record_provider_outcome(global_dir, ep_key, ok=True, now_utc=ref)
+        return res
+
+    err_kind = classify_provider_error(error_text, provider_key=prov_key)
+    target_key = prov_key if (ep_key == prov_key or is_provider_wide_error(error_text, err_kind=err_kind)) else ep_key
+    return record_provider_outcome(
+        global_dir,
+        target_key,
+        ok=False,
+        error_text=error_text,
+        cooldown_minutes=cooldown_minutes,
+        error_cooldown_minutes=error_cooldown_minutes,
+        rolling_quota_cooldown_minutes=rolling_quota_cooldown_minutes,
+        now_utc=ref,
+    )
+
+
+def check_endpoint_availability(
+    health_map: dict[str, dict[str, Any]],
+    agent: str,
+    provider: str,
+    model: str = "",
+) -> tuple[bool, str]:
+    prov_key = endpoint_health_key(agent, provider, "")
+    pinfo = health_map.get(prov_key) or {}
+    pstatus = str(pinfo.get("effective_status") or "healthy")
+    if pstatus in {"disabled_balance", "disabled_manual"}:
+        return False, pstatus
+    if pinfo.get("in_cooldown"):
+        return False, "in_cooldown"
+
+    mod = (model or "").strip()
+    if mod:
+        ep_key = endpoint_health_key(agent, provider, mod)
+        einfo = health_map.get(ep_key) or {}
+        estatus = str(einfo.get("effective_status") or "healthy")
+        if estatus in {"disabled_balance", "disabled_manual"}:
+            return False, f"model:{estatus}"
+        if einfo.get("in_cooldown"):
+            return False, "model:in_cooldown"
+    return True, ""
+
+
+def summarize_provider_health(health_map: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Aggregate provider-level and model-endpoint health rows for summaries and UI cards."""
+    grouped: dict[str, dict[str, Any]] = {}
+    for raw_key, item in (health_map or {}).items():
+        if "::" in raw_key:
+            base_key, mod = raw_key.split("::", 1)
+            bucket = grouped.setdefault(
+                base_key,
+                {
+                    "provider_key": base_key,
+                    "status": "healthy",
+                    "effective_status": "healthy",
+                    "in_cooldown": False,
+                    "cooldown_until_utc": "",
+                    "last_error": "",
+                    "total_calls": 0,
+                    "total_failures": 0,
+                    "endpoints": [],
+                },
+            )
+            bucket["endpoints"].append({"model": mod, **copy.deepcopy(item)})
+            bucket["total_calls"] = int(bucket.get("total_calls") or 0) + int(item.get("total_calls") or 0)
+            bucket["total_failures"] = int(bucket.get("total_failures") or 0) + int(item.get("total_failures") or 0)
+        else:
+            existing_eps = grouped.get(raw_key, {}).get("endpoints", [])
+            extra_calls = int(grouped.get(raw_key, {}).get("total_calls") or 0)
+            extra_fails = int(grouped.get(raw_key, {}).get("total_failures") or 0)
+            merged = copy.deepcopy(item)
+            merged["endpoints"] = existing_eps
+            merged["total_calls"] = int(item.get("total_calls") or 0) + extra_calls
+            merged["total_failures"] = int(item.get("total_failures") or 0) + extra_fails
+            grouped[raw_key] = merged
+
+    for base_key, bucket in grouped.items():
+        eps = sorted(bucket.get("endpoints") or [], key=lambda x: str(x.get("model") or ""))
+        bucket["endpoints"] = eps
+        base_st = str(bucket.get("effective_status") or bucket.get("status") or "healthy")
+        bad_eps = [
+            e for e in eps
+            if e.get("in_cooldown") or str(e.get("effective_status") or "healthy") in {"disabled_balance", "disabled_manual", "cooldown"}
+        ]
+        if base_st in {"disabled_balance", "disabled_manual", "cooldown"} or bucket.get("in_cooldown"):
+            bucket["rollup_status"] = "cooldown" if bucket.get("in_cooldown") else base_st
+            bucket["rollup_error"] = str(bucket.get("last_error") or "")
+        elif bad_eps:
+            bucket["rollup_status"] = "partial_cooldown"
+            notes = []
+            for e in bad_eps[:4]:
+                m = str(e.get("model") or "")
+                cd = str(e.get("cooldown_until_utc") or "")
+                msg = str(e.get("last_error") or e.get("effective_status") or "")[:90]
+                notes.append(f"{m}{' (' + cd + ')' if cd else ''}: {msg}")
+            bucket["rollup_error"] = "\n".join(notes)
+        else:
+            bucket["rollup_status"] = "healthy"
+            bucket["rollup_error"] = ""
+    return dict(sorted(grouped.items()))
 
 
 def get_task_breaker(
@@ -553,32 +730,139 @@ def provider_slot_context(
             release_provider_slot(global_dir, slot_id)
 
 
+def _lookup_provider_models(
+    agent: str,
+    provider: str,
+    *,
+    catalog: dict[str, Any] | None = None,
+    discovered_providers: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    if isinstance(catalog, dict):
+        p_meta = ((catalog.get(agent) or {}).get(provider) or {})
+        if isinstance(p_meta, dict) and isinstance(p_meta.get("models"), list):
+            return p_meta["models"]
+    if agent == "dsh" and isinstance(discovered_providers, dict):
+        p_meta = discovered_providers.get(provider) or {}
+        if isinstance(p_meta, dict) and isinstance(p_meta.get("models"), list):
+            return p_meta["models"]
+    return []
+
+
+def resolve_pool_candidates(
+    global_cfg: dict[str, Any],
+    pool_name: str = "dsh_default",
+    *,
+    target_model: str = "",
+    target_effort: str = "",
+    discovered_providers: dict[str, Any] | None = None,
+    catalog: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build ordered route candidates for any agent pool, enforcing provider_settings and catalog models/efforts."""
+    pool = (global_cfg.get("provider_pools") or {}).get(pool_name) or {}
+    agent = str(pool.get("agent") or "dsh").strip().lower()
+    prov_settings = global_cfg.get("provider_settings") or {}
+    raw_routes = [copy.deepcopy(r) for r in (pool.get("routes") or []) if isinstance(r, dict) and r.get("provider")]
+    raw_routes.sort(key=lambda r: (int(r.get("priority", 99)), str(r.get("id") or r.get("provider") or "")))
+
+    out: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    seen_providers: set[str] = set()
+
+    for rt in raw_routes:
+        prov = str(rt["provider"]).strip()
+        seen_providers.add(prov)
+        pkey = f"{agent}:{prov}"
+        ps = prov_settings.get(pkey) if isinstance(prov_settings.get(pkey), dict) else {}
+        prov_enabled = bool(ps.get("enabled", True))
+        route_enabled = bool(rt.get("enabled", True))
+        max_conc = max(1, int(ps.get("max_concurrency") or rt.get("max_concurrency") or 2))
+
+        models_meta = _lookup_provider_models(agent, prov, catalog=catalog, discovered_providers=discovered_providers)
+        explicit_model = str(rt.get("model") or "").strip()
+        resolved_model = (
+            explicit_model
+            or resolve_model_in_catalog(target_model, models_meta, provider_name=prov, prefer_direct=True)
+        )
+        m_meta = next((m for m in models_meta if isinstance(m, dict) and m.get("id") == resolved_model), None)
+        eff_req = (target_effort or "").strip() or str(rt.get("effort") or "max").strip()
+        resolved_effort = resolve_effort_for_model(
+            eff_req,
+            str(rt.get("effort") or "high").strip() or "high",
+            m_meta.get("efforts") if m_meta else None,
+        )
+
+        disabled_reason = ""
+        if not prov_enabled:
+            disabled_reason = str(ps.get("disabled_reason") or "provider_disabled")
+        elif not route_enabled:
+            disabled_reason = str(rt.get("disabled_reason") or "route_disabled")
+
+        pair = (prov, resolved_model)
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        out.append(
+            {
+                "id": str(rt.get("id") or ""),
+                "provider": prov,
+                "model": resolved_model,
+                "effort": resolved_effort,
+                "enabled": prov_enabled and route_enabled,
+                "max_concurrency": max_conc,
+                "priority": int(rt.get("priority", 99)),
+                "disabled_reason": disabled_reason,
+                "source": "configured",
+            }
+        )
+
+    if bool(pool.get("auto_discover", False)) and agent == "dsh" and isinstance(discovered_providers, dict):
+        for pname, meta in discovered_providers.items():
+            if not isinstance(meta, dict) or meta.get("is_builtin") or pname in seen_providers:
+                continue
+            pkey = f"{agent}:{pname}"
+            ps = prov_settings.get(pkey) if isinstance(prov_settings.get(pkey), dict) else {}
+            if not bool(ps.get("enabled", True)):
+                continue
+            models_meta = meta.get("models") or []
+            resolved_model = resolve_model_in_catalog(
+                target_model or "deepseek-v4.1-flash",
+                models_meta,
+                provider_name=pname,
+                prefer_direct=True,
+            )
+            m_meta = next((m for m in models_meta if isinstance(m, dict) and m.get("id") == resolved_model), None)
+            resolved_effort = resolve_effort_for_model(
+                target_effort or "max",
+                "high",
+                m_meta.get("efforts") if m_meta else None,
+            )
+            out.append(
+                {
+                    "id": "",
+                    "provider": pname,
+                    "model": resolved_model,
+                    "effort": resolved_effort,
+                    "enabled": True,
+                    "max_concurrency": max(1, int(ps.get("max_concurrency", 2))),
+                    "priority": 90,
+                    "disabled_reason": "",
+                    "source": "auto-discovered",
+                }
+            )
+    return out
+
+
 def resolve_effective_dsh_candidates(
     global_cfg: dict[str, Any],
     *,
     pool_name: str = "dsh_default",
     discovered_providers: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    pool = (global_cfg.get("provider_pools") or {}).get(pool_name) or {}
-    routes = [copy.deepcopy(r) for r in (pool.get("routes") or []) if isinstance(r, dict) and r.get("provider")]
-    routes.sort(key=lambda r: (int(r.get("priority", 99)), str(r.get("provider") or "")))
-    seen = {str(r["provider"]) for r in routes}
-
-    if bool(pool.get("auto_discover", True)) and isinstance(discovered_providers, dict):
-        for pname, meta in discovered_providers.items():
-            if not isinstance(meta, dict) or meta.get("is_builtin") or pname in seen:
-                continue
-            routes.append(
-                {
-                    "provider": pname,
-                    "enabled": True,
-                    "max_concurrency": 2,
-                    "priority": 90,
-                    "source": "auto-discovered",
-                }
-            )
-            seen.add(pname)
-    return routes
+    return resolve_pool_candidates(
+        global_cfg,
+        pool_name=pool_name,
+        discovered_providers=discovered_providers,
+    )
 
 
 def execute_profile_targets(
@@ -593,6 +877,7 @@ def execute_profile_targets(
     owner: str = "task",
     invoke_target_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     discover_providers_fn: Callable[[], dict[str, Any]] | None = None,
+    catalog: dict[str, Any] | None = None,
     concurrency_wait_seconds: float = 0.0,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -607,6 +892,7 @@ def execute_profile_targets(
     health = get_provider_health(gdir, now_utc=ref)
     cd_rate = int(global_cfg.get("cooldown_minutes_rate_limit", 30))
     cd_err = int(global_cfg.get("cooldown_minutes_error", 15))
+    prov_settings = global_cfg.get("provider_settings") or {}
     attempts: list[dict[str, Any]] = []
     discovered = discover_providers_fn() if discover_providers_fn else None
 
@@ -615,50 +901,57 @@ def execute_profile_targets(
         target_id = str(tgt.get("id") or agent)
         model = str(tgt.get("model") or "").strip()
         effort = str(tgt.get("effort") or "").strip()
+        pool_name = str(tgt.get("provider_pool") or "").strip()
+        rmode = str(tgt.get("route_mode") or ("pool" if pool_name else "direct")).strip().lower()
 
-        if agent == "dsh" and str(tgt.get("provider_pool") or "").strip():
-            pool_name = str(tgt["provider_pool"]).strip()
-            candidates = resolve_effective_dsh_candidates(
-                global_cfg, pool_name=pool_name, discovered_providers=discovered
+        if rmode == "pool" and pool_name:
+            candidate_specs = resolve_pool_candidates(
+                global_cfg,
+                pool_name=pool_name,
+                target_model=model,
+                target_effort=effort,
+                discovered_providers=discovered,
+                catalog=catalog,
+            )
+        else:
+            prov_name = str(tgt.get("provider") or ("native" if agent == "agy" else "cc-switch")).strip()
+            pkey = f"{agent}:{prov_name}"
+            ps = prov_settings.get(pkey) if isinstance(prov_settings.get(pkey), dict) else {}
+            models_meta = _lookup_provider_models(agent, prov_name, catalog=catalog, discovered_providers=discovered)
+            resolved_model = (
+                resolve_model_in_catalog(model, models_meta, provider_name=prov_name, prefer_direct=True)
+                if models_meta and model
+                else model
+            )
+            m_meta = next((m for m in models_meta if isinstance(m, dict) and m.get("id") == resolved_model), None)
+            resolved_effort = resolve_effort_for_model(
+                effort or "high",
+                "high",
+                m_meta.get("efforts") if m_meta else None,
             )
             candidate_specs = [
                 {
-                    "provider": str(c["provider"]),
-                    "enabled": bool(c.get("enabled", True)),
-                    "max_concurrency": int(c.get("max_concurrency", 2)),
-                    "model": str(c.get("model") or model),
-                    "effort": str(c.get("effort") or effort),
-                    "disabled_reason": str(c.get("disabled_reason") or ""),
-                }
-                for c in candidates
-            ]
-        else:
-            prov_name = str(tgt.get("provider") or ("native" if agent == "agy" else "cc-switch")).strip()
-            candidate_specs = [
-                {
                     "provider": prov_name,
-                    "enabled": True,
-                    "max_concurrency": int(tgt.get("max_concurrency", 4)),
-                    "model": model,
-                    "effort": effort,
-                    "disabled_reason": "",
+                    "enabled": bool(ps.get("enabled", True)),
+                    "max_concurrency": max(1, int(ps.get("max_concurrency") or tgt.get("max_concurrency", 4))),
+                    "model": resolved_model,
+                    "effort": resolved_effort,
+                    "disabled_reason": str(ps.get("disabled_reason") or "provider_disabled") if not bool(ps.get("enabled", True)) else "",
                 }
             ]
 
         for cand in candidate_specs:
             prov = cand["provider"]
             prov_key = f"{agent}:{prov}"
+            c_model = str(cand.get("model") or "").strip()
+            c_effort = str(cand.get("effort") or "").strip()
             if not cand["enabled"]:
-                attempts.append({"target_id": target_id, "provider_key": prov_key, "skipped": cand["disabled_reason"] or "disabled"})
+                attempts.append({"target_id": target_id, "provider_key": prov_key, "model": c_model, "skipped": cand["disabled_reason"] or "disabled"})
                 continue
 
-            hinfo = health.get(prov_key) or {}
-            hstatus = str(hinfo.get("effective_status") or "healthy")
-            if hstatus in {"disabled_balance", "disabled_manual"}:
-                attempts.append({"target_id": target_id, "provider_key": prov_key, "skipped": hstatus})
-                continue
-            if hinfo.get("in_cooldown"):
-                attempts.append({"target_id": target_id, "provider_key": prov_key, "skipped": "in_cooldown"})
+            avail, skip_reason = check_endpoint_availability(health, agent, prov, c_model)
+            if not avail:
+                attempts.append({"target_id": target_id, "provider_key": prov_key, "model": c_model, "skipped": skip_reason})
                 continue
 
             with provider_slot_context(
@@ -671,7 +964,7 @@ def execute_profile_targets(
                 now_utc=ref,
             ) as slot_id:
                 if slot_id is None:
-                    attempts.append({"target_id": target_id, "provider_key": prov_key, "skipped": "at_max_concurrency"})
+                    attempts.append({"target_id": target_id, "provider_key": prov_key, "model": c_model, "skipped": "at_max_concurrency"})
                     continue
 
                 spec = {
@@ -679,8 +972,8 @@ def execute_profile_targets(
                     "agent": agent,
                     "provider": prov,
                     "provider_key": prov_key,
-                    "model": cand["model"],
-                    "effort": cand["effort"],
+                    "model": c_model,
+                    "effort": c_effort,
                     "profile_cfg": tgt,
                     "prompt": prompt,
                     "repo_root": repo_root,
@@ -696,9 +989,11 @@ def execute_profile_targets(
                 except Exception as exc:
                     elapsed = round(time.monotonic() - t0, 3)
                     err_txt = str(exc)
-                    record_provider_outcome(
+                    record_endpoint_outcome(
                         gdir,
-                        prov_key,
+                        agent,
+                        prov,
+                        c_model,
                         ok=False,
                         error_text=err_txt,
                         cooldown_minutes=cd_rate,
@@ -706,14 +1001,14 @@ def execute_profile_targets(
                         now_utc=ref,
                     )
                     attempts.append(
-                        {"target_id": target_id, "provider_key": prov_key, "ok": False, "elapsed_sec": elapsed, "error": err_txt[:300]}
+                        {"target_id": target_id, "provider_key": prov_key, "model": c_model, "effort": c_effort, "ok": False, "elapsed_sec": elapsed, "error": err_txt[:300]}
                     )
                     health = get_provider_health(gdir, now_utc=ref)
                     continue
 
                 elapsed = round(time.monotonic() - t0, 3)
                 if res.get("ok"):
-                    record_provider_outcome(gdir, prov_key, ok=True, now_utc=ref)
+                    record_endpoint_outcome(gdir, agent, prov, c_model, ok=True, now_utc=ref)
                     return {
                         "ok": True,
                         "profile_used": profile_name,
@@ -721,8 +1016,8 @@ def execute_profile_targets(
                         "agent_used": agent,
                         "provider_used": str(res.get("provider_used") or prov),
                         "provider_key": prov_key,
-                        "model_used": str(res.get("model_used") or cand["model"]),
-                        "effort_used": str(res.get("effort_used") or cand["effort"]),
+                        "model_used": str(res.get("model_used") or c_model),
+                        "effort_used": str(res.get("effort_used") or c_effort),
                         "elapsed_sec": elapsed,
                         "session_id": str(res.get("session_id") or ""),
                         "resume_hint": str(res.get("resume_hint") or ""),
@@ -733,9 +1028,11 @@ def execute_profile_targets(
                     }
 
                 err_txt = str(res.get("error") or res.get("stderr") or f"{prov_key} failed")[:400]
-                record_provider_outcome(
+                record_endpoint_outcome(
                     gdir,
-                    prov_key,
+                    agent,
+                    prov,
+                    c_model,
                     ok=False,
                     error_text=err_txt,
                     cooldown_minutes=cd_rate,
@@ -743,7 +1040,7 @@ def execute_profile_targets(
                     now_utc=ref,
                 )
                 attempts.append(
-                    {"target_id": target_id, "provider_key": prov_key, "ok": False, "elapsed_sec": elapsed, "error": err_txt[:300]}
+                    {"target_id": target_id, "provider_key": prov_key, "model": c_model, "effort": c_effort, "ok": False, "elapsed_sec": elapsed, "error": err_txt[:300]}
                 )
                 health = get_provider_health(gdir, now_utc=ref)
 

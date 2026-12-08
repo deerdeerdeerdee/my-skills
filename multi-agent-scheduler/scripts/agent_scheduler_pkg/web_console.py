@@ -5,6 +5,7 @@ import copy
 from functools import partial
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
 from pathlib import Path
 import secrets
@@ -16,15 +17,23 @@ from urllib.parse import parse_qs, urlparse
 import webbrowser
 
 from .config_store import (
-    load_global_config,
+    create_pool,
+    create_profile,
+    delete_pool,
+    delete_profile,
     list_config_snapshots,
+    load_global_config,
     normalize_agy_model_name,
     register_repo,
+    resolve_effort_for_model,
     resolve_global_dir,
+    resolve_model_in_catalog,
     rollback_global_config,
     save_global_config,
     set_canary_task,
     set_global_mode,
+    set_pool_routes,
+    set_provider_setting,
     set_task_route,
     unregister_repo,
 )
@@ -39,12 +48,14 @@ from .repo_adapter import (
     trigger_repo_task,
 )
 from .runner_engine import (
+    endpoint_health_key,
     get_provider_health,
     list_active_provider_slots,
-    record_provider_outcome,
+    record_endpoint_outcome,
     reset_provider_health,
     reset_task_breaker,
     set_provider_manual_status,
+    summarize_provider_health,
 )
 
 DEFAULT_PORT = 8787
@@ -114,39 +125,89 @@ CHEAP_SMOKE_MODELS: dict[str, str] = {
 }
 
 
-def _pick_cheap_smoke_model(runner: str, provider: str, global_cfg: dict[str, Any]) -> str:
+def _pick_cheap_smoke_model(
+    runner: str,
+    provider: str,
+    global_cfg: dict[str, Any],
+    *,
+    explicit_model: str = "",
+    dsh_discovered: dict[str, Any] | None = None,
+) -> tuple[str, list[str] | bool | None]:
+    clean = (explicit_model or "").strip()
     key = (runner or "").strip().lower()
-    if key == "agy":
-        return "gemini-4-hydrogen"
-    if key == "claude":
-        return "haiku"
     if key == "dsh":
-        return "deepseek-flash" if provider == "deepseek-official" else "deepseek-v4.1-flash"
-    return CHEAP_SMOKE_MODELS.get(key) or _configured_model(global_cfg, key, "")
+        pmeta = (dsh_discovered or {}).get(provider) if isinstance(dsh_discovered, dict) else {}
+        models_meta = list((pmeta or {}).get("models") or [])
+        if clean:
+            m_obj = next((m for m in models_meta if isinstance(m, dict) and m.get("id") == clean), None)
+            return clean, (m_obj.get("efforts") if isinstance(m_obj, dict) else None)
+        if provider == "deepseek-official":
+            return "deepseek-flash", ["off", "low", "high", "max"]
+        if models_meta:
+            best_id = resolve_model_in_catalog("deepseek-v4.1-flash", models_meta, provider_name=provider, prefer_direct=True)
+            m_obj = next((m for m in models_meta if isinstance(m, dict) and m.get("id") == best_id), None)
+            if m_obj is None:
+                best_id = str(models_meta[0].get("id") or "deepseek-v4.1-flash")
+                m_obj = models_meta[0]
+            return best_id, m_obj.get("efforts")
+        return "deepseek-v4.1-flash", None
+
+    if clean:
+        return clean, None
+    if key == "agy":
+        return "gemini-4-hydrogen", ["low", "medium", "high", "xhigh", "max"]
+    if key == "claude":
+        return "haiku", ["off", "low", "medium", "high", "max"]
+    return (CHEAP_SMOKE_MODELS.get(key) or _configured_model(global_cfg, key, "")), None
 
 
-def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any]) -> dict[str, Any]:
+def _default_smoke_probe(
+    runner: str,
+    provider: str,
+    global_cfg: dict[str, Any],
+    *,
+    model: str = "",
+    effort: str = "low",
+    dsh_home: Path | None = None,
+    dsh_discovered: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     import tempfile
     import scheduler_ctl
 
     t0 = time.monotonic()
     binary = scheduler_ctl.resolve_runner_binary(runner)
     if not binary:
-        return {"ok": False, "runner": runner, "provider": provider, "model": "", "elapsed_sec": 0.0, "error": f"binary not found: {runner}"}
+        return {"ok": False, "runner": runner, "provider": provider, "model": model, "elapsed_sec": 0.0, "error": f"binary not found: {runner}"}
 
     prompt = "Reply with the exact single word: OK"
+    dsh_disc = dsh_discovered
+    if runner == "dsh" and dsh_disc is None:
+        try:
+            dsh_disc = scheduler_ctl.discover_dsh_providers(dsh_home=dsh_home)
+        except Exception:
+            dsh_disc = {}
+
+    chosen_model, eff_meta = _pick_cheap_smoke_model(
+        runner,
+        provider,
+        global_cfg,
+        explicit_model=model,
+        dsh_discovered=dsh_disc,
+    )
+    resolved_eff = resolve_effort_for_model(effort or "low", "high", eff_meta) or "low"
+
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         try:
             if runner == "dsh" and provider:
-                dsh_model = _pick_cheap_smoke_model("dsh", provider, global_cfg)
-                prof = {"profile": "headless", "default_model": dsh_model, "default_effort": "low"}
-                overlay, _ = scheduler_ctl._build_dsh_overlay_patch(
+                prof = {"profile": "headless", "default_model": chosen_model, "default_effort": resolved_eff}
+                overlay, eff_used = scheduler_ctl._build_dsh_overlay_patch(
                     tmp_dir,
                     profile="headless",
                     provider=provider,
-                    model=dsh_model,
-                    reasoning_effort="low",
+                    model=chosen_model,
+                    reasoning_effort=resolved_eff,
+                    dsh_home=dsh_home,
                 )
                 cmd, stdin_text, hint = scheduler_ctl.build_runner_invocation(
                     "dsh", binary, prompt, tmp_dir, 35, profile_cfg=prof, overlay_path=overlay
@@ -157,15 +218,15 @@ def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any])
                     "ok": bool(parsed.get("ok")),
                     "runner": "dsh",
                     "provider": provider,
-                    "model": dsh_model,
+                    "model": chosen_model,
+                    "effort": eff_used or resolved_eff,
                     "elapsed_sec": round(time.monotonic() - t0, 2),
                     "error": str(parsed.get("error") or ""),
                 }
 
             if runner == "agy":
-                raw_mod = _pick_cheap_smoke_model("agy", provider, global_cfg)
-                norm_mod = normalize_agy_model_name(raw_mod, "low")
-                prof = {"mode": "accept-edits", "model": norm_mod, "effort": "low", "skip_permissions": True}
+                norm_mod = normalize_agy_model_name(chosen_model, resolved_eff)
+                prof = {"mode": "accept-edits", "model": norm_mod, "effort": resolved_eff, "skip_permissions": True}
                 cmd, stdin_text, hint = scheduler_ctl.build_runner_invocation(
                     "agy", binary, prompt, tmp_dir, 45, profile_cfg=prof
                 )
@@ -176,15 +237,15 @@ def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any])
                     "runner": "agy",
                     "provider": provider or "native",
                     "model": norm_mod,
+                    "effort": resolved_eff,
                     "elapsed_sec": round(time.monotonic() - t0, 2),
                     "error": str(parsed.get("error") or ""),
                 }
 
             if runner == "claude":
-                c_mod = _pick_cheap_smoke_model("claude", provider, global_cfg)
                 prof = {
-                    "model": c_mod,
-                    "effort": "low",
+                    "model": chosen_model,
+                    "effort": resolved_eff,
                     "permission_mode": "bypassPermissions",
                     "allowed_tools": "Read",
                 }
@@ -197,7 +258,8 @@ def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any])
                     "ok": bool(parsed.get("ok")),
                     "runner": "claude",
                     "provider": provider or "cc-switch",
-                    "model": c_mod,
+                    "model": chosen_model,
+                    "effort": resolved_eff,
                     "elapsed_sec": round(time.monotonic() - t0, 2),
                     "error": str(parsed.get("error") or ""),
                 }
@@ -206,7 +268,8 @@ def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any])
                 "ok": False,
                 "runner": runner,
                 "provider": provider or "default",
-                "model": _pick_cheap_smoke_model(runner, provider, global_cfg),
+                "model": chosen_model,
+                "effort": resolved_eff,
                 "elapsed_sec": round(time.monotonic() - t0, 2),
                 "error": str(exc)[:300],
             }
@@ -216,10 +279,145 @@ def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any])
             "ok": bool(res.get("ok")),
             "runner": runner,
             "provider": provider or "default",
-            "model": str(res.get("model") or ""),
+            "model": str(res.get("model") or chosen_model),
+            "effort": str(res.get("effort") or resolved_eff),
             "elapsed_sec": round(time.monotonic() - t0, 2),
             "error": str(res.get("error") or ""),
         }
+
+
+def _invoke_smoke_fn(
+    fn: Callable[..., dict[str, Any]],
+    runner: str,
+    provider: str,
+    cfg: dict[str, Any],
+    *,
+    model: str = "",
+    effort: str = "low",
+    dsh_home: Path | None = None,
+    dsh_discovered: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    for k, val in (
+        ("model", model),
+        ("effort", effort),
+        ("dsh_home", dsh_home),
+        ("dsh_discovered", dsh_discovered),
+    ):
+        if accepts_kw or k in params:
+            kwargs[k] = val
+    return fn(runner, provider, cfg, **kwargs)
+
+
+def run_smoke_targets(
+    global_dir: Path | str | None,
+    *,
+    targets: list[dict[str, Any]] | None = None,
+    pool_name: str = "",
+    smoke_fn: Callable[..., dict[str, Any]] | None = None,
+    discover_dsh_fn: Callable[[], dict[str, Any]] | None = None,
+    dsh_home: Path | None = None,
+) -> dict[str, Any]:
+    """Run deduplicated smoke tests over explicit endpoints or enabled pool routes and record dual-level health."""
+    import scheduler_ctl
+
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=False)
+    cd_rate = int(cfg.get("cooldown_minutes_rate_limit", 30))
+    cd_err = int(cfg.get("cooldown_minutes_error", 15))
+    ps_map = cfg.get("provider_settings") or {}
+    probe_fn = smoke_fn or _default_smoke_probe
+
+    try:
+        dsh_disc = discover_dsh_fn() if discover_dsh_fn is not None else scheduler_ctl.discover_dsh_providers(dsh_home=dsh_home)
+    except Exception:
+        dsh_disc = {}
+
+    probe_list: list[tuple[str, str, str, str]] = []
+    seen_ep: set[tuple[str, str, str]] = set()
+
+    def _enqueue(runner: str, prov: str, mod: str, eff: str) -> None:
+        r_clean = (runner or "").strip().lower()
+        p_clean = (prov or "").strip()
+        m_clean = (mod or "").strip()
+        if not r_clean:
+            return
+        ep = (r_clean, p_clean, m_clean)
+        if ep in seen_ep:
+            return
+        seen_ep.add(ep)
+        probe_list.append((r_clean, p_clean, m_clean, (eff or "low").strip().lower()))
+
+    if isinstance(targets, list) and targets:
+        for item in targets:
+            if isinstance(item, dict):
+                _enqueue(
+                    str(item.get("runner") or item.get("agent") or ""),
+                    str(item.get("provider") or ""),
+                    str(item.get("model") or ""),
+                    str(item.get("effort") or "low"),
+                )
+            elif isinstance(item, str) and ":" in item:
+                parts = [p.strip() for p in item.split(":", 2)]
+                if len(parts) >= 2 and parts[0] and parts[1]:
+                    _enqueue(parts[0], parts[1], parts[2] if len(parts) == 3 else "", "low")
+    else:
+        pools = cfg.get("provider_pools") or {}
+        if pool_name:
+            target_pools = {pool_name: pools[pool_name]} if pool_name in pools else {}
+        else:
+            target_pools = pools
+        for pcfg in target_pools.values():
+            if not isinstance(pcfg, dict):
+                continue
+            p_agent = str(pcfg.get("agent") or "dsh").strip().lower()
+            for rt in pcfg.get("routes") or []:
+                if not isinstance(rt, dict) or not rt.get("enabled", True):
+                    continue
+                prov = str(rt.get("provider") or "").strip()
+                if not prov:
+                    continue
+                ps = ps_map.get(f"{p_agent}:{prov}") or {}
+                if not bool(ps.get("enabled", True)):
+                    continue
+                _enqueue(p_agent, prov, str(rt.get("model") or ""), "low")
+        if not pool_name:
+            for rn, def_prov, def_mod in (("agy", "native", "gemini-4-hydrogen"), ("claude", "cc-switch", "haiku")):
+                ps = ps_map.get(f"{rn}:{def_prov}") or {}
+                if bool(ps.get("enabled", True)):
+                    _enqueue(rn, def_prov, def_mod, "low")
+
+    results: list[dict[str, Any]] = []
+    for runner_name, prov, mod, eff in probe_list:
+        sr = _invoke_smoke_fn(
+            probe_fn,
+            runner_name,
+            prov,
+            cfg,
+            model=mod,
+            effort=eff,
+            dsh_home=dsh_home,
+            dsh_discovered=dsh_disc,
+        )
+        used_model = str(sr.get("model") or mod or "").strip()
+        pkey = f"{runner_name}:{prov}" if prov else runner_name
+        ep_key = endpoint_health_key(runner_name, prov, used_model) if prov else pkey
+        record_endpoint_outcome(
+            gdir,
+            runner_name,
+            prov,
+            used_model,
+            ok=bool(sr.get("ok")),
+            error_text=str(sr.get("error") or ""),
+            cooldown_minutes=cd_rate,
+            error_cooldown_minutes=cd_err,
+        )
+        results.append({**sr, "provider_key": pkey, "endpoint_key": ep_key, "model": used_model})
+
+    return {"ok": True, "results": results, "all_ok": all(r.get("ok") for r in results)}
 
 
 def _sync_dsh_pool_into_global(
@@ -234,42 +432,53 @@ def _sync_dsh_pool_into_global(
     discovered = scheduler_ctl.discover_dsh_providers(dsh_home=dsh_home)
     disc_non_builtin = {k: v for k, v in discovered.items() if isinstance(v, dict) and not v.get("is_builtin")}
     cfg = load_global_config(global_dir, create_if_missing=True)
-    pool = cfg.setdefault("provider_pools", {}).setdefault("dsh_default", {"auto_discover": True, "routes": []})
-    old_routes = list(pool.get("routes") or [])
+    ps_map = cfg.setdefault("provider_settings", {})
 
-    new_routes: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    removed: list[str] = []
-    for rt in old_routes:
-        if not isinstance(rt, dict):
-            continue
-        pname = str(rt.get("provider") or "").strip()
-        if not pname or pname in seen:
-            continue
-        if pname == "deepseek-official" or pname in disc_non_builtin or not prune_missing:
-            new_routes.append(copy.deepcopy(rt))
-            seen.add(pname)
-        else:
-            removed.append(pname)
+    added_providers: list[str] = []
+    missing_providers: list[str] = []
 
-    added: list[str] = []
     for pname in sorted(disc_non_builtin):
-        if pname not in seen:
-            new_routes.append({"provider": pname, "enabled": True, "max_concurrency": 2, "priority": len(new_routes) + 1})
-            seen.add(pname)
-            added.append(pname)
+        pkey = f"dsh:{pname}"
+        if pkey not in ps_map:
+            ps_map[pkey] = {"enabled": True, "max_concurrency": 2}
+            added_providers.append(pname)
 
-    for idx, rt in enumerate(new_routes, 1):
-        if int(rt.get("priority", 0)) != 99:
-            rt["priority"] = idx
+    for pkey in list(ps_map.keys()):
+        if not pkey.startswith("dsh:"):
+            continue
+        pname = pkey.split(":", 1)[1]
+        if pname == "deepseek-official":
+            continue
+        if pname not in disc_non_builtin:
+            missing_providers.append(pname)
+            if prune_missing:
+                ps_map.pop(pkey, None)
 
-    pool["routes"] = new_routes
+    stale_routes: list[dict[str, str]] = []
+    for pool_name, pcfg in (cfg.get("provider_pools") or {}).items():
+        if not isinstance(pcfg, dict) or str(pcfg.get("agent") or "dsh") != "dsh":
+            continue
+        for rt in pcfg.get("routes") or []:
+            if not isinstance(rt, dict):
+                continue
+            pname = str(rt.get("provider") or "").strip()
+            mod = str(rt.get("model") or "").strip()
+            if pname not in discovered:
+                stale_routes.append({"pool": pool_name, "provider": pname, "model": mod, "reason": "missing_provider"})
+            else:
+                m_ids = {str(m.get("id") or "") for m in (discovered[pname].get("models") or []) if isinstance(m, dict)}
+                if mod and m_ids and mod not in m_ids:
+                    stale_routes.append({"pool": pool_name, "provider": pname, "model": mod, "reason": "missing_model"})
+
     save_res = save_global_config(global_dir, cfg, actor=actor, reason="provider:sync_dsh")
     drift = scheduler_ctl.inspect_dsh_profile_drift(dsh_home=dsh_home)
     return {
         "ok": True,
-        "added": added,
-        "removed": removed,
+        "added": added_providers,
+        "added_providers": added_providers,
+        "removed": missing_providers if prune_missing else [],
+        "missing_providers": missing_providers,
+        "stale_routes": stale_routes,
         "snapshot_id": save_res["snapshot_id"],
         "dsh_drift": drift,
     }
@@ -355,15 +564,27 @@ class ConsoleContext:
             dsh_drift = scheduler_ctl.inspect_dsh_profile_drift(dsh_home=self.dsh_home)
         except Exception:
             dsh_drift = {"profiles_found": [], "in_sync": True, "drifted_providers": [], "missing_in": {}}
+        avail = self.get_available_models(dsh_disc, force_refresh=False)
+        health = get_provider_health(self.global_dir)
+        health_summary = summarize_provider_health(health)
+        catalog = scheduler_ctl.build_unified_catalog(
+            self.global_dir,
+            dsh_home=self.dsh_home,
+            dsh_discovered=dsh_disc,
+            available_models=avail,
+            probe_agy=False,
+        )
         return {
             "ok": True,
             "global_dir": str(self.global_dir),
             "global_config": cfg,
-            "provider_health": get_provider_health(self.global_dir),
+            "provider_health": health,
+            "provider_health_summary": health_summary,
             "active_slots": list_active_provider_slots(self.global_dir),
             "dsh_discovered": dsh_disc,
             "dsh_drift": dsh_drift,
-            "available_models": self.get_available_models(dsh_disc, force_refresh=False),
+            "available_models": avail,
+            "catalog": catalog,
             "repos": repos,
             "selected_repo": chosen_slug,
             "repo_snapshot": repo_snap,
@@ -572,6 +793,18 @@ def _make_handler(ctx: ConsoleContext):
                         res = trigger_repo_task(meta, tid, dry_run=dry, force_profile=fprof, global_dir=gdir)
                     return (200 if res.get("ok") else 400), res
 
+            if path == "/api/profile/create":
+                return 200, create_profile(
+                    gdir,
+                    str(body.get("name") or ""),
+                    description=str(body.get("description") or ""),
+                    targets=body.get("targets") if isinstance(body.get("targets"), list) else None,
+                    actor="web-ui",
+                )
+
+            if path == "/api/profile/delete":
+                return 200, delete_profile(gdir, str(body.get("name") or ""), actor="web-ui")
+
             if path == "/api/profile/save":
                 cfg = load_global_config(gdir, create_if_missing=True)
                 pname = str(body.get("name") or "").strip()
@@ -589,6 +822,88 @@ def _make_handler(ctx: ConsoleContext):
                 res = save_global_config(gdir, cfg, actor="web-ui", reason=f"profile:save:{pname}")
                 return 200, {"ok": True, "name": pname, "snapshot_id": res["snapshot_id"]}
 
+            if path == "/api/pool/create":
+                return 200, create_pool(
+                    gdir,
+                    str(body.get("name") or ""),
+                    agent=str(body.get("agent") or "dsh"),
+                    display_name=str(body.get("display_name") or ""),
+                    routes=body.get("routes") if isinstance(body.get("routes"), list) else None,
+                    actor="web-ui",
+                )
+
+            if path == "/api/pool/save":
+                pname = str(body.get("name") or body.get("pool") or "").strip()
+                if not pname:
+                    return 400, {"ok": False, "error": "Pool name is required"}
+                routes = body.get("routes")
+                if not isinstance(routes, list):
+                    return 400, {"ok": False, "error": "routes must be a list"}
+                return 200, set_pool_routes(
+                    gdir,
+                    pname,
+                    routes,
+                    display_name=str(body.get("display_name") or ""),
+                    agent=str(body.get("agent") or ""),
+                    actor="web-ui",
+                )
+
+            if path == "/api/pool/delete":
+                return 200, delete_pool(gdir, str(body.get("name") or body.get("pool") or ""), actor="web-ui")
+
+            if path == "/api/provider/settings":
+                batch = body.get("settings")
+                last_snap = ""
+                updated: list[str] = []
+                if isinstance(batch, dict):
+                    for pkey, sval in batch.items():
+                        if not isinstance(sval, dict):
+                            continue
+                        en_v = sval["enabled"] if "enabled" in sval else None
+                        mc_v = int(sval["max_concurrency"]) if "max_concurrency" in sval else None
+                        rsn = str(sval.get("disabled_reason") or "")
+                        sres = set_provider_setting(
+                            gdir,
+                            str(pkey),
+                            enabled=en_v,
+                            max_concurrency=mc_v,
+                            disabled_reason=rsn if en_v is False else None,
+                            actor="web-ui",
+                        )
+                        last_snap = sres["snapshot_id"]
+                        full_key = sres["provider_key"]
+                        updated.append(full_key)
+                        if en_v is not None:
+                            cur_h = get_provider_health(gdir).get(full_key) or {}
+                            if en_v and cur_h.get("status") in {"disabled_manual", "disabled_balance"}:
+                                set_provider_manual_status(gdir, full_key, enabled=True)
+                            elif (not en_v) and cur_h.get("status") != "disabled_balance":
+                                set_provider_manual_status(gdir, full_key, enabled=False, reason=rsn or "manual")
+                elif body.get("provider_key"):
+                    en_v = body["enabled"] if "enabled" in body else None
+                    mc_v = int(body["max_concurrency"]) if "max_concurrency" in body else None
+                    rsn = str(body.get("disabled_reason") or body.get("reason") or "")
+                    sres = set_provider_setting(
+                        gdir,
+                        str(body["provider_key"]),
+                        enabled=en_v,
+                        max_concurrency=mc_v,
+                        disabled_reason=rsn if en_v is False else None,
+                        actor="web-ui",
+                    )
+                    last_snap = sres["snapshot_id"]
+                    full_key = sres["provider_key"]
+                    updated.append(full_key)
+                    if en_v is not None:
+                        cur_h = get_provider_health(gdir).get(full_key) or {}
+                        if en_v and cur_h.get("status") in {"disabled_manual", "disabled_balance"}:
+                            set_provider_manual_status(gdir, full_key, enabled=True)
+                        elif (not en_v) and cur_h.get("status") != "disabled_balance":
+                            set_provider_manual_status(gdir, full_key, enabled=False, reason=rsn or "manual")
+                else:
+                    return 400, {"ok": False, "error": "settings object or provider_key is required"}
+                return 200, {"ok": True, "updated": updated, "snapshot_id": last_snap}
+
             if path == "/api/provider/update":
                 cfg = load_global_config(gdir, create_if_missing=True)
                 if body.get("reset_all_health"):
@@ -598,21 +913,24 @@ def _make_handler(ctx: ConsoleContext):
                 routes = body.get("routes")
                 snap_id = ""
                 if isinstance(routes, list):
-                    cfg.setdefault("provider_pools", {}).setdefault(pool_name, {"auto_discover": True, "routes": []})[
-                        "routes"
-                    ] = copy.deepcopy(routes)
-                    res = save_global_config(gdir, cfg, actor="web-ui", reason=f"provider:pool:{pool_name}")
-                    snap_id = res["snapshot_id"]
+                    pobj = cfg.setdefault("provider_pools", {}).setdefault(
+                        pool_name, {"agent": "dsh", "display_name": pool_name, "auto_discover": False, "routes": []}
+                    )
+                    pobj["routes"] = copy.deepcopy(routes)
+                    p_agent = str(pobj.get("agent") or "dsh")
+                    ps_map = cfg.setdefault("provider_settings", {})
                     for rt in routes:
                         pname = str(rt.get("provider") or "")
                         if pname:
-                            pkey = pname if ":" in pname else f"dsh:{pname}"
-                            cur_h = get_provider_health(gdir).get(pkey) or {}
-                            want_en = bool(rt.get("enabled", True))
-                            if want_en and cur_h.get("status") in {"disabled_manual", "disabled_balance"}:
-                                set_provider_manual_status(gdir, pkey, enabled=True)
-                            elif not want_en and cur_h.get("status") != "disabled_balance":
-                                set_provider_manual_status(gdir, pkey, enabled=False, reason=str(rt.get("disabled_reason") or "manual"))
+                            pkey = pname if ":" in pname else f"{p_agent}:{pname}"
+                            cur_ps = dict(ps_map.get(pkey) or {})
+                            if "max_concurrency" in rt:
+                                cur_ps["max_concurrency"] = max(1, int(rt.get("max_concurrency", 2)))
+                            if "enabled" in rt:
+                                cur_ps["enabled"] = bool(rt["enabled"])
+                            ps_map[pkey] = cur_ps
+                    res = save_global_config(gdir, cfg, actor="web-ui", reason=f"provider:pool:{pool_name}")
+                    snap_id = res["snapshot_id"]
                 if body.get("manual_provider_key"):
                     set_provider_manual_status(
                         gdir,
@@ -655,37 +973,17 @@ def _make_handler(ctx: ConsoleContext):
                 }
 
             if path == "/api/provider/smoke":
-                cfg = load_global_config(gdir, create_if_missing=False)
-                cd_rate = int(cfg.get("cooldown_minutes_rate_limit", 30))
-                cd_err = int(cfg.get("cooldown_minutes_error", 15))
-                targets = body.get("targets")
-                probe_list: list[tuple[str, str]] = []
-                if isinstance(targets, list) and targets:
-                    for item in targets:
-                        if isinstance(item, dict):
-                            probe_list.append((str(item.get("runner") or ""), str(item.get("provider") or "")))
-                else:
-                    pool_routes = ((cfg.get("provider_pools") or {}).get("dsh_default") or {}).get("routes") or []
-                    for rt in pool_routes:
-                        if rt.get("enabled", True):
-                            probe_list.append(("dsh", str(rt["provider"])))
-                    for runner_name in ("agy", "claude"):
-                        probe_list.append((runner_name, "native" if runner_name == "agy" else "cc-switch"))
-
-                results: list[dict[str, Any]] = []
-                for runner_name, prov in probe_list:
-                    sr = ctx.smoke_fn(runner_name, prov, cfg)
-                    pkey = f"{runner_name}:{prov}" if prov else runner_name
-                    record_provider_outcome(
-                        gdir,
-                        pkey,
-                        ok=bool(sr.get("ok")),
-                        error_text=str(sr.get("error") or ""),
-                        cooldown_minutes=cd_rate,
-                        error_cooldown_minutes=cd_err,
-                    )
-                    results.append({**sr, "provider_key": pkey})
-                return 200, {"ok": True, "results": results, "all_ok": all(r.get("ok") for r in results)}
+                targets = body.get("targets") if isinstance(body.get("targets"), list) else None
+                pool_filter = str(body.get("pool") or "").strip()
+                res = run_smoke_targets(
+                    gdir,
+                    targets=targets,
+                    pool_name=pool_filter,
+                    smoke_fn=ctx.smoke_fn,
+                    discover_dsh_fn=ctx.discover_dsh_fn,
+                    dsh_home=ctx.dsh_home,
+                )
+                return 200, res
 
             if path == "/api/audit/spot":
                 res = record_l3_spot_audit(

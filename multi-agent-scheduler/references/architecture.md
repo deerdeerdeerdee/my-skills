@@ -68,17 +68,25 @@ Every prompt runs with an injected UTC + operator-TZ header instructing the head
   - Resolves `ego.exe` from `EGO_LITE_EXE`, standard `C:/Program Files/Citro Labs/ego lite/Application/ego.exe`, `%LOCALAPPDATA%/Programs/ego lite/ego.exe`, `/Applications/ego lite.app/Contents/MacOS/ego`, or `PATH`.
   - Runs multi-step browser automation via fresh UTF-8 `.mjs` files (`--session <id> --timeout-ms 120000 -e "(await import('file:///...')).default"`) and calls `await task.handOff()` + `NEEDS_HUMAN_INPUT:` immediately on login/QR/2FA/CAPTCHA screens without bypassing.
 
-## 8. v2 Global Config, Quality Gate & Local Web Console
+## 8. v2.2 Global Config (Schema v3), Quality Gate & Local Web Console
 
 - **Global directory (`~/.agent-scheduler/` or `$AGENT_SCHEDULER_HOME`)**:
-  - `global.json`: `mode` (`single_primary` default -> `canary_split` -> `full_tiered_split`), `single_primary_profile` (`all-agy`), `default_escalation_profile` (`escalation-pro`), ordered multi-target `profiles`, `provider_pools` (including per-provider `max_concurrency`), `repos` (`standard` or `pengbridge`), `canary_tasks`, and `task_routes`.
+  - `global.json` (`schema_version: 3`):
+    - `mode` (`single_primary` default -> `canary_split` -> `full_tiered_split`), `single_primary_profile` (`all-agy`), and `default_escalation_profile` (`escalation-pro`).
+    - `provider_settings`: global master `enabled` switches and `max_concurrency` limits keyed by `<agent>:<provider>` (for example `dsh:magpie`, `agy:native`, `claude:cc-switch`); newly discovered `dsh` providers register here automatically without scrambling curated pools.
+    - `provider_pools`: named pools scoped by `agent` (such as `dsh_default` or custom user pools), each holding ordered explicit `(provider, model, effort, enabled, priority, max_concurrency)` route steps.
+    - `profiles`: ordered `targets[]` mixing `route_mode: "direct"` (`agent`, `provider`, `model`, `effort`) and `route_mode: "pool"` (`agent`, `pool`, optional overriding `effort`; empty `effort` follows each pool route's configured effort, clamped to model-supported levels).
+    - `repos` (`standard` or `pengbridge`), `canary_tasks`, and `task_routes`.
   - `snapshots/`: automatic pre-save snapshots (max `30`) enabling one-command `audit rollback`.
   - `locks/provider-slots.json`: cross-process TTL concurrency slots preventing parallel sweeps from saturating one proxy.
-  - `provider-health.db` (SQLite WAL): `provider_health` (`disabled_balance` on 403/auth vs `cooldown` on 503/429), `task_circuit_breakers`, `config_audit`, `audit_runs`, and `l3_spot_audits`.
+  - `provider-health.db` (SQLite WAL): dual-level `provider_health` (`agent:provider` for gateway-wide `401`/`403`/`502`/`503`/`504`/`ECONNREFUSED` failures; `agent:provider::model` for model-specific errors like `UNKNOWN_MODEL` so sibling models on the same provider stay healthy and roll up as `partial_cooldown`), `task_circuit_breakers`, `config_audit`, `audit_runs`, and `l3_spot_audits`.
+- **Agent-First CLI surface (`agent-scheduler` / `asched`)**:
+  - `status --json`, `catalog list --json`, `pool {list,show,create,delete,add-route,remove-route,toggle-route,reorder,set-routes}`, `profile {list,show,create,delete,add-target,remove-target,reorder,set-targets,toggle-target}`, and `provider {list,health,set,sync-dsh,align-dsh,smoke,enable,disable,set-order,set-concurrency,reset}` with Catalog validation returning exact candidate `suggestions`.
 - **Subprocess tree timeout safety**: `runner_engine.run_subprocess_tree()` isolates child process groups (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` on Windows; `start_new_session=True` on POSIX) and performs tree termination (`taskkill /T /F` / `os.killpg`) on timeout so grandchildren never hold stdout pipes open.
 - **Three-tier quality gate (`quality_gate.py`)**:
   - L1 deterministic verifier runs on every task; failed outputs trigger 1 same-profile retry then escalation to `escalation_profile`.
   - L2 read-only audit runs ONLY when L1 emits anomaly flags (`PASS` / `ESCALATE_RERUN` / `BLOCK_NOTIFY`).
   - Two consecutive non-primary failures trip `task_circuit_breakers` back to `single_primary_profile`.
 - **On-demand Web Console (`agent-scheduler ui` / `asched ui`)**:
-  - Binds exclusively to `127.0.0.1` (`8787`, scanning `+20` if busy) with a per-session random `token`. `GET /` requires `?token=<token>` to embed the `<meta name="asched-token">` tag; every `/api/*` endpoint enforces `X-Scheduler-Token` (`403` otherwise).
+  - Binds exclusively to `127.0.0.1` (`8787`, scanning `+20` if busy) with a per-session random `token`. `GET /` requires `?token=<token>` to embed `<meta name="asched-token">`; every `/api/*` endpoint enforces `X-Scheduler-Token` (`403` otherwise).
+  - Features a DeepSeek Harness-style grouped searchable `(agent, provider, model)` picker, `+ 新建档位` / `+ 添加步骤` / `direct|pool` step editing on the left, a two-tab right panel (`路由池` / `供应商总控`), plus `/api/pool/{create,save,delete}`, `/api/profile/{create,delete}`, `/api/provider/settings`, and `/api/provider/smoke`.

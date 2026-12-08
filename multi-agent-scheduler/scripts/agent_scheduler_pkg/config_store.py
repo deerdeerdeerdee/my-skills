@@ -14,11 +14,15 @@ import time
 from typing import Any, Iterator
 import uuid
 
-GLOBAL_SCHEMA_VERSION = 2
+GLOBAL_SCHEMA_VERSION = 3
 DEFAULT_GLOBAL_DIRNAME = ".agent-scheduler"
 VALID_MODES = ("single_primary", "canary_split", "full_tiered_split")
 VALID_AGENTS = ("agy", "dsh", "codex", "claude")
 VALID_ADAPTERS = ("standard", "pengbridge")
+VALID_TARGET_MODES = ("pool", "direct")
+VALID_EFFORTS = ("", "off", "minimal", "low", "medium", "high", "xhigh", "max")
+EFFORT_RANK = ("max", "xhigh", "high", "medium", "low", "minimal", "off")
+SYSTEM_PROFILES = ("all-agy", "escalation-pro")
 MAX_SNAPSHOTS = 30
 _AGY_EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh)$", re.IGNORECASE)
 
@@ -31,6 +35,64 @@ def normalize_agy_model_name(model: str, effort: str = "") -> str:
     if (effort or "").strip():
         clean = _AGY_EFFORT_SUFFIX_RE.sub("", clean)
     return clean
+
+
+def resolve_effort_for_model(
+    requested_effort: str,
+    fallback_effort: str = "high",
+    supported_efforts: list[str] | bool | None = None,
+) -> str:
+    """Pick a legal reasoning effort for a model, falling back cleanly when unsupported."""
+    if supported_efforts is False:
+        return ""
+    req = (requested_effort or "").strip().lower()
+    fb = (fallback_effort or "").strip().lower()
+    if isinstance(supported_efforts, list) and supported_efforts:
+        norm = [str(e).strip().lower() for e in supported_efforts if str(e).strip()]
+        if norm:
+            if req in norm:
+                return req
+            if fb in norm:
+                return fb
+            for rank in EFFORT_RANK:
+                if rank in norm:
+                    return rank
+            return norm[0]
+    return req or fb
+
+
+def resolve_model_in_catalog(
+    requested_model: str,
+    provider_models: list[dict[str, Any]] | None,
+    *,
+    provider_name: str = "",
+    prefer_direct: bool = True,
+) -> str:
+    """Resolve a requested logical model ID against a provider's declared models (exact -> suffix -> alias)."""
+    req = (requested_model or "").strip()
+    ids = [
+        str(m.get("id") or "").strip()
+        for m in (provider_models or [])
+        if isinstance(m, dict) and str(m.get("id") or "").strip()
+    ]
+    if not req:
+        return ids[0] if ids else ""
+    if not ids:
+        if provider_name == "deepseek-official" and req == "deepseek-v4.1-flash":
+            return "deepseek-flash"
+        return req
+    if req in ids:
+        return req
+
+    suf = f"/{req}"
+    direct_matches = [mid for mid in ids if mid.endswith(suf) and not mid.startswith("auto/")]
+    auto_matches = [mid for mid in ids if mid == f"auto/{req}" or (mid.startswith("auto/") and mid.endswith(suf))]
+    ordered = (direct_matches + auto_matches) if prefer_direct else (auto_matches + direct_matches)
+    if ordered:
+        return ordered[0]
+    if provider_name == "deepseek-official" and req == "deepseek-v4.1-flash" and "deepseek-flash" in ids:
+        return "deepseek-flash"
+    return req
 
 
 def utc_now() -> dt.datetime:
@@ -200,21 +262,68 @@ def default_global_config() -> dict[str, Any]:
         "cooldown_minutes_rate_limit": 30,
         "cooldown_minutes_error": 15,
         "auto_circuit_break_after": 2,
+        "provider_settings": {
+            "dsh:xcodexs02x": {"enabled": True, "max_concurrency": 2},
+            "dsh:qimux03x": {"enabled": True, "max_concurrency": 2},
+            "dsh:codekey": {"enabled": True, "max_concurrency": 2},
+            "dsh:codekey-copy": {"enabled": False, "max_concurrency": 2, "disabled_reason": "403_balance"},
+            "dsh:deepseek-official": {"enabled": False, "max_concurrency": 2},
+            "agy:native": {"enabled": True, "max_concurrency": 4},
+            "claude:cc-switch": {"enabled": True, "max_concurrency": 4},
+            "codex:cc-switch": {"enabled": True, "max_concurrency": 2},
+        },
         "provider_pools": {
             "dsh_default": {
-                "auto_discover": True,
+                "agent": "dsh",
+                "display_name": "DeepSeek Flash 日常池",
+                "auto_discover": False,
                 "routes": [
-                    {"provider": "xcodexs02x", "enabled": True, "max_concurrency": 2, "priority": 1},
-                    {"provider": "qimux03x", "enabled": True, "max_concurrency": 2, "priority": 2},
-                    {"provider": "codekey", "enabled": True, "max_concurrency": 2, "priority": 3},
                     {
+                        "id": "r1",
+                        "provider": "xcodexs02x",
+                        "model": "deepseek-v4.1-flash",
+                        "effort": "max",
+                        "enabled": True,
+                        "max_concurrency": 2,
+                        "priority": 1,
+                    },
+                    {
+                        "id": "r2",
+                        "provider": "qimux03x",
+                        "model": "deepseek-v4.1-flash",
+                        "effort": "max",
+                        "enabled": True,
+                        "max_concurrency": 2,
+                        "priority": 2,
+                    },
+                    {
+                        "id": "r3",
+                        "provider": "codekey",
+                        "model": "deepseek-v4.1-flash",
+                        "effort": "max",
+                        "enabled": True,
+                        "max_concurrency": 2,
+                        "priority": 3,
+                    },
+                    {
+                        "id": "r4",
                         "provider": "codekey-copy",
+                        "model": "deepseek-v4.1-flash",
+                        "effort": "max",
                         "enabled": False,
                         "max_concurrency": 2,
                         "priority": 4,
                         "disabled_reason": "403_balance",
                     },
-                    {"provider": "deepseek-official", "enabled": False, "max_concurrency": 2, "priority": 99},
+                    {
+                        "id": "r5",
+                        "provider": "deepseek-official",
+                        "model": "deepseek-flash",
+                        "effort": "max",
+                        "enabled": False,
+                        "max_concurrency": 2,
+                        "priority": 99,
+                    },
                 ],
             }
         },
@@ -225,6 +334,7 @@ def default_global_config() -> dict[str, Any]:
                     {
                         "id": "agy-primary",
                         "agent": "agy",
+                        "route_mode": "direct",
                         "provider": "native",
                         "model": "gemini-4-neon",
                         "effort": "high",
@@ -235,14 +345,16 @@ def default_global_config() -> dict[str, Any]:
                     {
                         "id": "dsh-backup",
                         "agent": "dsh",
+                        "route_mode": "pool",
                         "provider_pool": "dsh_default",
-                        "model": "deepseek-v4.1-flash",
-                        "effort": "high",
+                        "model": "",
+                        "effort": "",
                         "enabled": True,
                     },
                     {
                         "id": "claude-backup",
                         "agent": "claude",
+                        "route_mode": "direct",
                         "provider": "cc-switch",
                         "model": "opus",
                         "effort": "max",
@@ -257,14 +369,16 @@ def default_global_config() -> dict[str, Any]:
                     {
                         "id": "dsh-primary",
                         "agent": "dsh",
+                        "route_mode": "pool",
                         "provider_pool": "dsh_default",
-                        "model": "deepseek-v4.1-flash",
-                        "effort": "high",
+                        "model": "",
+                        "effort": "",
                         "enabled": True,
                     },
                     {
                         "id": "agy-fallback",
                         "agent": "agy",
+                        "route_mode": "direct",
                         "provider": "native",
                         "model": "gemini-4-neon",
                         "effort": "high",
@@ -275,6 +389,7 @@ def default_global_config() -> dict[str, Any]:
                     {
                         "id": "claude-fallback",
                         "agent": "claude",
+                        "route_mode": "direct",
                         "provider": "cc-switch",
                         "model": "opus",
                         "effort": "max",
@@ -289,6 +404,7 @@ def default_global_config() -> dict[str, Any]:
                     {
                         "id": "agy-browser",
                         "agent": "agy",
+                        "route_mode": "direct",
                         "provider": "native",
                         "model": "gemini-4-neon",
                         "effort": "high",
@@ -299,9 +415,10 @@ def default_global_config() -> dict[str, Any]:
                     {
                         "id": "dsh-fallback",
                         "agent": "dsh",
+                        "route_mode": "pool",
                         "provider_pool": "dsh_default",
-                        "model": "deepseek-v4.1-flash",
-                        "effort": "high",
+                        "model": "",
+                        "effort": "",
                         "enabled": True,
                     },
                 ],
@@ -312,6 +429,7 @@ def default_global_config() -> dict[str, Any]:
                     {
                         "id": "claude-fast",
                         "agent": "claude",
+                        "route_mode": "direct",
                         "provider": "cc-switch",
                         "model": "opus",
                         "effort": "max",
@@ -321,14 +439,16 @@ def default_global_config() -> dict[str, Any]:
                     {
                         "id": "dsh-fallback",
                         "agent": "dsh",
+                        "route_mode": "pool",
                         "provider_pool": "dsh_default",
-                        "model": "deepseek-v4.1-flash",
-                        "effort": "high",
+                        "model": "",
+                        "effort": "low",
                         "enabled": True,
                     },
                     {
                         "id": "agy-fallback",
                         "agent": "agy",
+                        "route_mode": "direct",
                         "provider": "native",
                         "model": "gemini-4-neon",
                         "effort": "high",
@@ -344,6 +464,7 @@ def default_global_config() -> dict[str, Any]:
                     {
                         "id": "agy-esc",
                         "agent": "agy",
+                        "route_mode": "direct",
                         "provider": "native",
                         "model": "gemini-4-neon",
                         "effort": "high",
@@ -354,6 +475,7 @@ def default_global_config() -> dict[str, Any]:
                     {
                         "id": "claude-esc",
                         "agent": "claude",
+                        "route_mode": "direct",
                         "provider": "cc-switch",
                         "model": "opus",
                         "effort": "max",
@@ -363,9 +485,10 @@ def default_global_config() -> dict[str, Any]:
                     {
                         "id": "dsh-esc",
                         "agent": "dsh",
+                        "route_mode": "pool",
                         "provider_pool": "dsh_default",
-                        "model": "deepseek-v4.1-flash",
-                        "effort": "high",
+                        "model": "",
+                        "effort": "max",
                         "enabled": True,
                     },
                 ],
@@ -376,6 +499,7 @@ def default_global_config() -> dict[str, Any]:
                     {
                         "id": "codex-manual",
                         "agent": "codex",
+                        "route_mode": "direct",
                         "provider": "cc-switch",
                         "model": "gpt-6.1-sol",
                         "effort": "high",
@@ -385,6 +509,7 @@ def default_global_config() -> dict[str, Any]:
                     {
                         "id": "agy-fallback",
                         "agent": "agy",
+                        "route_mode": "direct",
                         "provider": "native",
                         "model": "gemini-4-neon",
                         "effort": "high",
@@ -401,26 +526,180 @@ def default_global_config() -> dict[str, Any]:
     }
 
 
+def _default_provider_for_agent(agent: str) -> str:
+    if agent == "agy":
+        return "native"
+    if agent in {"claude", "codex"}:
+        return "cc-switch"
+    return ""
+
+
+def _normalize_target_entry(tgt: dict[str, Any], idx: int) -> dict[str, Any]:
+    out = copy.deepcopy(tgt)
+    agent = str(out.get("agent") or "dsh").strip().lower()
+    if agent in VALID_AGENTS:
+        out["agent"] = agent
+    if not str(out.get("id") or "").strip():
+        out["id"] = f"{agent}-{idx + 1}"
+    raw_rmode = str(out.get("route_mode") or "").strip().lower()
+    raw_legacy_mode = str(out.get("mode") or "").strip().lower()
+    pool_name = str(out.get("provider_pool") or "").strip()
+    if raw_rmode in VALID_TARGET_MODES:
+        tmode = raw_rmode
+    elif raw_legacy_mode in VALID_TARGET_MODES:
+        tmode = raw_legacy_mode
+        out.pop("mode", None)
+    elif pool_name:
+        tmode = "pool"
+    else:
+        tmode = "direct"
+
+    # Keep agy's CLI execution mode ('accept-edits' / 'auto' / 'plan') in out['mode']
+    if agent == "agy" and (not str(out.get("mode") or "").strip() or out.get("mode") in VALID_TARGET_MODES):
+        out["mode"] = str(out.get("mode_exec") or "accept-edits")
+        out.pop("mode_exec", None)
+    out["route_mode"] = tmode
+
+    if tmode == "pool":
+        out["provider_pool"] = pool_name
+        out.pop("provider", None)
+    else:
+        out["provider"] = str(out.get("provider") or _default_provider_for_agent(agent)).strip()
+        out.pop("provider_pool", None)
+    if "enabled" not in out:
+        out["enabled"] = True
+    else:
+        out["enabled"] = bool(out["enabled"])
+    return out
+
+
+def _normalize_pool_entry(pool_name: str, pool_cfg: Any, ps_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    pobj = copy.deepcopy(pool_cfg) if isinstance(pool_cfg, dict) else {}
+    agent = str(pobj.get("agent") or "dsh").strip().lower()
+    if agent not in VALID_AGENTS:
+        agent = "dsh"
+    display_name = str(pobj.get("display_name") or pool_name).strip()
+    auto_disc = bool(pobj["auto_discover"]) if "auto_discover" in pobj else False
+    raw_routes = pobj.get("routes") if isinstance(pobj.get("routes"), list) else []
+    norm_routes: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
+    for idx, rt in enumerate(raw_routes, start=1):
+        if not isinstance(rt, dict):
+            continue
+        prov = str(rt.get("provider") or "").strip()
+        if not prov:
+            continue
+        rid = str(rt.get("id") or "").strip()
+        if not rid or rid in used_ids:
+            seq = idx
+            while f"r{seq}" in used_ids:
+                seq += 1
+            rid = f"r{seq}"
+        used_ids.add(rid)
+        model = str(rt.get("model") or "").strip()
+        if not model:
+            if agent == "dsh":
+                model = "deepseek-flash" if prov == "deepseek-official" else "deepseek-v4.1-flash"
+            elif agent == "agy":
+                model = "gemini-4-neon"
+            elif agent == "claude":
+                model = "opus"
+            elif agent == "codex":
+                model = "gpt-6.1-sol"
+        eff = str(rt.get("effort") if rt.get("effort") is not None else "max").strip().lower()
+        prio = int(rt.get("priority", idx)) if str(rt.get("priority", "")).strip() else idx
+        conc = int(rt.get("max_concurrency", 2)) if str(rt.get("max_concurrency", "")).strip() else 2
+        item: dict[str, Any] = {
+            "id": rid,
+            "provider": prov,
+            "model": model,
+            "effort": eff,
+            "enabled": bool(rt.get("enabled", True)),
+            "max_concurrency": max(1, conc),
+            "priority": prio,
+        }
+        if str(rt.get("disabled_reason") or "").strip():
+            item["disabled_reason"] = str(rt["disabled_reason"]).strip()
+        norm_routes.append(item)
+
+        pkey = f"{agent}:{prov}"
+        if pkey not in ps_map:
+            entry_ps: dict[str, Any] = {
+                "enabled": bool(item["enabled"]),
+                "max_concurrency": item["max_concurrency"],
+            }
+            if item.get("disabled_reason"):
+                entry_ps["disabled_reason"] = item["disabled_reason"]
+            ps_map[pkey] = entry_ps
+
+    return {
+        "agent": agent,
+        "display_name": display_name,
+        "auto_discover": auto_disc,
+        "routes": norm_routes,
+    }
+
+
 def _merge_with_defaults(raw: Any) -> dict[str, Any]:
     merged = default_global_config()
     if not isinstance(raw, dict):
         return merged
+
+    merged_ps = copy.deepcopy(merged.get("provider_settings") or {})
+    if isinstance(raw.get("provider_settings"), dict):
+        for pkey, pval in raw["provider_settings"].items():
+            if isinstance(pval, dict) and str(pkey).strip():
+                merged_ps[str(pkey).strip()] = {
+                    "enabled": bool(pval.get("enabled", True)),
+                    "max_concurrency": max(1, int(pval.get("max_concurrency", 2))),
+                    **({"disabled_reason": str(pval["disabled_reason"]).strip()} if str(pval.get("disabled_reason") or "").strip() else {}),
+                }
+    elif isinstance(raw.get("provider_pools"), dict):
+        # Legacy v2 file without explicit provider_settings: backfill directly from raw pool routes first
+        for pcfg in raw["provider_pools"].values():
+            if not isinstance(pcfg, dict):
+                continue
+            p_agent = str(pcfg.get("agent") or "dsh").strip().lower()
+            for rt in pcfg.get("routes") or []:
+                if isinstance(rt, dict) and str(rt.get("provider") or "").strip():
+                    pkey = f"{p_agent}:{str(rt['provider']).strip()}"
+                    if pkey not in merged_ps or pkey in default_global_config()["provider_settings"]:
+                        ps_item: dict[str, Any] = {
+                            "enabled": bool(rt.get("enabled", True)),
+                            "max_concurrency": max(1, int(rt.get("max_concurrency", 2))),
+                        }
+                        if str(rt.get("disabled_reason") or "").strip():
+                            ps_item["disabled_reason"] = str(rt["disabled_reason"]).strip()
+                        merged_ps[pkey] = ps_item
+
     for key, val in raw.items():
+        if key == "provider_settings":
+            continue
         if key == "profiles" and isinstance(val, dict):
-            # Merge missing default profiles only if user omitted all; preserve user customizations inside existing profiles.
             profs = copy.deepcopy(val)
             for pname, pval in merged["profiles"].items():
                 if pname not in profs:
                     profs[pname] = copy.deepcopy(pval)
+            for pname, pdata in list(profs.items()):
+                if isinstance(pdata, dict) and isinstance(pdata.get("targets"), list):
+                    pdata["targets"] = [
+                        _normalize_target_entry(t, idx)
+                        for idx, t in enumerate(pdata["targets"])
+                        if isinstance(t, dict)
+                    ]
             merged["profiles"] = profs
         elif key == "provider_pools" and isinstance(val, dict):
-            pools = copy.deepcopy(val)
+            pools: dict[str, Any] = {}
+            for pool_name, pool_val in val.items():
+                pools[str(pool_name)] = _normalize_pool_entry(str(pool_name), pool_val, merged_ps)
             for kpool, vpool in merged["provider_pools"].items():
                 if kpool not in pools:
                     pools[kpool] = copy.deepcopy(vpool)
             merged["provider_pools"] = pools
         else:
             merged[key] = copy.deepcopy(val)
+
+    merged["provider_settings"] = merged_ps
     merged["schema_version"] = GLOBAL_SCHEMA_VERSION
     return merged
 
@@ -452,6 +731,50 @@ def validate_global_config(cfg: dict[str, Any]) -> list[str]:
         errors.append("provider_pools must be an object")
         pools = {}
 
+    ps_map = cfg.get("provider_settings")
+    if ps_map is not None:
+        if not isinstance(ps_map, dict):
+            errors.append("provider_settings must be an object")
+        else:
+            for pkey, pval in ps_map.items():
+                if not isinstance(pval, dict):
+                    errors.append(f"provider_settings[{pkey!r}] must be an object")
+                    continue
+                try:
+                    mc = int(pval.get("max_concurrency", 2))
+                except (TypeError, ValueError):
+                    mc = 0
+                if mc < 1:
+                    errors.append(f"provider_settings[{pkey!r}] max_concurrency must be >= 1")
+
+    for pool_name, pool_cfg in pools.items():
+        if not isinstance(pool_cfg, dict):
+            errors.append(f"provider_pool {pool_name!r} must be an object")
+            continue
+        p_agent = str(pool_cfg.get("agent") or "dsh").strip().lower()
+        if p_agent not in VALID_AGENTS:
+            errors.append(f"provider_pool {pool_name!r} has invalid agent {p_agent!r}")
+        routes = pool_cfg.get("routes")
+        if not isinstance(routes, list):
+            errors.append(f"provider_pool {pool_name!r}.routes must be a list")
+            continue
+        seen_rids: set[str] = set()
+        for idx, rt in enumerate(routes):
+            if not isinstance(rt, dict) or not str(rt.get("provider") or "").strip():
+                errors.append(f"provider_pool {pool_name!r} route[{idx}] missing provider")
+                continue
+            rid = str(rt.get("id") or "").strip()
+            if rid:
+                if rid in seen_rids:
+                    errors.append(f"provider_pool {pool_name!r} duplicate route id {rid!r}")
+                seen_rids.add(rid)
+            try:
+                mc = int(rt.get("max_concurrency", 2))
+            except (TypeError, ValueError):
+                mc = 0
+            if mc < 1:
+                errors.append(f"provider_pool {pool_name!r} route {rt['provider']!r} max_concurrency must be >= 1")
+
     for pname, pdata in profiles.items():
         if not isinstance(pdata, dict):
             errors.append(f"profile {pname!r} must be an object")
@@ -472,28 +795,23 @@ def validate_global_config(cfg: dict[str, Any]) -> list[str]:
             agent = str(tgt.get("agent") or "").strip().lower()
             if agent not in VALID_AGENTS:
                 errors.append(f"profile {pname!r} target {tid!r} has invalid agent {agent!r}")
-            pool_name = str(tgt.get("provider_pool") or "").strip()
-            if pool_name and pool_name not in pools:
-                errors.append(f"profile {pname!r} target {tid!r} references missing provider_pool {pool_name!r}")
-
-    for pool_name, pool_cfg in pools.items():
-        if not isinstance(pool_cfg, dict):
-            errors.append(f"provider_pool {pool_name!r} must be an object")
-            continue
-        routes = pool_cfg.get("routes")
-        if not isinstance(routes, list):
-            errors.append(f"provider_pool {pool_name!r}.routes must be a list")
-            continue
-        for idx, rt in enumerate(routes):
-            if not isinstance(rt, dict) or not str(rt.get("provider") or "").strip():
-                errors.append(f"provider_pool {pool_name!r} route[{idx}] missing provider")
                 continue
-            try:
-                mc = int(rt.get("max_concurrency", 2))
-            except (TypeError, ValueError):
-                mc = 0
-            if mc < 1:
-                errors.append(f"provider_pool {pool_name!r} route {rt['provider']!r} max_concurrency must be >= 1")
+            pool_name = str(tgt.get("provider_pool") or "").strip()
+            tmode = str(tgt.get("route_mode") or ("pool" if pool_name else "direct")).strip().lower()
+            if tmode == "pool":
+                if not pool_name or pool_name not in pools:
+                    errors.append(f"profile {pname!r} target {tid!r} references missing provider_pool {pool_name!r}")
+                else:
+                    pool_agent = str((pools[pool_name] or {}).get("agent") or "dsh").strip().lower()
+                    if pool_agent != agent:
+                        errors.append(
+                            f"profile {pname!r} target {tid!r} agent {agent!r} does not match pool {pool_name!r} agent {pool_agent!r}"
+                        )
+            elif tmode == "direct":
+                if not str(tgt.get("provider") or _default_provider_for_agent(agent)).strip():
+                    errors.append(f"profile {pname!r} direct target {tid!r} missing provider")
+            else:
+                errors.append(f"profile {pname!r} target {tid!r} has invalid mode {tmode!r}")
 
     task_routes = cfg.get("task_routes")
     if isinstance(task_routes, dict):
@@ -857,4 +1175,477 @@ def resolve_effective_profile(
         "targets": enabled_targets,
         "all_targets": all_targets,
         "route_enabled": route.get("enabled", True),
+    }
+
+
+def _resequence_pool_routes(routes: list[dict[str, Any]]) -> None:
+    for idx, rt in enumerate(routes, start=1):
+        rt["priority"] = idx
+
+
+def _slugify_id(raw: str, prefix: str = "item") -> str:
+    clean = re.sub(r"[^a-zA-Z0-9_-]+", "-", (raw or "").strip()).strip("-").lower()
+    return clean or f"{prefix}-{uuid.uuid4().hex[:6]}"
+
+
+def set_provider_setting(
+    global_dir: str | Path | None,
+    provider_key: str,
+    *,
+    enabled: bool | None = None,
+    max_concurrency: int | None = None,
+    disabled_reason: str | None = None,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    pkey = (provider_key or "").strip()
+    if ":" not in pkey:
+        pkey = f"dsh:{pkey}"
+    agent, prov = pkey.split(":", 1)
+    if agent not in VALID_AGENTS or not prov.strip():
+        raise ValueError(f"Invalid provider_key {provider_key!r}; expected '<agent>:<provider>'")
+
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    ps_map = cfg.setdefault("provider_settings", {})
+    cur = dict(ps_map.get(pkey) or {"enabled": True, "max_concurrency": 2})
+    if enabled is not None:
+        cur["enabled"] = bool(enabled)
+        if enabled:
+            cur.pop("disabled_reason", None)
+    if max_concurrency is not None:
+        cur["max_concurrency"] = max(1, int(max_concurrency))
+    if disabled_reason is not None:
+        if disabled_reason.strip():
+            cur["disabled_reason"] = disabled_reason.strip()
+        else:
+            cur.pop("disabled_reason", None)
+    ps_map[pkey] = cur
+
+    # Keep matching pool routes' max_concurrency aligned if present
+    for pcfg in (cfg.get("provider_pools") or {}).values():
+        if not isinstance(pcfg, dict) or str(pcfg.get("agent") or "dsh") != agent:
+            continue
+        for rt in pcfg.get("routes") or []:
+            if isinstance(rt, dict) and str(rt.get("provider") or "") == prov and max_concurrency is not None:
+                rt["max_concurrency"] = cur["max_concurrency"]
+
+    save_res = save_global_config(gdir, cfg, actor=actor, reason=f"provider:setting:{pkey}")
+    return {"ok": True, "provider_key": pkey, "setting": cur, "snapshot_id": save_res["snapshot_id"]}
+
+
+def create_pool(
+    global_dir: str | Path | None,
+    name: str,
+    *,
+    agent: str = "dsh",
+    display_name: str = "",
+    routes: list[dict[str, Any]] | None = None,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    pname = _slugify_id(name, "pool")
+    ag = (agent or "dsh").strip().lower()
+    if ag not in VALID_AGENTS:
+        raise ValueError(f"Invalid agent {agent!r}; valid={VALID_AGENTS}")
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    pools = cfg.setdefault("provider_pools", {})
+    if pname in pools:
+        raise ValueError(f"Pool {pname!r} already exists")
+    pools[pname] = {
+        "agent": ag,
+        "display_name": (display_name or pname).strip(),
+        "auto_discover": False,
+        "routes": copy.deepcopy(routes or []),
+    }
+    save_res = save_global_config(gdir, cfg, actor=actor, reason=f"pool:create:{pname}")
+    norm_pool = load_global_config(gdir)["provider_pools"][pname]
+    return {"ok": True, "name": pname, "pool": norm_pool, "snapshot_id": save_res["snapshot_id"]}
+
+
+def delete_pool(
+    global_dir: str | Path | None,
+    name: str,
+    *,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    pname = (name or "").strip()
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    pools = cfg.get("provider_pools") or {}
+    if pname not in pools:
+        raise ValueError(f"Unknown pool: {pname}")
+    refs = []
+    for prof_name, pdata in (cfg.get("profiles") or {}).items():
+        for tgt in (pdata or {}).get("targets") or []:
+            if isinstance(tgt, dict) and str(tgt.get("provider_pool") or "") == pname:
+                refs.append(f"{prof_name}/{tgt.get('id', '?')}")
+    if refs:
+        raise ValueError(f"Pool {pname!r} is still referenced by targets: {', '.join(refs)}")
+    removed = pools.pop(pname)
+    save_res = save_global_config(gdir, cfg, actor=actor, reason=f"pool:delete:{pname}")
+    return {"ok": True, "deleted": pname, "removed": removed, "snapshot_id": save_res["snapshot_id"]}
+
+
+def set_pool_routes(
+    global_dir: str | Path | None,
+    pool_name: str,
+    routes: list[dict[str, Any]],
+    *,
+    display_name: str = "",
+    agent: str = "",
+    actor: str = "cli",
+) -> dict[str, Any]:
+    pname = (pool_name or "").strip()
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    pools = cfg.setdefault("provider_pools", {})
+    cur = dict(pools.get(pname) or {"agent": agent or "dsh", "display_name": display_name or pname, "auto_discover": False, "routes": []})
+    if agent.strip():
+        cur["agent"] = agent.strip().lower()
+    if display_name.strip():
+        cur["display_name"] = display_name.strip()
+    copied = copy.deepcopy(routes)
+    _resequence_pool_routes(copied)
+    cur["routes"] = copied
+    pools[pname] = cur
+    save_res = save_global_config(gdir, cfg, actor=actor, reason=f"pool:set-routes:{pname}")
+    norm_pool = load_global_config(gdir)["provider_pools"][pname]
+    return {"ok": True, "pool_name": pname, "pool": norm_pool, "snapshot_id": save_res["snapshot_id"]}
+
+
+def upsert_pool_route(
+    global_dir: str | Path | None,
+    pool_name: str,
+    *,
+    provider: str,
+    model: str,
+    effort: str = "max",
+    enabled: bool = True,
+    route_id: str = "",
+    priority: int = 0,
+    max_concurrency: int = 2,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    pname = (pool_name or "").strip()
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    pools = cfg.get("provider_pools") or {}
+    if pname not in pools:
+        raise ValueError(f"Unknown pool: {pname}")
+    pool = pools[pname]
+    routes = list(pool.get("routes") or [])
+    rid = (route_id or "").strip()
+    existing = next((r for r in routes if rid and r.get("id") == rid), None)
+    if existing is None:
+        used = {str(r.get("id") or "") for r in routes}
+        seq = len(routes) + 1
+        while not rid or rid in used:
+            rid = f"r{seq}"
+            seq += 1
+        entry = {
+            "id": rid,
+            "provider": provider.strip(),
+            "model": model.strip(),
+            "effort": effort.strip().lower(),
+            "enabled": bool(enabled),
+            "max_concurrency": max(1, int(max_concurrency)),
+            "priority": len(routes) + 1,
+        }
+        if priority > 0 and priority <= len(routes):
+            routes.insert(priority - 1, entry)
+        else:
+            routes.append(entry)
+    else:
+        existing.update(
+            {
+                "provider": provider.strip(),
+                "model": model.strip(),
+                "effort": effort.strip().lower(),
+                "enabled": bool(enabled),
+                "max_concurrency": max(1, int(max_concurrency)),
+            }
+        )
+    _resequence_pool_routes(routes)
+    pool["routes"] = routes
+    save_res = save_global_config(gdir, cfg, actor=actor, reason=f"pool:upsert-route:{pname}/{rid}")
+    return {"ok": True, "pool_name": pname, "route_id": rid, "pool": pool, "snapshot_id": save_res["snapshot_id"]}
+
+
+def remove_pool_route(
+    global_dir: str | Path | None,
+    pool_name: str,
+    route_id: str,
+    *,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    pname = (pool_name or "").strip()
+    rid = (route_id or "").strip()
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    pool = (cfg.get("provider_pools") or {}).get(pname)
+    if not pool:
+        raise ValueError(f"Unknown pool: {pname}")
+    routes = list(pool.get("routes") or [])
+    kept = [r for r in routes if str(r.get("id") or "") != rid]
+    if len(kept) == len(routes):
+        raise ValueError(f"Unknown route id {rid!r} in pool {pname!r}")
+    _resequence_pool_routes(kept)
+    pool["routes"] = kept
+    save_res = save_global_config(gdir, cfg, actor=actor, reason=f"pool:remove-route:{pname}/{rid}")
+    return {"ok": True, "pool_name": pname, "removed_id": rid, "pool": pool, "snapshot_id": save_res["snapshot_id"]}
+
+
+def toggle_pool_route(
+    global_dir: str | Path | None,
+    pool_name: str,
+    route_id: str,
+    *,
+    enabled: bool,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    pname = (pool_name or "").strip()
+    rid = (route_id or "").strip()
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    pool = (cfg.get("provider_pools") or {}).get(pname)
+    if not pool:
+        raise ValueError(f"Unknown pool: {pname}")
+    target = next((r for r in (pool.get("routes") or []) if str(r.get("id") or "") == rid), None)
+    if target is None:
+        raise ValueError(f"Unknown route id {rid!r} in pool {pname!r}")
+    target["enabled"] = bool(enabled)
+    save_res = save_global_config(gdir, cfg, actor=actor, reason=f"pool:toggle-route:{pname}/{rid}")
+    return {"ok": True, "pool_name": pname, "route_id": rid, "enabled": bool(enabled), "snapshot_id": save_res["snapshot_id"]}
+
+
+def reorder_pool_routes(
+    global_dir: str | Path | None,
+    pool_name: str,
+    ordered_ids: list[str],
+    *,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    pname = (pool_name or "").strip()
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    pool = (cfg.get("provider_pools") or {}).get(pname)
+    if not pool:
+        raise ValueError(f"Unknown pool: {pname}")
+    by_id = {str(r.get("id") or ""): r for r in (pool.get("routes") or []) if isinstance(r, dict)}
+    new_routes: list[dict[str, Any]] = []
+    for rid in ordered_ids:
+        item = by_id.pop(rid.strip(), None)
+        if item is not None:
+            new_routes.append(item)
+    new_routes.extend(by_id.values())
+    _resequence_pool_routes(new_routes)
+    pool["routes"] = new_routes
+    save_res = save_global_config(gdir, cfg, actor=actor, reason=f"pool:reorder:{pname}")
+    return {"ok": True, "pool_name": pname, "routes": new_routes, "snapshot_id": save_res["snapshot_id"]}
+
+
+def create_profile(
+    global_dir: str | Path | None,
+    name: str,
+    *,
+    description: str = "",
+    targets: list[dict[str, Any]] | None = None,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    pname = _slugify_id(name, "profile")
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    profs = cfg.setdefault("profiles", {})
+    if pname in profs:
+        raise ValueError(f"Profile {pname!r} already exists")
+    seed_targets = copy.deepcopy(targets) if targets else [
+        {
+            "id": "dsh-primary",
+            "agent": "dsh",
+            "route_mode": "pool",
+            "provider_pool": next(iter(cfg.get("provider_pools") or {"dsh_default": {}})),
+            "model": "",
+            "effort": "",
+            "enabled": True,
+        }
+    ]
+    profs[pname] = {"description": (description or pname).strip(), "targets": seed_targets}
+    save_res = save_global_config(gdir, cfg, actor=actor, reason=f"profile:create:{pname}")
+    norm_prof = load_global_config(gdir)["profiles"][pname]
+    return {"ok": True, "name": pname, "profile": norm_prof, "snapshot_id": save_res["snapshot_id"]}
+
+
+def delete_profile(
+    global_dir: str | Path | None,
+    name: str,
+    *,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    pname = (name or "").strip()
+    if pname in SYSTEM_PROFILES:
+        raise ValueError(f"System profile {pname!r} cannot be deleted")
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    profs = cfg.get("profiles") or {}
+    if pname not in profs:
+        raise ValueError(f"Unknown profile: {pname}")
+    if pname in {cfg.get("single_primary_profile"), cfg.get("default_escalation_profile")}:
+        raise ValueError(f"Profile {pname!r} is currently bound as primary or escalation profile")
+    refs = []
+    for slug, by_task in (cfg.get("task_routes") or {}).items():
+        for tid, rcfg in (by_task or {}).items():
+            if isinstance(rcfg, dict) and pname in {rcfg.get("profile"), rcfg.get("escalation_profile")}:
+                refs.append(f"{slug}/{tid}")
+    if refs:
+        raise ValueError(f"Profile {pname!r} is referenced by tasks: {', '.join(refs)}")
+    removed = profs.pop(pname)
+    save_res = save_global_config(gdir, cfg, actor=actor, reason=f"profile:delete:{pname}")
+    return {"ok": True, "deleted": pname, "removed": removed, "snapshot_id": save_res["snapshot_id"]}
+
+
+def add_profile_target(
+    global_dir: str | Path | None,
+    profile_name: str,
+    target: dict[str, Any],
+    *,
+    index: int | None = None,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    pname = (profile_name or "").strip()
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    prof = (cfg.get("profiles") or {}).get(pname)
+    if not prof:
+        raise ValueError(f"Unknown profile: {pname}")
+    targets = list(prof.get("targets") or [])
+    used_ids = {str(t.get("id") or "") for t in targets if isinstance(t, dict)}
+    new_tgt = _normalize_target_entry(target, len(targets))
+    base_id = new_tgt["id"]
+    tid = base_id
+    suffix = 2
+    while tid in used_ids:
+        tid = f"{base_id}-{suffix}"
+        suffix += 1
+    new_tgt["id"] = tid
+    if index is not None and 0 <= index <= len(targets):
+        targets.insert(index, new_tgt)
+    else:
+        targets.append(new_tgt)
+    prof["targets"] = targets
+    save_res = save_global_config(gdir, cfg, actor=actor, reason=f"profile:add-target:{pname}/{tid}")
+    return {"ok": True, "profile_name": pname, "target": new_tgt, "snapshot_id": save_res["snapshot_id"]}
+
+
+def remove_profile_target(
+    global_dir: str | Path | None,
+    profile_name: str,
+    target_id: str,
+    *,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    pname = (profile_name or "").strip()
+    tid = (target_id or "").strip()
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    prof = (cfg.get("profiles") or {}).get(pname)
+    if not prof:
+        raise ValueError(f"Unknown profile: {pname}")
+    targets = list(prof.get("targets") or [])
+    kept = [t for t in targets if str(t.get("id") or "") != tid]
+    if len(kept) == len(targets):
+        raise ValueError(f"Unknown target id {tid!r} in profile {pname!r}")
+    if not kept:
+        raise ValueError(f"Profile {pname!r} must keep at least one target")
+    prof["targets"] = kept
+    save_res = save_global_config(gdir, cfg, actor=actor, reason=f"profile:remove-target:{pname}/{tid}")
+    return {"ok": True, "profile_name": pname, "removed_id": tid, "snapshot_id": save_res["snapshot_id"]}
+
+
+def reorder_profile_targets(
+    global_dir: str | Path | None,
+    profile_name: str,
+    ordered_ids: list[str],
+    *,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    pname = (profile_name or "").strip()
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    prof = (cfg.get("profiles") or {}).get(pname)
+    if not prof:
+        raise ValueError(f"Unknown profile: {pname}")
+    by_id = {str(t.get("id") or ""): t for t in (prof.get("targets") or []) if isinstance(t, dict)}
+    new_targets: list[dict[str, Any]] = []
+    for tid in ordered_ids:
+        item = by_id.pop(tid.strip(), None)
+        if item is not None:
+            new_targets.append(item)
+    new_targets.extend(by_id.values())
+    prof["targets"] = new_targets
+    save_res = save_global_config(gdir, cfg, actor=actor, reason=f"profile:reorder:{pname}")
+    return {"ok": True, "profile_name": pname, "targets": new_targets, "snapshot_id": save_res["snapshot_id"]}
+
+
+def migrate_legacy_pool_models(
+    global_dir: str | Path | None,
+    catalog: dict[str, Any],
+    *,
+    prefer_direct: bool = True,
+    actor: str = "migration-v2.2",
+) -> dict[str, Any]:
+    """Ensure every pool route uses a valid catalog model ID and inherits pool efforts cleanly."""
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    changed_routes: list[dict[str, Any]] = []
+    changed_targets = 0
+    changed_pools = 0
+
+    for pool_name, pcfg in (cfg.get("provider_pools") or {}).items():
+        if not isinstance(pcfg, dict):
+            continue
+        if pcfg.get("auto_discover"):
+            pcfg["auto_discover"] = False
+            changed_pools += 1
+        p_agent = str(pcfg.get("agent") or "dsh").strip().lower()
+        agent_cat = catalog.get(p_agent) or {}
+        for rt in pcfg.get("routes") or []:
+            if not isinstance(rt, dict):
+                continue
+            prov = str(rt.get("provider") or "").strip()
+            models = (agent_cat.get(prov) or {}).get("models") or []
+            if not models:
+                continue
+            cur_m = str(rt.get("model") or "").strip()
+            resolved_m = resolve_model_in_catalog(cur_m or "deepseek-v4.1-flash", models, provider_name=prov, prefer_direct=prefer_direct)
+            if resolved_m != cur_m:
+                changed_routes.append({"pool": pool_name, "provider": prov, "from": cur_m, "to": resolved_m})
+                rt["model"] = resolved_m
+            m_meta = next((m for m in models if m.get("id") == rt.get("model")), None)
+            if m_meta is not None:
+                new_eff = resolve_effort_for_model(str(rt.get("effort") or "max"), "high", m_meta.get("efforts"))
+                if new_eff != rt.get("effort"):
+                    rt["effort"] = new_eff
+
+    for pname, pdata in (cfg.get("profiles") or {}).items():
+        if not isinstance(pdata, dict):
+            continue
+        for tgt in pdata.get("targets") or []:
+            if not isinstance(tgt, dict) or str(tgt.get("route_mode") or ("pool" if tgt.get("provider_pool") else "direct")) != "pool":
+                continue
+            if str(tgt.get("model") or "").strip():
+                tgt["model"] = ""
+                changed_targets += 1
+            if pname != "fast-copy" and pname != "escalation-pro" and str(tgt.get("effort") or "").strip():
+                tgt["effort"] = ""
+                changed_targets += 1
+
+    if not changed_routes and not changed_targets and not changed_pools:
+        return {"ok": True, "changed_routes": [], "changed_targets": 0, "changed_pools": 0, "snapshot_id": ""}
+    save_res = save_global_config(gdir, cfg, actor=actor, reason="migrate:v2.2:pool_models")
+    return {
+        "ok": True,
+        "changed_routes": changed_routes,
+        "changed_targets": changed_targets,
+        "changed_pools": changed_pools,
+        "snapshot_id": save_res["snapshot_id"],
     }

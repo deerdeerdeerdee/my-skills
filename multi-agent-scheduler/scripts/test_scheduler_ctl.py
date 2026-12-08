@@ -8,9 +8,11 @@
 """Unit tests for portable multi-agent-scheduler."""
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import struct
@@ -23,6 +25,8 @@ import unittest
 from unittest import mock
 import urllib.error
 import urllib.request
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scheduler_ctl as ctl  # noqa: E402
@@ -1738,6 +1742,475 @@ class TestMultiAgentScheduler(unittest.TestCase):
                 now_utc=t0,
             )
             self.assertEqual(r_dsh["status"], "disabled_balance")
+
+    def test_v3_migration_and_catalog_validation_with_suggestions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gdir = root / "global"
+            gdir.mkdir(parents=True, exist_ok=True)
+            dsh_home = root / "dsh_home"
+            prof_dir = dsh_home / "profiles" / "desktop"
+            prof_dir.mkdir(parents=True, exist_ok=True)
+            (prof_dir / "cordis.patch.yml").write_text(
+                yaml.safe_dump(
+                    [
+                        {
+                            "id": "llm-pi-ai",
+                            "config": {
+                                "providers": {
+                                    "magpie": {
+                                        "displayName": "Magpie",
+                                        "api": "openai-completions",
+                                        "baseURL": "http://127.0.0.1:3425/v1",
+                                        "apiKeyEnv": "MAGPIE_KEY",
+                                        "models": [
+                                            {"id": "auto/deepseek-v4.1-flash", "name": "Routing Group"},
+                                            {
+                                                "id": "workbuddy-ai/hy4flash-free",
+                                                "name": "Hy4 Free",
+                                                "reasoningEfforts": {"high": "high"},
+                                            },
+                                            {
+                                                "id": "workbuddy-ai/deepseek-v4.1-flash",
+                                                "name": "Direct Flash",
+                                                "reasoningEfforts": {"low": "low", "medium": "medium", "high": "high", "max": "max"},
+                                            },
+                                        ],
+                                    },
+                                    "xcodexs02x": {
+                                        "displayName": "xcodexs02x",
+                                        "api": "openai-responses",
+                                        "baseURL": "https://example.invalid/v1",
+                                        "models": [{"id": "deepseek-v4.1-flash", "name": "DeepSeek Flash"}],
+                                    },
+                                }
+                            },
+                        }
+                    ],
+                    allow_unicode=True,
+                ),
+                encoding="utf-8",
+            )
+
+            legacy_v2 = {
+                "schema_version": 2,
+                "mode": "canary_split",
+                "single_primary_profile": "all-agy",
+                "default_escalation_profile": "escalation-pro",
+                "provider_pools": {
+                    "dsh_default": {
+                        "agent": "dsh",
+                        "display_name": "dsh pool",
+                        "routes": [
+                            {
+                                "provider": "magpie",
+                                "model": "deepseek-v4.1-flash",
+                                "effort": "max",
+                                "enabled": True,
+                                "priority": 1,
+                                "max_concurrency": 2,
+                            },
+                            {
+                                "provider": "xcodexs02x",
+                                "model": "deepseek-v4.1-flash",
+                                "effort": "high",
+                                "enabled": False,
+                                "priority": 2,
+                                "max_concurrency": 3,
+                            },
+                        ],
+                    }
+                },
+                "profiles": {
+                    "all-agy": {
+                        "description": "Primary",
+                        "targets": [
+                            {
+                                "id": "agy-primary",
+                                "agent": "agy",
+                                "model": "gemini-4-neon",
+                                "effort": "high",
+                                "mode": "accept-edits",
+                            }
+                        ],
+                    },
+                    "escalation-pro": {
+                        "description": "Esc",
+                        "targets": [
+                            {
+                                "id": "agy-esc",
+                                "agent": "agy",
+                                "model": "gemini-4-neon",
+                                "effort": "high",
+                                "mode": "accept-edits",
+                            }
+                        ],
+                    },
+                },
+            }
+            (gdir / "global.json").write_text(json.dumps(legacy_v2), encoding="utf-8")
+
+            upgraded = config_store.load_global_config(gdir, create_if_missing=False)
+            self.assertEqual(upgraded["schema_version"], 3)
+            self.assertEqual(upgraded["mode"], "canary_split")
+            agy_tgt = upgraded["profiles"]["all-agy"]["targets"][0]
+            self.assertEqual(agy_tgt["route_mode"], "direct")
+            self.assertEqual(agy_tgt["mode"], "accept-edits")
+            self.assertFalse(upgraded["provider_settings"]["dsh:xcodexs02x"]["enabled"])
+            self.assertEqual(upgraded["provider_settings"]["dsh:xcodexs02x"]["max_concurrency"], 3)
+
+            cat = ctl.build_unified_catalog(gdir, dsh_home=dsh_home, probe_agy=False, home_dir=root)
+            self.assertIn("magpie", cat["dsh"])
+            bad_val = ctl.validate_endpoint_against_catalog(
+                cat, "dsh", "magpie", "deepseek-v4.1-flash", "max"
+            )
+            self.assertFalse(bad_val["ok"])
+            self.assertEqual(bad_val["suggestions"][0], "workbuddy-ai/deepseek-v4.1-flash")
+
+            bad_eff = ctl.validate_endpoint_against_catalog(
+                cat, "dsh", "magpie", "workbuddy-ai/hy4flash-free", "low"
+            )
+            self.assertFalse(bad_eff["ok"])
+            self.assertEqual(bad_eff["valid_efforts"], ["high"])
+
+            mig = config_store.migrate_legacy_pool_models(gdir, cat, prefer_direct=True)
+            self.assertGreaterEqual(len(mig["changed_routes"]), 1)
+            after_cfg = config_store.load_global_config(gdir)
+            self.assertFalse(after_cfg["provider_pools"]["dsh_default"]["auto_discover"])
+            mag_route = next(
+                r for r in after_cfg["provider_pools"]["dsh_default"]["routes"] if r["provider"] == "magpie"
+            )
+            self.assertEqual(mag_route["model"], "workbuddy-ai/deepseek-v4.1-flash")
+
+    def test_v3_pool_and_profile_crud_with_guards_and_effort_clamping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp) / "global"
+            config_store.load_global_config(gdir, create_if_missing=True)
+            config_store.create_pool(
+                gdir,
+                "dsh-coding",
+                agent="dsh",
+                display_name="Coding Pool",
+                routes=[
+                    {
+                        "id": "rt_hy4",
+                        "provider": "magpie",
+                        "model": "workbuddy-ai/hy4flash-free",
+                        "effort": "high",
+                        "enabled": True,
+                        "priority": 1,
+                    },
+                    {
+                        "id": "rt_flash",
+                        "provider": "magpie",
+                        "model": "workbuddy-ai/deepseek-v4.1-flash",
+                        "effort": "medium",
+                        "enabled": True,
+                        "priority": 2,
+                    },
+                ],
+            )
+            config_store.reorder_pool_routes(gdir, "dsh-coding", ["rt_flash", "rt_hy4"])
+            config_store.create_profile(
+                gdir,
+                "coding-tier",
+                description="Custom profile",
+                targets=[
+                    {"id": "step-pool", "agent": "dsh", "route_mode": "pool", "provider_pool": "dsh-coding", "effort": ""},
+                    {
+                        "id": "step-direct",
+                        "agent": "agy",
+                        "route_mode": "direct",
+                        "provider": "native",
+                        "model": "gemini-4-neon",
+                        "effort": "high",
+                    },
+                ],
+            )
+            with self.assertRaises(ValueError):
+                config_store.delete_pool(gdir, "dsh-coding")
+            with self.assertRaises(ValueError):
+                config_store.delete_profile(gdir, "all-agy")
+
+            cfg = config_store.load_global_config(gdir)
+            fake_catalog = {
+                "dsh": {
+                    "magpie": {
+                        "models": [
+                            {"id": "workbuddy-ai/deepseek-v4.1-flash", "efforts": ["low", "medium", "high", "max"]},
+                            {"id": "workbuddy-ai/hy4flash-free", "efforts": ["high"]},
+                        ]
+                    }
+                }
+            }
+            cands_inherit = runner_engine.resolve_pool_candidates(
+                cfg, "dsh-coding", target_effort="", catalog=fake_catalog
+            )
+            self.assertEqual([(c["model"], c["effort"]) for c in cands_inherit], [
+                ("workbuddy-ai/deepseek-v4.1-flash", "medium"),
+                ("workbuddy-ai/hy4flash-free", "high"),
+            ])
+            cands_override = runner_engine.resolve_pool_candidates(
+                cfg, "dsh-coding", target_effort="max", catalog=fake_catalog
+            )
+            self.assertEqual([(c["model"], c["effort"]) for c in cands_override], [
+                ("workbuddy-ai/deepseek-v4.1-flash", "max"),
+                ("workbuddy-ai/hy4flash-free", "high"),
+            ])
+
+            config_store.delete_profile(gdir, "coding-tier")
+            del_pool = config_store.delete_pool(gdir, "dsh-coding")
+            self.assertTrue(del_pool["ok"])
+
+    def test_dual_level_health_isolation_and_partial_cooldown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp) / "global"
+            config_store.load_global_config(gdir, create_if_missing=True)
+            config_store.create_pool(
+                gdir,
+                "magpie-mix",
+                agent="dsh",
+                routes=[
+                    {"id": "r_bad", "provider": "magpie", "model": "bad-model-id", "effort": "high", "priority": 1},
+                    {"id": "r_good", "provider": "magpie", "model": "workbuddy-ai/deepseek-v4.1-flash", "effort": "max", "priority": 2},
+                ],
+            )
+            config_store.create_profile(
+                gdir,
+                "mix-prof",
+                targets=[{"id": "t_mix", "agent": "dsh", "route_mode": "pool", "provider_pool": "magpie-mix", "effort": ""}],
+            )
+            cfg = config_store.load_global_config(gdir)
+            seen: list[str] = []
+
+            def fake_exec(target: dict[str, Any]) -> dict[str, Any]:
+                seen.append(str(target.get("model")))
+                if target.get("model") == "bad-model-id":
+                    return {"ok": False, "error": 'UNKNOWN_MODEL: pi-ai provider "magpie" has no configured model "bad-model-id"'}
+                return {"ok": True, "response_text": "good ok"}
+
+            res = runner_engine.execute_profile_targets(
+                global_dir=gdir,
+                global_cfg=cfg,
+                profile_name="mix-prof",
+                prompt="hi",
+                repo_root=Path(tmp),
+                state_dir=Path(tmp),
+                invoke_target_fn=fake_exec,
+                discover_providers_fn=lambda: {
+                    "magpie": {
+                        "name": "Magpie",
+                        "models": [{"id": "bad-model-id"}, {"id": "workbuddy-ai/deepseek-v4.1-flash"}],
+                    }
+                },
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(seen, ["bad-model-id", "workbuddy-ai/deepseek-v4.1-flash"])
+            self.assertEqual(res["model_used"], "workbuddy-ai/deepseek-v4.1-flash")
+
+            hmap = runner_engine.get_provider_health(gdir)
+            self.assertIn("dsh:magpie::bad-model-id", hmap)
+            self.assertNotEqual(hmap["dsh:magpie::bad-model-id"]["effective_status"], "healthy")
+            summary = runner_engine.summarize_provider_health(hmap)
+            self.assertEqual(summary["dsh:magpie"]["effective_status"], "healthy")
+            self.assertEqual(summary["dsh:magpie"]["rollup_status"], "partial_cooldown")
+
+            runner_engine.record_endpoint_outcome(
+                gdir, "dsh", "magpie", "workbuddy-ai/deepseek-v4.1-flash", ok=False, error_text="API error (403): Insufficient account balance"
+            )
+            hmap2 = runner_engine.get_provider_health(gdir)
+            self.assertEqual(hmap2["dsh:magpie"]["status"], "disabled_balance")
+
+            cleared = runner_engine.reset_provider_health(gdir, "dsh:magpie")
+            self.assertGreaterEqual(cleared, 2)
+
+    def test_v22_cli_commands_and_dsh_providers_zero_side_effect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_dir = root / "empty-repo"
+            repo_dir.mkdir(parents=True, exist_ok=True)
+            gdir = root / "global"
+            config_store.load_global_config(gdir, create_if_missing=True)
+
+            with (
+                mock.patch.object(ctl, "discover_dsh_providers", return_value={}),
+                mock.patch.object(
+                    ctl,
+                    "inspect_dsh_profile_drift",
+                    return_value={"profiles_found": [], "in_sync": True, "drifted_providers": [], "missing_in": {}},
+                ),
+                mock.patch.object(
+                    ctl,
+                    "discover_available_models",
+                    return_value={"agy": ["gemini-4-neon"], "claude": ["opus"], "codex": [], "dsh": []},
+                ),
+            ):
+                old_cwd = Path.cwd()
+                try:
+                    os.chdir(repo_dir)
+                    buf0 = io.StringIO()
+                    with contextlib.redirect_stdout(buf0):
+                        rc = ctl.main(["dsh-providers", "--json"])
+                    self.assertEqual(rc, 0)
+                finally:
+                    os.chdir(old_cwd)
+                self.assertFalse((repo_dir / ".agent-scheduler").exists())
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = ctl.main(["--global-dir", str(gdir), "status", "--json"])
+                self.assertEqual(rc, 0)
+                status_obj = json.loads(buf.getvalue())
+                self.assertTrue(status_obj["ok"])
+                self.assertEqual(status_obj["schema_version"], 3)
+
+                buf2 = io.StringIO()
+                with contextlib.redirect_stdout(buf2):
+                    rc2 = ctl.main([
+                        "--global-dir", str(gdir), "pool", "add-route", "dsh_default",
+                        "--provider", "no-such-prov", "--model", "foo", "--json"
+                    ])
+                self.assertEqual(rc2, 1)
+                err_obj = json.loads(buf2.getvalue())
+                self.assertFalse(err_obj["ok"])
+                self.assertIn("valid_providers", err_obj)
+
+                buf3 = io.StringIO()
+                with contextlib.redirect_stdout(buf3):
+                    rc3 = ctl.main([
+                        "--global-dir", str(gdir), "provider", "set", "dsh:qimux03x", "--concurrency", "4", "--json"
+                    ])
+                self.assertEqual(rc3, 0)
+                set_obj = json.loads(buf3.getvalue())
+                self.assertTrue(set_obj["ok"])
+                self.assertEqual(set_obj["setting"]["max_concurrency"], 4)
+
+    def test_v22_web_console_pool_profile_provider_settings_and_smoke(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gdir = root / "global"
+            config_store.load_global_config(gdir, create_if_missing=True)
+            dsh_home = root / "dsh_home"
+            prof_dir = dsh_home / "profiles" / "desktop"
+            prof_dir.mkdir(parents=True, exist_ok=True)
+            (prof_dir / "cordis.patch.yml").write_text(
+                yaml.safe_dump(
+                    [
+                        {
+                            "id": "llm-pi-ai",
+                            "config": {
+                                "providers": {
+                                    "magpie": {
+                                        "displayName": "Magpie",
+                                        "api": "openai-completions",
+                                        "baseURL": "http://127.0.0.1:3425/v1",
+                                        "apiKeyEnv": "MAGPIE_KEY",
+                                        "models": [{"id": "workbuddy-ai/deepseek-v4.1-flash", "name": "Flash"}],
+                                    }
+                                }
+                            },
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            smoke_seen: list[tuple[str, str, str]] = []
+
+            def fake_smoke(ag: str, prov: str, _cfg: dict[str, Any], *, model: str = "", **_: Any) -> dict[str, Any]:
+                smoke_seen.append((ag, prov, model))
+                return {"ok": True, "runner": ag, "provider": prov, "model": model, "summary": "OK", "elapsed_sec": 0.4}
+
+            with mock.patch.object(
+                ctl,
+                "discover_available_models",
+                return_value={"agy": ["gemini-4-neon"], "claude": ["opus"], "codex": [], "dsh": ["workbuddy-ai/deepseek-v4.1-flash"]},
+            ):
+                server, ctx, url = web_console.create_console_server(
+                    gdir,
+                    port=0,
+                    token="tok22",
+                    smoke_fn=fake_smoke,
+                    dsh_home=dsh_home,
+                )
+                t = threading.Thread(target=server.serve_forever, daemon=True)
+                t.start()
+                base = url.split("/?")[0]
+
+                def req_json(method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+                    data = None if body is None else json.dumps(body).encode("utf-8")
+                    req = urllib.request.Request(
+                        f"{base}{path}",
+                        data=data,
+                        method=method,
+                        headers={"X-Scheduler-Token": "tok22", "Content-Type": "application/json"},
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as exc:
+                        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+                try:
+                    sc, state = req_json("GET", "/api/state")
+                    self.assertEqual(sc, 200)
+                    self.assertIn("catalog", state)
+                    self.assertIn("provider_health_summary", state)
+
+                    sc, p_cr = req_json("POST", "/api/pool/create", {"name": "dsh-test", "agent": "dsh", "display_name": "Test Pool"})
+                    self.assertEqual(sc, 200)
+                    self.assertTrue(p_cr["ok"])
+
+                    sc, p_sv = req_json(
+                        "POST",
+                        "/api/pool/save",
+                        {
+                            "name": "dsh-test",
+                            "routes": [
+                                {"id": "r1", "provider": "magpie", "model": "workbuddy-ai/deepseek-v4.1-flash", "effort": "high", "enabled": True}
+                            ],
+                        },
+                    )
+                    self.assertEqual(sc, 200)
+                    self.assertTrue(p_sv["ok"])
+
+                    sc, pr_cr = req_json("POST", "/api/profile/create", {"name": "direct-dsh"})
+                    self.assertEqual(sc, 200)
+                    sc, pr_sv = req_json(
+                        "POST",
+                        "/api/profile/save",
+                        {
+                            "name": "direct-dsh",
+                            "description": "Direct",
+                            "targets": [
+                                {"id": "d1", "agent": "dsh", "route_mode": "direct", "provider": "magpie", "model": "workbuddy-ai/deepseek-v4.1-flash", "effort": "max", "enabled": True}
+                            ],
+                        },
+                    )
+                    self.assertEqual(sc, 200)
+                    self.assertTrue(pr_sv["ok"])
+
+                    sc, ps_res = req_json(
+                        "POST",
+                        "/api/provider/settings",
+                        {"provider_key": "dsh:magpie", "enabled": True, "max_concurrency": 3},
+                    )
+                    self.assertEqual(sc, 200)
+                    self.assertIn("dsh:magpie", ps_res["updated"])
+
+                    sc, smk = req_json("POST", "/api/provider/smoke", {"targets": ["dsh:magpie:workbuddy-ai/deepseek-v4.1-flash"]})
+                    self.assertEqual(sc, 200)
+                    self.assertEqual(smoke_seen, [("dsh", "magpie", "workbuddy-ai/deepseek-v4.1-flash")])
+                    self.assertTrue(smk["all_ok"])
+                    self.assertEqual(len(smk["results"]), 1)
+
+                    sc, _ = req_json("POST", "/api/profile/delete", {"name": "direct-dsh"})
+                    self.assertEqual(sc, 200)
+                    sc, _ = req_json("POST", "/api/pool/delete", {"name": "dsh-test"})
+                    self.assertEqual(sc, 200)
+                finally:
+                    server.shutdown()
+                    server.server_close()
 
 
 if __name__ == "__main__":
