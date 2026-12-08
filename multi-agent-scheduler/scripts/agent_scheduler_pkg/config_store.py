@@ -27,12 +27,17 @@ MAX_SNAPSHOTS = 30
 _AGY_EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh)$", re.IGNORECASE)
 
 
+def agy_model_supports_effort(model: str) -> bool:
+    """Return False for compound agy Orchestrator models, which reject CLI --effort flags."""
+    return "orchestrator" not in (model or "").strip().lower()
+
+
 def normalize_agy_model_name(model: str, effort: str = "") -> str:
     """Strip trailing intensity suffixes from agy model IDs when an explicit effort flag is provided."""
     clean = (model or "").strip()
     if not clean:
         return ""
-    if (effort or "").strip():
+    if (effort or "").strip() and agy_model_supports_effort(clean):
         clean = _AGY_EFFORT_SUFFIX_RE.sub("", clean)
     return clean
 

@@ -1374,11 +1374,20 @@ def discover_available_models(
                 out.append(s)
         return out
 
-    agy_defaults = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "claude-opus-5-5", "claude-sonnet-5-5"]
+    agy_defaults = [
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-argon",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+    ]
     agy_raw: list[str] = []
     if agy_models_fn is not None:
         try:
-            agy_raw = [config_store.normalize_agy_model_name(m, "high") for m in (agy_models_fn() or [])]
+            agy_raw = [config_store.normalize_agy_model_name(str(m).split()[0], "high") for m in (agy_models_fn() or []) if str(m).strip()]
         except Exception:
             agy_raw = []
     elif probe_agy:
@@ -1439,6 +1448,112 @@ def discover_available_models(
         "claude": claude_models,
         "codex": codex_models,
     }
+
+
+AGY_MODEL_METADATA: list[dict[str, Any]] = [
+    {"id": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)", "efforts": False},
+    {"id": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)", "efforts": False},
+    {"id": "gemini-pro-orchestrator-argon", "name": "Orchestrator (Argon)", "efforts": False},
+    {"id": "gemini-4-neon", "name": "Gemini 4 Neon", "efforts": ["low", "medium", "high", "xhigh"]},
+    {"id": "gemini-4-carbon", "name": "Gemini 4 Carbon", "efforts": ["low", "medium", "high"]},
+    {"id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen", "efforts": ["low", "medium", "high", "xhigh"]},
+    {"id": "claude-opus-5-5", "name": "Claude Opus 5.5", "efforts": ["low", "medium", "high"]},
+    {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5", "efforts": ["low", "medium", "high"]},
+]
+_AGY_KNOWN_META: dict[str, dict[str, Any]] = {str(m["id"]): dict(m) for m in AGY_MODEL_METADATA}
+_AGY_EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
+
+
+def discover_agy_catalog_metadata(
+    *,
+    probe_agy: bool = False,
+    agy_models_fn: Callable[[], list[str]] | None = None,
+    home_dir: Path | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Return structured agy models (display names + real efforts) and synced CLI Orchestrator settings."""
+    home = Path(home_dir).expanduser() if home_dir else Path.home()
+    cli_settings: dict[str, Any] = {}
+    settings_path = home / ".gemini" / "antigravity-cli" / "settings.json"
+    if settings_path.is_file():
+        try:
+            raw_obj = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_obj, dict):
+                if isinstance(raw_obj.get("model"), str) and raw_obj["model"].strip():
+                    cli_settings["model"] = raw_obj["model"].strip()
+                if isinstance(raw_obj.get("orchestrator"), dict):
+                    orch_raw = raw_obj["orchestrator"]
+                    cli_settings["orchestrator"] = {
+                        k: str(orch_raw.get(k) or "").strip()
+                        for k in ("planner", "executor")
+                        if str(orch_raw.get(k) or "").strip()
+                    }
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    raw_lines: list[str] = []
+    if agy_models_fn is not None:
+        try:
+            raw_lines = [str(x).strip() for x in (agy_models_fn() or []) if str(x).strip()]
+        except Exception:
+            raw_lines = []
+    elif probe_agy:
+        agy_bin = resolve_runner_binary("agy")
+        if agy_bin:
+            try:
+                proc = runner_engine.run_subprocess_tree([agy_bin, "models"], "", Path.cwd(), 15.0)
+                text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+                raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            except Exception:
+                raw_lines = []
+
+    if not raw_lines:
+        return ([dict(m) for m in AGY_MODEL_METADATA], cli_settings)
+
+    order_ids: list[str] = []
+    efforts_by_id: dict[str, list[str]] = {}
+    labels_by_id: dict[str, str] = {}
+    for line in raw_lines:
+        if line.startswith(("Fetching", "Usage", "Available", "agy ")):
+            continue
+        parts = re.split(r"\t+|\s{2,}", line, maxsplit=1)
+        tok = parts[0].strip()
+        if not re.match(r"^[a-z0-9][a-z0-9._-]{2,}$", tok, re.I):
+            continue
+        label_raw = parts[1].strip() if len(parts) > 1 else ""
+        base_id = config_store.normalize_agy_model_name(tok, "high")
+        if base_id not in order_ids:
+            order_ids.append(base_id)
+        m_suf = re.search(r"-(low|medium|high|xhigh|max)$", tok, re.I)
+        if m_suf and config_store.agy_model_supports_effort(base_id):
+            eff_tok = m_suf.group(1).lower()
+            bucket = efforts_by_id.setdefault(base_id, [])
+            if eff_tok not in bucket:
+                bucket.append(eff_tok)
+        if label_raw and base_id not in labels_by_id:
+            cleaned_label = re.sub(r"\s*\((?:Low|Medium|High|XHigh|Max)\)\s*$", "", label_raw, flags=re.I).strip()
+            labels_by_id[base_id] = cleaned_label or label_raw
+
+    if not order_ids:
+        return ([dict(m) for m in AGY_MODEL_METADATA], cli_settings)
+
+    out_models: list[dict[str, Any]] = []
+    for mid in order_ids:
+        known = _AGY_KNOWN_META.get(mid) or {}
+        if not config_store.agy_model_supports_effort(mid):
+            effs: list[str] | bool = False
+        elif efforts_by_id.get(mid):
+            found = efforts_by_id[mid]
+            effs = [e for e in _AGY_EFFORT_ORDER if e in found] + [e for e in found if e not in _AGY_EFFORT_ORDER]
+        else:
+            effs = known.get("efforts", ["low", "medium", "high"])
+        out_models.append(
+            {
+                "id": mid,
+                "name": labels_by_id.get(mid) or str(known.get("name") or mid),
+                "efforts": effs,
+            }
+        )
+    return out_models, cli_settings
 
 
 def _dedupe_catalog_models(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1546,14 +1661,23 @@ def build_unified_catalog(
             default_conc=2,
         )
 
-    agy_models = [
-        {
-            "id": mid,
-            "name": mid,
-            "efforts": ["low", "medium", "high"] if "carbon" in mid else ["low", "medium", "high", "xhigh", "max"],
-        }
-        for mid in (avail.get("agy") or ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"])
-    ]
+    if available_models is not None and agy_models_fn is None:
+        agy_models = []
+        for mid in (avail.get("agy") or [m["id"] for m in AGY_MODEL_METADATA]):
+            known = _AGY_KNOWN_META.get(mid) or {}
+            effs = (
+                False
+                if not config_store.agy_model_supports_effort(mid)
+                else known.get("efforts", ["low", "medium", "high"] if "carbon" in mid else ["low", "medium", "high", "xhigh"])
+            )
+            agy_models.append({"id": mid, "name": str(known.get("name") or mid), "efforts": effs})
+        _, agy_settings = discover_agy_catalog_metadata(probe_agy=False, home_dir=home_dir)
+    else:
+        agy_models, agy_settings = discover_agy_catalog_metadata(
+            probe_agy=probe_agy,
+            agy_models_fn=agy_models_fn,
+            home_dir=home_dir,
+        )
     catalog["agy"]["native"] = _entry(
         "agy",
         "native",
@@ -1564,6 +1688,8 @@ def build_unified_catalog(
         default_enabled=True,
         default_conc=4,
     )
+    if agy_settings:
+        catalog["agy"]["native"]["cli_settings"] = agy_settings
 
     claude_models = [
         {"id": mid, "name": mid, "efforts": ["off", "low", "medium", "high", "max"]}
@@ -1966,6 +2092,8 @@ def build_runner_invocation(
         raw_model = str(prof.get("model") or "").strip()
         effort = str(prof.get("effort") or "").strip()
         model = config_store.normalize_agy_model_name(raw_model, effort)
+        if not config_store.agy_model_supports_effort(model):
+            effort = ""
         skip_perms = bool(prof.get("skip_permissions", True))
         cmd = [binary, "--input-format", "stream-json", "--output-format", "stream-json", "--mode", mode, "--print-timeout", f"{timeout_seconds}s"]
         if model:
@@ -3068,6 +3196,13 @@ def run_tick(
                 runner_fn=runner_fn,
             )
             triggered.append(res)
+    if not dry_run and runner_fn is None and spawner_fn is None:
+        try:
+            gdir = config_store.resolve_global_dir(global_dir)
+            if (gdir / "global.json").is_file():
+                quality_gate.maybe_auto_prune_daily(gdir, now_utc=ref)
+        except Exception:
+            pass
     return {"ok": True, "utc": to_utc_iso(ref), "operator_time": format_operator_time(ref, reg.get("operator_timezone", "Asia/Shanghai")), "triggered": triggered}
 
 
@@ -3658,13 +3793,15 @@ def _handle_v2_cli(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
                     val = validate_endpoint_against_catalog(cat, ag, prov, mod, eff)
                     if not val.get("ok"):
                         return val
+                if ag == "agy" and not config_store.agy_model_supports_effort(mod):
+                    eff = ""
                 tgt = {
                     "id": args.target_id or f"{ag}-{prov}",
                     "agent": ag,
                     "route_mode": "direct",
                     "provider": prov,
                     "model": mod,
-                    "effort": eff or "high",
+                    "effort": eff if (ag == "agy" and not config_store.agy_model_supports_effort(mod)) else (eff or "high"),
                     "enabled": args.enabled == "true",
                 }
             idx_val = args.index if args.index >= 0 else None
@@ -3859,8 +3996,17 @@ def _handle_v2_cli(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
             res = config_store.save_global_config(gdir, cfg, actor="cli", reason=f"provider:concurrency:{pname}")
             return {"ok": True, "provider": pname, "max_concurrency": int(args.max_concurrency), "snapshot_id": res["snapshot_id"]}
         if subcmd == "reset":
-            cleared = runner_engine.reset_provider_health(gdir, args.provider or "")
-            return {"ok": True, "cleared": cleared, "provider": args.provider or "all"}
+            target_key = (args.provider or "").strip()
+            cleared = runner_engine.reset_provider_health(gdir, target_key)
+            for pkey, pset in (cfg.get("provider_settings") or {}).items():
+                if not isinstance(pset, dict) or pset.get("enabled") is not False:
+                    continue
+                if target_key and pkey != target_key:
+                    continue
+                runner_engine.set_provider_manual_status(
+                    gdir, pkey, enabled=False, reason=str(pset.get("disabled_reason") or "manual")
+                )
+            return {"ok": True, "cleared": cleared, "provider": target_key or "all"}
 
     if cmd == "task-route":
         subcmd = getattr(args, "subcmd", None) or "list"
@@ -3923,6 +4069,14 @@ def _handle_v2_cli(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
             return {"ok": True, "count": len(snaps), "snapshots": snaps}
         if subcmd == "rollback":
             return config_store.rollback_global_config(gdir, args.snapshot_id, actor="cli")
+        if subcmd == "prune":
+            return quality_gate.prune_storage(
+                gdir,
+                audit_days=args.audit_days,
+                config_audit_days=args.config_days,
+                run_file_days=args.run_days,
+                dry_run=args.dry_run,
+            )
 
     return {"ok": False, "error": f"Unknown command: {cmd}"}
 
@@ -4297,6 +4451,12 @@ def main(argv: list[str] | None = None) -> int:
     au_rb = aud_sub.add_parser("rollback")
     au_rb.add_argument("--snapshot-id", default="")
     au_rb.add_argument("--json", action="store_true")
+    au_pr = aud_sub.add_parser("prune")
+    au_pr.add_argument("--audit-days", type=int, default=60)
+    au_pr.add_argument("--config-days", type=int, default=90)
+    au_pr.add_argument("--run-days", type=int, default=30)
+    au_pr.add_argument("--dry-run", action="store_true")
+    au_pr.add_argument("--json", action="store_true")
 
     p_ui = sub.add_parser("ui")
     p_ui.add_argument("--host", default="127.0.0.1")

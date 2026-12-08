@@ -2212,6 +2212,197 @@ class TestMultiAgentScheduler(unittest.TestCase):
                     server.shutdown()
                     server.server_close()
 
+    def test_v221_agy_orchestrator_catalog_and_omits_effort_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gdir = root / "global"
+            fake_home = root / "home"
+            cli_dir = fake_home / ".gemini" / "antigravity-cli"
+            cli_dir.mkdir(parents=True, exist_ok=True)
+            (cli_dir / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "model": "Orchestrator (Neon)",
+                        "orchestrator": {"planner": "Gemini 4 Neon (XHigh)", "executor": "Gemini 4 Hydrogen (XHigh)"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            config_store.load_global_config(gdir, create_if_missing=True)
+            fake_agy_lines = [
+                "gemini-4-neon-low\tGemini 4 Neon (Low)",
+                "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+                "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+                "gemini-pro-orchestrator\tOrchestrator (Carbon)",
+            ]
+            with mock.patch.object(ctl, "discover_dsh_providers", return_value={}):
+                cat = ctl.build_unified_catalog(
+                    gdir,
+                    probe_agy=False,
+                    agy_models_fn=lambda: fake_agy_lines,
+                    home_dir=fake_home,
+                )
+            native = cat["agy"]["native"]
+            self.assertEqual(native["cli_settings"]["model"], "Orchestrator (Neon)")
+            by_id = {m["id"]: m for m in native["models"]}
+            self.assertIs(by_id["gemini-pro-orchestrator-neon"]["efforts"], False)
+            self.assertEqual(by_id["gemini-pro-orchestrator-neon"]["name"], "Orchestrator (Neon)")
+            self.assertEqual(by_id["gemini-4-neon"]["efforts"], ["low", "xhigh"])
+
+            cmd_orch, _, _ = ctl.build_runner_invocation(
+                "agy",
+                "agy",
+                "hello",
+                root,
+                60,
+                profile_cfg={"mode": "accept-edits", "model": "gemini-pro-orchestrator-neon", "effort": "high"},
+            )
+            self.assertEqual(cmd_orch[cmd_orch.index("--model") + 1], "gemini-pro-orchestrator-neon")
+            self.assertNotIn("--effort", cmd_orch)
+
+            config_store.create_profile(
+                gdir,
+                "orch-test",
+                targets=[
+                    {
+                        "id": "agy-orch",
+                        "agent": "agy",
+                        "route_mode": "direct",
+                        "provider": "native",
+                        "model": "gemini-pro-orchestrator-neon",
+                        "effort": "high",
+                        "enabled": True,
+                    }
+                ],
+            )
+            cfg = config_store.load_global_config(gdir)
+            captured: list[dict[str, Any]] = []
+
+            def fake_exec(spec: dict[str, Any]) -> dict[str, Any]:
+                captured.append(spec)
+                return {"ok": True, "response_text": "OK"}
+
+            res = runner_engine.execute_profile_targets(
+                global_dir=gdir,
+                global_cfg=cfg,
+                profile_name="orch-test",
+                prompt="hi",
+                repo_root=root,
+                state_dir=root,
+                invoke_target_fn=fake_exec,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(captured[0]["model"], "gemini-pro-orchestrator-neon")
+            self.assertEqual(captured[0]["effort"], "")
+
+    def test_v221_reset_health_preserves_manual_disabled_providers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gdir = root / "global"
+            config_store.load_global_config(gdir, create_if_missing=True)
+            config_store.set_provider_setting(gdir, "dsh:codekey-copy", enabled=False, disabled_reason="403_balance")
+            runner_engine.set_provider_manual_status(gdir, "dsh:codekey-copy", enabled=False, reason="403_balance")
+            runner_engine.record_endpoint_outcome(gdir, "dsh", "codekey", "deepseek-v4.1-flash", ok=False, error_text="API error (503)")
+
+            server, _ctx, url = web_console.create_console_server(
+                gdir,
+                port=0,
+                token="tok221",
+                discover_dsh_fn=lambda: {},
+                discover_models_fn=lambda _d, _r: {"agy": ["gemini-4-neon"], "claude": ["opus"], "codex": [], "dsh": []},
+            )
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            base = url.split("/?")[0]
+            try:
+                req = urllib.request.Request(
+                    f"{base}/api/provider/update",
+                    data=json.dumps({"reset_all_health": True}).encode("utf-8"),
+                    method="POST",
+                    headers={"X-Scheduler-Token": "tok221", "Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(body["ok"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            h = runner_engine.get_provider_health(gdir)
+            self.assertEqual(h["dsh:codekey"]["effective_status"], "healthy")
+            self.assertEqual(h["dsh:codekey-copy"]["effective_status"], "disabled_manual")
+
+    def test_v221_audit_pagination_and_storage_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gdir = root / "global"
+            repo = root / "peng-repo"
+            runs_dir = repo / ".soho-state" / "runs"
+            runs_dir.mkdir(parents=True, exist_ok=True)
+            config_store.register_repo(gdir, repo, slug="peng", adapter="pengbridge", state_rel=".soho-state")
+
+            now = dt.datetime(2026, 12, 8, 12, 0, tzinfo=dt.timezone.utc)
+            old_ts = now - dt.timedelta(days=75)
+            for idx in range(25):
+                ts = old_ts if idx < 5 else (now - dt.timedelta(minutes=idx))
+                quality_gate.record_audit_run(
+                    gdir,
+                    repo_slug="peng",
+                    task_id="task-alpha" if idx % 2 == 0 else "task-beta",
+                    slot_key=f"s-{idx}",
+                    routing_reason="mode:canary_selected",
+                    profile_used="deep-work",
+                    agent_used="dsh",
+                    provider_used="magpie",
+                    model_used="workbuddy-ai/deepseek-v4.1-flash",
+                    effort_used="max",
+                    elapsed_sec=1.2,
+                    l1_passed=(idx != 7),
+                    l1_score=0 if idx == 7 else 100,
+                    l1_hard_fails=[],
+                    l1_anomaly_flags=[],
+                    retried_same_profile=False,
+                    escalated=False,
+                    escalation_profile="escalation-pro",
+                    l2_invoked=False,
+                    l2_verdict="",
+                    l2_reason="",
+                    final_status="failed" if idx == 7 else "succeeded",
+                    summary="ok",
+                    now_utc=ts,
+                )
+
+            for i in range(60):
+                fp = runs_dir / f"r-{i:02d}.json"
+                fp.write_text("{}", encoding="utf-8")
+                mtime = (old_ts if i < 55 else now).timestamp()
+                os.utime(fp, (mtime, mtime))
+
+            self.assertEqual(quality_gate.count_audit_runs(gdir, repo_slug="peng"), 25)
+            self.assertEqual(quality_gate.count_audit_runs(gdir, repo_slug="peng", status="failed"), 1)
+            page2 = quality_gate.list_audit_runs(gdir, repo_slug="peng", q="alpha", limit=5, offset=5)
+            self.assertEqual(len(page2), 5)
+
+            dry = quality_gate.prune_storage(
+                gdir, audit_days=60, config_audit_days=90, run_file_days=30, keep_min_runs_per_repo=50, dry_run=True, now_utc=now
+            )
+            self.assertEqual(dry["deleted_audit_runs"], 5)
+            self.assertEqual(dry["deleted_run_files"], 10)
+            self.assertEqual(len(list(runs_dir.glob("*.json"))), 60)
+
+            real = quality_gate.prune_storage(
+                gdir, audit_days=60, config_audit_days=90, run_file_days=30, keep_min_runs_per_repo=50, dry_run=False, now_utc=now
+            )
+            self.assertEqual(real["deleted_audit_runs"], 5)
+            self.assertEqual(real["deleted_run_files"], 10)
+            self.assertEqual(quality_gate.count_audit_runs(gdir, repo_slug="peng"), 20)
+            self.assertEqual(len(list(runs_dir.glob("*.json"))), 50)
+
+            first_daily = quality_gate.maybe_auto_prune_daily(gdir, now_utc=now)
+            self.assertIsNotNone(first_daily)
+            second_daily = quality_gate.maybe_auto_prune_daily(gdir, now_utc=now)
+            self.assertIsNone(second_daily)
+
 
 if __name__ == "__main__":
     unittest.main()

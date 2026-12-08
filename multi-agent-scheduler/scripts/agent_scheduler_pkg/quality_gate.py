@@ -11,7 +11,7 @@ import sys
 from typing import Any, Callable
 import uuid
 
-from .config_store import open_health_db, resolve_global_dir, to_utc_iso, utc_now
+from .config_store import file_lock, load_global_config, open_health_db, resolve_global_dir, to_utc_iso, utc_now
 from .runner_engine import execute_profile_targets, record_task_quality_outcome
 
 VALID_L2_VERDICTS = ("PASS", "ESCALATE_RERUN", "BLOCK_NOTIFY")
@@ -560,13 +560,13 @@ def record_l3_spot_audit(
     return {"ok": True, "spot_id": spot_id, "score": bounded_score}
 
 
-def list_audit_runs(
-    global_dir: str | Path | None = None,
+def _audit_runs_where(
     *,
     repo_slug: str = "",
     task_id: str = "",
-    limit: int = 20,
-) -> list[dict[str, Any]]:
+    status: str = "",
+    q: str = "",
+) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
     if repo_slug:
@@ -575,12 +575,50 @@ def list_audit_runs(
     if task_id:
         clauses.append("task_id = ?")
         params.append(task_id)
+    st_clean = (status or "").strip()
+    if st_clean:
+        clauses.append("final_status = ?")
+        params.append(st_clean)
+    q_clean = (q or "").strip()
+    if q_clean:
+        like = f"%{q_clean}%"
+        clauses.append("(task_id LIKE ? OR profile_used LIKE ? OR provider_used LIKE ? OR agent_used LIKE ?)")
+        params.extend([like, like, like, like])
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    params.append(max(1, int(limit)))
+    return where, params
+
+
+def count_audit_runs(
+    global_dir: str | Path | None = None,
+    *,
+    repo_slug: str = "",
+    task_id: str = "",
+    status: str = "",
+    q: str = "",
+) -> int:
+    where, params = _audit_runs_where(repo_slug=repo_slug, task_id=task_id, status=status, q=q)
+    with open_health_db(global_dir) as conn:
+        row = conn.execute(f"SELECT COUNT(*) AS c FROM audit_runs {where}", params).fetchone()
+    return int(row["c"]) if row else 0
+
+
+def list_audit_runs(
+    global_dir: str | Path | None = None,
+    *,
+    repo_slug: str = "",
+    task_id: str = "",
+    status: str = "",
+    q: str = "",
+    limit: int = 20,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    where, params = _audit_runs_where(repo_slug=repo_slug, task_id=task_id, status=status, q=q)
+    lim = max(1, int(limit))
+    off = max(0, int(offset))
     with open_health_db(global_dir) as conn:
         rows = conn.execute(
-            f"SELECT * FROM audit_runs {where} ORDER BY created_at_utc DESC LIMIT ?",
-            params,
+            f"SELECT * FROM audit_runs {where} ORDER BY created_at_utc DESC LIMIT ? OFFSET ?",
+            [*params, lim, off],
         ).fetchall()
     out: list[dict[str, Any]] = []
     for r in rows:
@@ -704,3 +742,135 @@ def build_profile_scorecard(
         "by_profile": by_profile,
         "open_circuit_breakers": breakers,
     }
+
+
+def prune_storage(
+    global_dir: str | Path | None = None,
+    *,
+    audit_days: int = 60,
+    config_audit_days: int = 90,
+    run_file_days: int = 30,
+    keep_min_runs_per_repo: int = 50,
+    dry_run: bool = False,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Prune expired SQLite audit rows and aged per-repo run JSON/log artifacts safely."""
+    gdir = resolve_global_dir(global_dir)
+    ref = now_utc or utc_now()
+    audit_cutoff = to_utc_iso(ref - dt.timedelta(days=max(1, int(audit_days))))
+    cfg_cutoff = to_utc_iso(ref - dt.timedelta(days=max(1, int(config_audit_days))))
+    run_cutoff_ts = (ref - dt.timedelta(days=max(1, int(run_file_days)))).timestamp()
+    keep_n = max(0, int(keep_min_runs_per_repo))
+
+    deleted_audit_runs = 0
+    deleted_l3 = 0
+    deleted_config_audit = 0
+    with open_health_db(gdir) as conn:
+        if dry_run:
+            deleted_audit_runs = int(
+                (conn.execute("SELECT COUNT(*) FROM audit_runs WHERE created_at_utc < ?", (audit_cutoff,)).fetchone() or [0])[0]
+            )
+            deleted_l3 = int(
+                (conn.execute("SELECT COUNT(*) FROM l3_spot_audits WHERE created_at_utc < ?", (audit_cutoff,)).fetchone() or [0])[0]
+            )
+            deleted_config_audit = int(
+                (conn.execute("SELECT COUNT(*) FROM config_audit WHERE created_at_utc < ?", (cfg_cutoff,)).fetchone() or [0])[0]
+            )
+        else:
+            deleted_audit_runs = int(
+                conn.execute("DELETE FROM audit_runs WHERE created_at_utc < ?", (audit_cutoff,)).rowcount
+            )
+            deleted_l3 = int(
+                conn.execute("DELETE FROM l3_spot_audits WHERE created_at_utc < ?", (audit_cutoff,)).rowcount
+            )
+            deleted_config_audit = int(
+                conn.execute("DELETE FROM config_audit WHERE created_at_utc < ?", (cfg_cutoff,)).rowcount
+            )
+            conn.commit()
+            if (deleted_audit_runs + deleted_l3 + deleted_config_audit) > 0:
+                try:
+                    conn.execute("VACUUM")
+                except Exception:
+                    pass
+
+    deleted_run_files = 0
+    freed_bytes = 0
+    repo_details: dict[str, int] = {}
+    cfg = load_global_config(gdir, create_if_missing=False)
+    for slug, rmeta in (cfg.get("repos") or {}).items():
+        if not isinstance(rmeta, dict) or not str(rmeta.get("path") or "").strip():
+            continue
+        rroot = Path(str(rmeta["path"]))
+        if not rroot.is_dir():
+            continue
+        adapter = str(rmeta.get("adapter") or "standard")
+        state_rel = str(rmeta.get("state_rel") or (".soho-state" if adapter == "pengbridge" else ".agent-scheduler"))
+        runs_dir = (rroot / state_rel / "runs") if adapter == "pengbridge" else (rroot / state_rel / "logs" / "runs")
+        if not runs_dir.is_dir():
+            continue
+        files: list[tuple[float, int, Path]] = []
+        for fpath in runs_dir.rglob("*"):
+            if not fpath.is_file() or fpath.suffix.lower() not in {".json", ".log"}:
+                continue
+            try:
+                st = fpath.stat()
+                files.append((float(st.st_mtime), int(st.st_size), fpath))
+            except OSError:
+                continue
+        files.sort(key=lambda x: x[0], reverse=True)
+        removable = files[keep_n:] if keep_n > 0 else files
+        repo_removed = 0
+        for mtime, sz, fpath in removable:
+            if mtime < run_cutoff_ts:
+                if not dry_run:
+                    try:
+                        fpath.unlink()
+                    except OSError:
+                        continue
+                repo_removed += 1
+                deleted_run_files += 1
+                freed_bytes += sz
+        if repo_removed:
+            repo_details[str(slug)] = repo_removed
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "audit_cutoff_utc": audit_cutoff,
+        "run_cutoff_utc": to_utc_iso(ref - dt.timedelta(days=max(1, int(run_file_days)))),
+        "deleted_audit_runs": deleted_audit_runs,
+        "deleted_l3_spot_audits": deleted_l3,
+        "deleted_config_audit": deleted_config_audit,
+        "deleted_run_files": deleted_run_files,
+        "freed_bytes": freed_bytes,
+        "repos": repo_details,
+    }
+
+
+def maybe_auto_prune_daily(
+    global_dir: str | Path | None = None,
+    *,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any] | None:
+    """Run storage pruning at most once per UTC day via a lightweight marker file."""
+    gdir = resolve_global_dir(global_dir)
+    if not (gdir / "global.json").is_file():
+        return None
+    ref = now_utc or utc_now()
+    today_str = ref.strftime("%Y-%m-%d")
+    marker = gdir / "locks" / "last-prune-date.txt"
+    try:
+        if marker.is_file() and marker.read_text(encoding="utf-8").strip() == today_str:
+            return None
+    except OSError:
+        pass
+    with file_lock(gdir / "locks" / "auto-prune.lock"):
+        try:
+            if marker.is_file() and marker.read_text(encoding="utf-8").strip() == today_str:
+                return None
+        except OSError:
+            pass
+        res = prune_storage(gdir, now_utc=ref)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(today_str, encoding="utf-8")
+        return res

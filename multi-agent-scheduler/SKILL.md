@@ -24,8 +24,9 @@ Keep scheduled and recurring tasks inside your repository, and let agents inspec
 2. **Dual-level SQLite health isolation (`provider-health.db`)**:
    - Provider-wide outages (`401`/`403` balance or auth, `502`/`503`/`504`, `ECONNREFUSED`) record cooldown/disable at `agent:provider` level, blocking every model under that gateway.
    - Model-specific rejections (`UNKNOWN_MODEL`, capability mismatch, model-level quota) record failures at `agent:provider::model` level so sibling models on the same provider keep running (`partial_cooldown` summary).
-3. **Three-tier quality gate & OS tick safety**:
-   - Process-tree timeout termination (`taskkill /T /F` on Windows, `killpg` on POSIX), zero-token sandwich prechecks, deterministic L1 output verification + L2 read-only audit on anomalies, consecutive-failure circuit breakers back to `single_primary_profile`, and periodic L3 spot checks.
+3. **Three-tier quality gate, retention pruning & OS tick safety**:
+   - Process-tree timeout termination (`taskkill /T /F` on Windows, `killpg` on POSIX), zero-token sandwich prechecks, deterministic L1 output verification + L2 read-only audit on anomalies, consecutive-failure circuit breakers back to `single_primary_profile`, periodic L3 spot checks, and daily automatic retention pruning (`audit prune`).
+   - Compound `agy` Orchestrator models (`gemini-pro-orchestrator*`) expose `efforts: false` with synced `cli_settings`, so headless runners omit `--effort` automatically.
 4. **On-demand human review console (`agent-scheduler ui`)**:
    - Optional localhost-only (`127.0.0.1:8787`) token-gated UI (`总览` / `任务控制` / `档位与渠道池` / `日志与质检`) featuring a searchable grouped `(agent, provider, model)` picker and two-tab right panel (`路由池` / `供应商总控`).
 
@@ -64,6 +65,7 @@ agent-scheduler provider reset --provider dsh:magpie --json
 agent-scheduler mode set canary_split --primary-profile all-agy --json
 agent-scheduler task-route set daily-digest --repo my-repo --profile deep-work --escalation escalation-pro --json
 agent-scheduler audit report --repo my-repo --days 7 --json
+agent-scheduler audit prune --audit-days 60 --run-days 30 --dry-run --json
 agent-scheduler audit rollback --json
 agent-scheduler ui
 ```

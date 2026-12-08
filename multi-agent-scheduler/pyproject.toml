@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-scheduler"
-version = "2.2.0"
+version = "2.2.1"
 description = "Portable multi-agent repo task scheduler, three-layer profile router, quality gate, and local Web console."
 readme = "README.md"
 requires-python = ">=3.12"

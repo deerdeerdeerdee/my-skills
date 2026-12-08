@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterator
 import uuid
 
 from .config_store import (
+    agy_model_supports_effort,
     file_lock,
     open_health_db,
     read_json,
@@ -924,11 +925,14 @@ def execute_profile_targets(
                 else model
             )
             m_meta = next((m for m in models_meta if isinstance(m, dict) and m.get("id") == resolved_model), None)
-            resolved_effort = resolve_effort_for_model(
-                effort or "high",
-                "high",
-                m_meta.get("efforts") if m_meta else None,
-            )
+            if agent == "agy" and not agy_model_supports_effort(resolved_model):
+                resolved_effort = ""
+            else:
+                resolved_effort = resolve_effort_for_model(
+                    effort or "high",
+                    "high",
+                    m_meta.get("efforts") if m_meta else None,
+                )
             candidate_specs = [
                 {
                     "provider": prov_name,

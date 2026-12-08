@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 import webbrowser
 
 from .config_store import (
+    agy_model_supports_effort,
     create_pool,
     create_profile,
     delete_pool,
@@ -37,7 +38,7 @@ from .config_store import (
     set_task_route,
     unregister_repo,
 )
-from .quality_gate import build_profile_scorecard, list_audit_runs, record_l3_spot_audit
+from .quality_gate import build_profile_scorecard, count_audit_runs, list_audit_runs, prune_storage, record_l3_spot_audit
 from .repo_adapter import (
     add_repo_task,
     edit_repo_task,
@@ -153,9 +154,11 @@ def _pick_cheap_smoke_model(
         return "deepseek-v4.1-flash", None
 
     if clean:
+        if key == "agy" and not agy_model_supports_effort(clean):
+            return clean, False
         return clean, None
     if key == "agy":
-        return "gemini-4-hydrogen", ["low", "medium", "high", "xhigh", "max"]
+        return "gemini-4-hydrogen", ["low", "medium", "high", "xhigh"]
     if key == "claude":
         return "haiku", ["off", "low", "medium", "high", "max"]
     return (CHEAP_SMOKE_MODELS.get(key) or _configured_model(global_cfg, key, "")), None
@@ -194,7 +197,7 @@ def _default_smoke_probe(
         explicit_model=model,
         dsh_discovered=dsh_disc,
     )
-    resolved_eff = resolve_effort_for_model(effort or "low", "high", eff_meta) or "low"
+    resolved_eff = "" if eff_meta is False else (resolve_effort_for_model(effort or "low", "high", eff_meta) or "low")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -225,19 +228,22 @@ def _default_smoke_probe(
                 }
 
             if runner == "agy":
-                norm_mod = normalize_agy_model_name(chosen_model, resolved_eff)
-                prof = {"mode": "accept-edits", "model": norm_mod, "effort": resolved_eff, "skip_permissions": True}
+                is_orch = not agy_model_supports_effort(chosen_model)
+                agy_eff = "" if is_orch else resolved_eff
+                agy_to = 75 if is_orch else 45
+                norm_mod = normalize_agy_model_name(chosen_model, agy_eff)
+                prof = {"mode": "accept-edits", "model": norm_mod, "effort": agy_eff, "skip_permissions": True}
                 cmd, stdin_text, hint = scheduler_ctl.build_runner_invocation(
-                    "agy", binary, prompt, tmp_dir, 45, profile_cfg=prof
+                    "agy", binary, prompt, tmp_dir, agy_to, profile_cfg=prof
                 )
-                proc = scheduler_ctl._default_subprocess_runner(cmd, stdin_text, tmp_dir, 45)
+                proc = scheduler_ctl._default_subprocess_runner(cmd, stdin_text, tmp_dir, agy_to)
                 parsed = scheduler_ctl._parse_runner_output("agy", proc, default_hint=hint)
                 return {
                     "ok": bool(parsed.get("ok")),
                     "runner": "agy",
                     "provider": provider or "native",
                     "model": norm_mod,
-                    "effort": resolved_eff,
+                    "effort": agy_eff,
                     "elapsed_sec": round(time.monotonic() - t0, 2),
                     "error": str(parsed.get("error") or ""),
                 }
@@ -574,9 +580,12 @@ class ConsoleContext:
             available_models=avail,
             probe_agy=False,
         )
+        all_snaps = list_config_snapshots(self.global_dir)
+        op_tz = str((repo_snap or {}).get("operator_timezone") or "Asia/Shanghai")
         return {
             "ok": True,
             "global_dir": str(self.global_dir),
+            "operator_timezone": op_tz,
             "global_config": cfg,
             "provider_health": health,
             "provider_health_summary": health_summary,
@@ -589,8 +598,10 @@ class ConsoleContext:
             "selected_repo": chosen_slug,
             "repo_snapshot": repo_snap,
             "scorecard": build_profile_scorecard(self.global_dir, repo_slug=chosen_slug, days=7),
-            "audit_runs": list_audit_runs(self.global_dir, repo_slug=chosen_slug, limit=40),
-            "snapshots": list_config_snapshots(self.global_dir)[:15],
+            "audit_runs": list_audit_runs(self.global_dir, repo_slug=chosen_slug, limit=20, offset=0),
+            "audit_runs_total": count_audit_runs(self.global_dir, repo_slug=chosen_slug),
+            "snapshots": all_snaps[:10],
+            "snapshots_total": len(all_snaps),
         }
 
 
@@ -658,6 +669,49 @@ def _make_handler(ctx: ConsoleContext):
                 if parsed.path == "/api/state":
                     slug = (query.get("repo") or [""])[0].strip()
                     self._send_json(200, ctx.build_state_payload(slug))
+                    return
+                if parsed.path == "/api/audit/runs":
+                    slug = (query.get("repo") or [""])[0].strip()
+                    st_f = (query.get("status") or [""])[0].strip()
+                    q_f = (query.get("q") or [""])[0].strip()
+                    try:
+                        page = max(1, int((query.get("page") or ["1"])[0] or "1"))
+                        page_size = min(100, max(5, int((query.get("page_size") or ["20"])[0] or "20")))
+                    except ValueError:
+                        page, page_size = 1, 20
+                    offset = (page - 1) * page_size
+                    runs = list_audit_runs(
+                        ctx.global_dir,
+                        repo_slug=slug,
+                        status=st_f,
+                        q=q_f,
+                        limit=page_size,
+                        offset=offset,
+                    )
+                    total = count_audit_runs(ctx.global_dir, repo_slug=slug, status=st_f, q=q_f)
+                    self._send_json(
+                        200,
+                        {"ok": True, "runs": runs, "total": total, "page": page, "page_size": page_size},
+                    )
+                    return
+                if parsed.path == "/api/audit/snapshots":
+                    try:
+                        page = max(1, int((query.get("page") or ["1"])[0] or "1"))
+                        page_size = min(50, max(5, int((query.get("page_size") or ["10"])[0] or "10")))
+                    except ValueError:
+                        page, page_size = 1, 10
+                    all_snaps = list_config_snapshots(ctx.global_dir)
+                    start = (page - 1) * page_size
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "snapshots": all_snaps[start : start + page_size],
+                            "total": len(all_snaps),
+                            "page": page,
+                            "page_size": page_size,
+                        },
+                    )
                     return
                 self._send_json(404, {"ok": False, "error": f"Unknown API endpoint: {parsed.path}"})
                 return
@@ -907,7 +961,19 @@ def _make_handler(ctx: ConsoleContext):
             if path == "/api/provider/update":
                 cfg = load_global_config(gdir, create_if_missing=True)
                 if body.get("reset_all_health"):
-                    cleared = reset_provider_health(gdir, str(body.get("provider_key") or ""))
+                    target_key = str(body.get("provider_key") or "").strip()
+                    cleared = reset_provider_health(gdir, target_key)
+                    for pkey, pset in (cfg.get("provider_settings") or {}).items():
+                        if not isinstance(pset, dict) or pset.get("enabled") is not False:
+                            continue
+                        if target_key and pkey != target_key:
+                            continue
+                        set_provider_manual_status(
+                            gdir,
+                            pkey,
+                            enabled=False,
+                            reason=str(pset.get("disabled_reason") or "manual"),
+                        )
                     return 200, {"ok": True, "cleared": cleared}
                 pool_name = str(body.get("pool") or "dsh_default")
                 routes = body.get("routes")
@@ -995,6 +1061,16 @@ def _make_handler(ctx: ConsoleContext):
                     reviewer_profile=str(body.get("reviewer_profile") or "all-agy"),
                     score=int(body.get("score") or 5),
                     notes=str(body.get("notes") or ""),
+                )
+                return 200, res
+
+            if path == "/api/audit/prune":
+                res = prune_storage(
+                    gdir,
+                    audit_days=int(body.get("audit_days") or 60),
+                    config_audit_days=int(body.get("config_audit_days") or 90),
+                    run_file_days=int(body.get("run_file_days") or 30),
+                    dry_run=bool(body.get("dry_run", False)),
                 )
                 return 200, res
 

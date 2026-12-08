@@ -116,10 +116,21 @@
     .pill-ok { background: var(--accent-soft); color: #065f46; border-color: #a7f3d0; }
     .pill-warn { background: var(--warn-soft); color: #92400e; border-color: #fde68a; }
     .pill-bad { background: var(--danger-soft); color: #991b1b; border-color: #fecaca; }
+    .pill-info { background: #e0f2fe; color: #0369a1; border-color: #bae6fd; }
     .pill-neutral { background: #f4f4f5; color: #3f3f46; border-color: #e4e4e7; }
+    @keyframes aschedPulse { 0%,100% { opacity: 1; } 50% { opacity: .45; } }
+    .pulse { animation: aschedPulse 1.1s ease-in-out infinite; }
 
     .split-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; align-items: start; }
-    .profile-box { border: 1px solid var(--border); border-radius: 9px; padding: 12px; margin-bottom: 12px; background: var(--surface-alt); }
+    @media (min-width: 1025px) {
+      .routing-right-sticky { position: sticky; top: 76px; max-height: calc(100vh - 96px); overflow-y: auto; }
+    }
+    .profile-box { border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; margin-bottom: 10px; background: var(--surface-alt); }
+    .prof-summary-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+    .prof-fold-btn {
+      border: 0; background: transparent; padding: 2px 4px; font-size: 13px; font-weight: 600;
+      display: inline-flex; align-items: center; gap: 6px; color: var(--ink);
+    }
     .target-row {
       display: grid; grid-template-columns: 56px 74px minmax(0,1fr) 88px 62px 28px; gap: 6px; align-items: center;
       background: var(--surface); border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; margin-top: 6px;
@@ -131,7 +142,7 @@
     }
     .pool-row select { width: 100%; min-width: 0; padding: 4px 6px; font-size: 12px; }
     .prov-sys-row {
-      display: grid; grid-template-columns: minmax(0,1fr) 68px 72px 86px; gap: 8px; align-items: center;
+      display: grid; grid-template-columns: minmax(0,1fr) 64px 68px 92px 54px; gap: 6px; align-items: center;
       padding: 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); margin-bottom: 8px;
     }
     .prov-sys-row input[type="number"] { width: 100%; padding: 4px 6px; text-align: center; }
@@ -201,7 +212,9 @@
     .hdr-row { display: grid; gap: 6px; font-size: 11px; color: var(--muted); font-weight: 600; padding: 0 8px 4px; }
     .hdr-targets { grid-template-columns: 56px 74px minmax(0,1fr) 88px 62px 28px; margin-top: 4px; }
     .hdr-pool { grid-template-columns: 56px minmax(0,1fr) 76px 62px 78px 28px; gap: 6px; }
-    .hdr-prov { grid-template-columns: minmax(0,1fr) 68px 72px 86px; gap: 8px; }
+    .hdr-prov { grid-template-columns: minmax(0,1fr) 64px 68px 92px 54px; gap: 6px; }
+    .pager-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+    .smoke-row { display: flex; justify-content: space-between; gap: 8px; padding: 5px 8px; border-bottom: 1px solid var(--border); font-size: 12px; }
     .drift-bar {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
       padding: 8px 10px; border-radius: 8px; background: var(--warn-soft); border: 1px solid #fde68a;
@@ -308,6 +321,7 @@
           <button class="btn btn-sm btn-primary" id="btn-smoke-overview" type="button">全渠道测活</button>
         </div>
         <div id="overview-health-body"></div>
+        <div id="overview-smoke-results" style="margin-top:10px;"></div>
       </div>
     </section>
 
@@ -332,6 +346,7 @@
           <div class="card-hd">
             <h2>执行档位</h2>
             <div class="actions-row">
+              <button class="btn btn-sm" id="btn-toggle-all-profiles" type="button">展开全部</button>
               <button class="btn btn-sm" id="btn-refresh-models" type="button" title="重新探测各 Agent 可用模型">拉取可用模型</button>
               <button class="btn btn-sm btn-primary" id="btn-open-add-profile" type="button">+ 新建档位</button>
             </div>
@@ -339,17 +354,12 @@
           <div id="profiles-editor"></div>
         </div>
 
-        <div>
+        <div class="routing-right-sticky">
           <div class="card">
             <div class="card-hd">
               <div class="seg" id="right-subtabs" role="tablist" aria-label="路由池与供应商视图切换">
                 <button type="button" data-rtab="pools" class="active">路由池</button>
                 <button type="button" data-rtab="providers">供应商总控</button>
-              </div>
-              <div class="actions-row">
-                <button class="btn btn-sm" id="btn-sync-dsh" type="button" title="从 ~/.dsh/profiles 拉取最新供应商清单">同步供应商</button>
-                <button class="btn btn-sm" id="btn-reset-health" type="button">重置健康</button>
-                <button class="btn btn-sm btn-primary" id="btn-smoke-routing" type="button">测活</button>
               </div>
             </div>
             <div id="dsh-drift-bar"></div>
@@ -360,6 +370,7 @@
                   <button class="btn btn-sm" id="btn-open-add-pool" type="button">+ 新建池</button>
                   <button class="btn btn-sm btn-danger" id="btn-delete-pool" type="button">删除池</button>
                 </div>
+                <button class="btn btn-sm btn-primary" id="btn-smoke-pool" type="button">测活当前池</button>
               </div>
               <div class="hdr-row hdr-pool">
                 <span>顺序</span><span>供应商 · 模型</span><span>思考</span><span>启用</span><span>状态</span><span></span>
@@ -371,8 +382,15 @@
               </div>
             </div>
             <div id="rtab-providers" style="display:none;">
+              <div class="subpanel-bar">
+                <div class="actions-row">
+                  <button class="btn btn-sm" id="btn-sync-dsh" type="button" title="从 ~/.dsh/profiles 拉取最新供应商清单">同步供应商</button>
+                  <button class="btn btn-sm" id="btn-reset-health" type="button" title="仅清除冷却/额度受限记录，不改变手动停用开关">清除冷却</button>
+                </div>
+                <button class="btn btn-sm btn-primary" id="btn-smoke-all" type="button">全渠道测活</button>
+              </div>
               <div class="hdr-row hdr-prov">
-                <span>供应商</span><span>并发</span><span>总开关</span><span>状态</span>
+                <span>供应商</span><span>并发</span><span>总开关</span><span>状态</span><span>测活</span>
               </div>
               <div id="provider-settings-editor"></div>
               <div class="actions-row" style="margin-top:10px;justify-content:flex-end;">
@@ -388,15 +406,29 @@
     <section id="tab-audit" class="tab-panel">
       <div class="card">
         <div class="card-hd">
-          <h2>质检明细</h2>
+          <div class="actions-row">
+            <h2 style="margin-right:8px;">质检明细</h2>
+            <input type="text" id="audit-search" placeholder="筛选任务 / 档位 / 供应商..." aria-label="筛选质检记录">
+            <select id="audit-status-filter" aria-label="按状态筛选">
+              <option value="">全部状态</option>
+              <option value="succeeded">通过</option>
+              <option value="failed">失败</option>
+              <option value="blocked">拦截</option>
+            </select>
+          </div>
+          <div class="actions-row">
+            <button class="btn btn-sm" id="btn-prune-audit" type="button" title="清理超过留存期（60天审计 / 30天运行详情）的旧记录">清理旧日志</button>
+          </div>
         </div>
         <div class="table-wrap" id="audit-runs-wrap"></div>
+        <div id="audit-runs-pager"></div>
       </div>
       <div class="card">
         <div class="card-hd">
           <h2>配置快照</h2>
         </div>
         <div class="table-wrap" id="snapshots-wrap"></div>
+        <div id="snapshots-pager"></div>
       </div>
     </section>
   </main>
@@ -409,7 +441,20 @@
 
   <script>
     const TOKEN = document.querySelector('meta[name="asched-token"]')?.getAttribute('content') || '';
-    const STATE = { data: null, activeTab: 'overview', selectedRepo: '', taskFilter: '', selectedPool: '', rightSubTab: 'pools' };
+    const STATE = {
+      data: null,
+      activeTab: 'overview',
+      selectedRepo: '',
+      taskFilter: '',
+      selectedPool: '',
+      rightSubTab: 'pools',
+      expandedProfiles: new Set(['all-agy', 'deep-work']),
+      smokingKeys: new Set(),
+      smokeLog: [],
+      smokeBusy: false,
+      auditRuns: { page: 1, pageSize: 20, status: '', q: '', rows: [], total: 0 },
+      snapshots: { page: 1, pageSize: 10, rows: [], total: 0 },
+    };
     const SYSTEM_PROFILES = new Set(['all-agy', 'escalation-pro']);
     const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'off'];
 
@@ -470,21 +515,76 @@
       }
     });
 
+    function opTimeZone() {
+      return STATE.data?.operator_timezone || 'Asia/Shanghai';
+    }
+
+    function tzShortLabel() {
+      return opTimeZone() === 'Asia/Shanghai' ? '北京时间' : opTimeZone();
+    }
+
+    function fmtLocalTime(isoUtc) {
+      const s = String(isoUtc || '').trim();
+      if (!s) return '—';
+      const dt = new Date(s);
+      if (Number.isNaN(dt.getTime())) return s;
+      try {
+        const parts = new Intl.DateTimeFormat('en-GB', {
+          timeZone: opTimeZone(),
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: false,
+        }).formatToParts(dt);
+        const mp = Object.fromEntries(parts.map(p => [p.type, p.value]));
+        const hh = mp.hour === '24' ? '00' : mp.hour;
+        return `${mp.year}-${mp.month}-${mp.day} ${hh}:${mp.minute}:${mp.second}`;
+      } catch (_) {
+        return dt.toLocaleString();
+      }
+    }
+
+    function fmtRelativeAgo(isoUtc) {
+      const s = String(isoUtc || '').trim();
+      if (!s) return '';
+      const dt = new Date(s);
+      if (Number.isNaN(dt.getTime())) return '';
+      const diffSec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
+      if (diffSec < 60) return '刚刚';
+      const diffMin = Math.floor(diffSec / 60);
+      if (diffMin < 60) return `${diffMin}分钟前`;
+      const diffHr = Math.floor(diffMin / 60);
+      if (diffHr < 48) return `${diffHr}小时前`;
+      return `${Math.floor(diffHr / 24)}天前`;
+    }
+
     function modeLabel(mode) {
       return { single_primary: '全量主力', canary_split: '渐进灰度', full_tiered_split: '全量分级' }[mode] || mode;
     }
 
-    function healthPill(info) {
-      const st = info?.rollup_status || info?.effective_status || info?.status || 'healthy';
+    function healthPill(info, opts = {}) {
+      const pk = opts.providerKey || info?.provider_key || '';
+      if (pk && STATE.smokingKeys.has(pk)) {
+        return '<span class="pill pill-info pulse">测活中…</span>';
+      }
       const errMsg = String(info?.rollup_error || info?.last_error || '').trim();
-      const cd = (info?.in_cooldown && info?.cooldown_until_utc) ? `冷却至 ${info.cooldown_until_utc}` : '';
-      const tip = [cd, errMsg].filter(Boolean).join('\n');
+      const updatedTxt = info?.updated_at_utc ? `更新: ${fmtLocalTime(info.updated_at_utc)} (${fmtRelativeAgo(info.updated_at_utc)})` : '';
+      if (opts.masterEnabled === false) {
+        const tip = ['已在供应商总控手动停用', errMsg].filter(Boolean).join('\n');
+        return `<span class="pill pill-neutral" title="${esc(tip)}" style="cursor:help;">手动停用</span>`;
+      }
+      const st = info?.rollup_status || info?.effective_status || info?.status || 'healthy';
+      const cd = (info?.in_cooldown && info?.cooldown_until_utc) ? `冷却至 ${fmtLocalTime(info.cooldown_until_utc)}` : '';
+      const tip = [cd, updatedTxt, errMsg].filter(Boolean).join('\n');
       const tipAttr = tip ? ` title="${esc(tip)}" style="cursor:help;"` : '';
       if (st === 'disabled_balance') return `<span class="pill pill-bad"${tipAttr}>额度/鉴权受限</span>`;
       if (st === 'disabled_manual') return `<span class="pill pill-neutral"${tipAttr}>手动停用</span>`;
       if (st === 'partial_cooldown') return `<span class="pill pill-warn"${tipAttr}>部分冷却</span>`;
       if (info?.in_cooldown || st === 'cooldown') return `<span class="pill pill-warn"${tipAttr}>冷却中</span>`;
-      return '<span class="pill pill-ok">健康</span>';
+      return `<span class="pill pill-ok"${tipAttr}>健康</span>`;
     }
 
     function healthDotClass(info) {
@@ -619,7 +719,48 @@
       const q = STATE.selectedRepo ? `?repo=${encodeURIComponent(STATE.selectedRepo)}` : '';
       STATE.data = await apiGet(`/api/state${q}`);
       if (!STATE.selectedRepo && STATE.data.selected_repo) STATE.selectedRepo = STATE.data.selected_repo;
+      if (STATE.auditRuns.page === 1 && !STATE.auditRuns.status && !STATE.auditRuns.q) {
+        STATE.auditRuns.rows = STATE.data.audit_runs || [];
+        STATE.auditRuns.total = Number(STATE.data.audit_runs_total ?? STATE.auditRuns.rows.length);
+      } else {
+        await loadAuditRunsPage(STATE.auditRuns.page, false);
+      }
+      if (STATE.snapshots.page === 1) {
+        STATE.snapshots.rows = STATE.data.snapshots || [];
+        STATE.snapshots.total = Number(STATE.data.snapshots_total ?? STATE.snapshots.rows.length);
+      } else {
+        await loadSnapshotsPage(STATE.snapshots.page, false);
+      }
       renderAll();
+    }
+
+    async function loadAuditRunsPage(page = 1, reRender = true) {
+      STATE.auditRuns.page = Math.max(1, Number(page) || 1);
+      const qs = new URLSearchParams({
+        repo: STATE.selectedRepo || '',
+        status: STATE.auditRuns.status || '',
+        q: STATE.auditRuns.q || '',
+        page: String(STATE.auditRuns.page),
+        page_size: String(STATE.auditRuns.pageSize),
+      });
+      const res = await apiGet(`/api/audit/runs?${qs.toString()}`);
+      STATE.auditRuns.rows = res.runs || [];
+      STATE.auditRuns.total = Number(res.total || 0);
+      STATE.auditRuns.page = Number(res.page || STATE.auditRuns.page);
+      if (reRender) renderAudit();
+    }
+
+    async function loadSnapshotsPage(page = 1, reRender = true) {
+      STATE.snapshots.page = Math.max(1, Number(page) || 1);
+      const qs = new URLSearchParams({
+        page: String(STATE.snapshots.page),
+        page_size: String(STATE.snapshots.pageSize),
+      });
+      const res = await apiGet(`/api/audit/snapshots?${qs.toString()}`);
+      STATE.snapshots.rows = res.snapshots || [];
+      STATE.snapshots.total = Number(res.total || 0);
+      STATE.snapshots.page = Number(res.page || STATE.snapshots.page);
+      if (reRender) renderAudit();
     }
 
     function renderAll() {
@@ -730,19 +871,26 @@
       }
 
       const ph = d.provider_health_summary || d.provider_health || {};
+      const psMap = cfg.provider_settings || {};
+      const cat = d.catalog || {};
       const keys = Object.keys(ph);
       const ovH = document.getElementById('overview-health-body');
       if (!keys.length) {
-        ovH.innerHTML = '<div class="muted">暂无历史渠道健康记录，点击右侧「一键全渠道测活」即可检测。</div>';
+        ovH.innerHTML = '<div class="muted">暂无历史渠道健康记录，点击右侧「全渠道测活」即可检测。</div>';
       } else {
         ovH.innerHTML = '<div class="actions-row">' + keys.map(k => {
           const item = ph[k];
+          const [ag, pv] = k.split(':');
+          const cmeta = (cat[ag] || {})[pv];
+          const masterEn = cmeta ? (cmeta.enabled !== false) : (psMap[k]?.enabled !== false);
+          const ago = fmtRelativeAgo(item.updated_at_utc);
           return `<div style="border:1px solid var(--border);border-radius:8px;padding:6px 10px;background:var(--surface-alt);">
-            <code>${esc(k)}</code> ${healthPill(item)}
-            <span class="muted" style="margin-left:4px;">调用 ${item.total_calls} / 失败 ${item.total_failures}</span>
+            <code>${esc(k)}</code> ${healthPill(item, { masterEnabled: masterEn, providerKey: k })}
+            <span class="muted" style="margin-left:4px;">调用 ${item.total_calls} / 失败 ${item.total_failures}${ago ? ` · ${esc(ago)}` : ''}</span>
           </div>`;
         }).join('') + '</div>';
       }
+      renderSmokeResults();
     }
 
     function renderTasks() {
@@ -842,10 +990,40 @@
       const healthRaw = d.provider_health || {};
       const healthSum = d.provider_health_summary || {};
 
-      // Left column: Profiles with direct (provider·model) or pool picker
+      // Left column: Collapsible Profiles with direct (provider·model) or pool picker
+      const profEntries = Object.entries(profs);
+      const allExpanded = profEntries.length > 0 && profEntries.every(([pn]) => STATE.expandedProfiles.has(pn));
+      const toggleAllBtn = document.getElementById('btn-toggle-all-profiles');
+      if (toggleAllBtn) toggleAllBtn.textContent = allExpanded ? '全部收起' : '展开全部';
+
       const pe = document.getElementById('profiles-editor');
-      pe.innerHTML = Object.entries(profs).map(([pname, pdata]) => {
+      pe.innerHTML = profEntries.map(([pname, pdata]) => {
         const targets = pdata.targets || [];
+        const isExpanded = STATE.expandedProfiles.has(pname);
+        const canDel = !SYSTEM_PROFILES.has(pname);
+        if (!isExpanded) {
+          const chips = targets.map(t => {
+            const ag = (t.agent || 'dsh').toLowerCase();
+            const rmode = t.route_mode || (t.provider_pool ? 'pool' : 'direct');
+            const dimCls = t.enabled === false ? 'col-dim' : '';
+            if (rmode === 'pool') {
+              return `<span class="pill pill-ok ${dimCls}">${esc(ag)} · 池:${esc(t.provider_pool || '')}</span>`;
+            }
+            const pv = t.provider || (ag === 'agy' ? 'native' : 'cc-switch');
+            const md = t.model || '';
+            const { mmeta } = findCatalogModel(ag, pv, md);
+            const mLabel = mmeta?.name || md || '默认';
+            return `<span class="pill pill-neutral ${dimCls}">${esc(ag)}:${esc(mLabel)}</span>`;
+          }).join('<span class="muted">→</span>');
+          return `<div class="profile-box" data-profile-box="${esc(pname)}">
+            <div class="card-hd" style="margin-bottom:0;">
+              <button type="button" class="prof-fold-btn" data-toggle-profile="${esc(pname)}">▸ <code>${esc(pname)}</code></button>
+              <div class="prof-summary-line" style="flex:1;">${chips}</div>
+              <button type="button" class="btn btn-sm" data-toggle-profile="${esc(pname)}">展开</button>
+            </div>
+          </div>`;
+        }
+
         const rowsHtml = targets.map((t, idx) => {
           const ag = (t.agent || 'dsh').toLowerCase();
           const rmode = t.route_mode || (t.provider_pool ? 'pool' : 'direct');
@@ -868,7 +1046,7 @@
               ? `<span class="ep-trigger-text"><strong>${esc(pLabel)}</strong> · ${esc(mLabel)}</span>`
               : `<span class="ep-trigger-text">${esc(mLabel)}</span>`;
             titleAttr = `${ag}:${pv} / ${md}`;
-            effOpts = effortSelectOptions(ag, pv, md, t.effort || 'high', false);
+            effOpts = effortSelectOptions(ag, pv, md, t.effort || '', false);
           }
           const isLockedSingle = targets.length <= 1;
           return `<div class="target-row" data-profile="${esc(pname)}" data-idx="${idx}">
@@ -885,11 +1063,11 @@
             <button type="button" class="btn-icon" data-del-tgt="${esc(pname)}:${idx}" title="删除步骤" ${isLockedSingle ? 'disabled' : ''}>×</button>
           </div>`;
         }).join('');
-        const canDel = !SYSTEM_PROFILES.has(pname);
         return `<div class="profile-box" data-profile-box="${esc(pname)}">
           <div class="card-hd" style="margin-bottom:4px;">
-            <div><code>${esc(pname)}</code></div>
+            <button type="button" class="prof-fold-btn" data-toggle-profile="${esc(pname)}">▾ <code>${esc(pname)}</code></button>
             <div class="actions-row">
+              <button type="button" class="btn btn-sm" data-toggle-profile="${esc(pname)}">收起</button>
               ${canDel ? `<button type="button" class="btn btn-sm btn-danger" data-del-profile="${esc(pname)}">删除</button>` : ''}
               <button type="button" class="btn btn-sm btn-primary" data-save-profile="${esc(pname)}">保存档位</button>
             </div>
@@ -963,7 +1141,7 @@
           </button>
           <select data-pool-effort>${effortSelectOptions(poolAgent, prov, mod, rt.effort || 'max', false)}</select>
           <label class="chk-inline"><input type="checkbox" data-pool-en ${rt.enabled !== false ? 'checked' : ''}>启用</label>
-          <div>${healthPill(hInfo)}</div>
+          <div data-health-slot="${esc(pvKey)}">${healthPill(hInfo, { masterEnabled: !psDisabled, providerKey: pvKey })}</div>
           <button type="button" class="btn-icon" data-del-pool-route="${idx}" title="移除路由">×</button>
         </div>`;
       }).join('') : '<div class="muted" style="padding:8px;">当前池暂无路由，点击「+ 添加路由」。</div>';
@@ -979,35 +1157,52 @@
           const conc = Number(ps.max_concurrency || pmeta.max_concurrency || 2);
           const hInfo = healthSum[pkey] || pmeta.health || {};
           const mods = pmeta.models || [];
-          const modChips = mods.map(m => `<div><code>${esc(m.id)}</code>${m.name && m.name !== m.id ? ` <span class="muted">${esc(m.name)}</span>` : ''}</div>`).join('');
+          const modChips = mods.map(m => `<div><code>${esc(m.id)}</code>${m.name && m.name !== m.id ? ` <span class="muted">${esc(m.name)}</span>` : ''}${m.efforts === false ? ' <span class="muted">(内置档)</span>' : ''}</div>`).join('');
+          const orchCfg = pmeta.cli_settings?.orchestrator;
+          const orchInfo = orchCfg ? `<div class="muted" style="font-size:11px;margin-top:2px;">桌面同步 Orchestrator: ${esc(orchCfg.planner || '')} → ${esc(orchCfg.executor || '')}</div>` : '';
+          const ago = fmtRelativeAgo(hInfo.updated_at_utc);
           rowsPs.push(`<div class="prov-sys-row" data-ps-key="${esc(pkey)}">
             <div>
               <div><code>${esc(pkey)}</code> <span class="muted">${esc(pmeta.display_name && pmeta.display_name !== prov ? pmeta.display_name : '')}</span></div>
+              ${orchInfo}
               <details class="task-details">
-                <summary>${mods.length} 个模型</summary>
+                <summary>${mods.length} 个模型${ago ? ` · ${esc(ago)}` : ''}</summary>
                 <div class="prov-models-list">${modChips || '暂无模型'}</div>
               </details>
             </div>
             <input type="number" min="1" max="16" data-ps-conc value="${conc}" title="全局并发上限">
             <label class="chk-inline"><input type="checkbox" data-ps-en ${en ? 'checked' : ''}>启用</label>
-            <div>${healthPill(hInfo)}</div>
+            <div data-health-slot="${esc(pkey)}">${healthPill(hInfo, { masterEnabled: en, providerKey: pkey })}</div>
+            <button type="button" class="btn btn-sm" data-smoke-one="${esc(pkey)}" ${STATE.smokeBusy ? 'disabled' : ''}>测活</button>
           </div>`);
         });
       });
       psEl.innerHTML = rowsPs.join('');
+      renderSmokeResults();
+    }
+
+    function renderPagerHtml(total, page, pageSize, attrName) {
+      const totalPages = Math.max(1, Math.ceil((total || 0) / (pageSize || 20)));
+      if ((total || 0) <= 0) return '';
+      return `<div class="pager-bar">
+        <span>共 ${total} 条 · 第 ${page} / ${totalPages} 页</span>
+        <div class="actions-row">
+          <button type="button" class="btn btn-sm" ${attrName}="${page - 1}" ${page <= 1 ? 'disabled' : ''}>上一页</button>
+          <button type="button" class="btn btn-sm" ${attrName}="${page + 1}" ${page >= totalPages ? 'disabled' : ''}>下一页</button>
+        </div>
+      </div>`;
     }
 
     function renderAudit() {
-      const d = STATE.data;
-      const runs = d.audit_runs || [];
+      const runs = STATE.auditRuns.rows || [];
       const wrap = document.getElementById('audit-runs-wrap');
       if (!runs.length) {
-        wrap.innerHTML = '<div class="muted">暂无受全局质检门禁记录的审计流水。</div>';
+        wrap.innerHTML = '<div class="muted">暂无匹配的质检审计流水。</div>';
       } else {
         wrap.innerHTML = `<table><thead><tr>
-          <th>时间 (UTC)</th><th>任务</th><th>实际执行</th><th>L1</th><th>异常/升级/L2</th><th>状态</th><th>操作</th>
+          <th>时间 (${esc(tzShortLabel())})</th><th>任务</th><th>实际执行</th><th>L1</th><th>异常/升级/L2</th><th>状态</th><th>操作</th>
         </tr></thead><tbody>` + runs.map(r => `<tr>
-          <td class="mono">${esc(r.created_at_utc)}</td>
+          <td class="mono" title="${esc('UTC: ' + (r.created_at_utc || ''))}">${esc(fmtLocalTime(r.created_at_utc))}</td>
           <td><code>${esc(r.task_id)}</code></td>
           <td><code>${esc(r.profile_used)}</code> / <code>${esc(r.agent_used || '—')}:${esc(r.provider_used || '—')}</code></td>
           <td>${r.l1_score} (${r.l1_passed ? '过' : '败'})</td>
@@ -1021,21 +1216,27 @@
           </td>
         </tr>`).join('') + '</tbody></table>';
       }
+      document.getElementById('audit-runs-pager').innerHTML = renderPagerHtml(
+        STATE.auditRuns.total, STATE.auditRuns.page, STATE.auditRuns.pageSize, 'data-audit-page'
+      );
 
-      const snaps = d.snapshots || [];
+      const snaps = STATE.snapshots.rows || [];
       const swrap = document.getElementById('snapshots-wrap');
       if (!snaps.length) {
         swrap.innerHTML = '<div class="muted">暂无历史配置快照。</div>';
       } else {
-        swrap.innerHTML = `<table><thead><tr><th>快照 ID</th><th>时间</th><th>操作人</th><th>变更原因</th><th>操作</th></tr></thead><tbody>` +
+        swrap.innerHTML = `<table><thead><tr><th>快照 ID</th><th>时间 (${esc(tzShortLabel())})</th><th>操作人</th><th>变更原因</th><th>操作</th></tr></thead><tbody>` +
           snaps.map(s => `<tr>
             <td><code>${esc(s.snapshot_id)}</code></td>
-            <td class="mono">${esc(s.created_at_utc)}</td>
+            <td class="mono" title="${esc('UTC: ' + (s.created_at_utc || ''))}">${esc(fmtLocalTime(s.created_at_utc))}</td>
             <td>${esc(s.actor)}</td>
             <td>${esc(s.reason)}</td>
             <td><button type="button" class="btn btn-sm" data-rollback-id="${esc(s.snapshot_id)}">回滚至此</button></td>
           </tr>`).join('') + '</tbody></table>';
       }
+      document.getElementById('snapshots-pager').innerHTML = renderPagerHtml(
+        STATE.snapshots.total, STATE.snapshots.page, STATE.snapshots.pageSize, 'data-snap-page'
+      );
     }
 
     // Tabs
@@ -1187,24 +1388,189 @@
       };
     });
 
-    async function runSmoke(poolFilter = '') {
-      showToast('正在对已启用路由执行测活...');
-      try {
-        const res = await apiPost('/api/provider/smoke', poolFilter ? { pool: poolFilter } : {});
-        const html = (res.results || []).map(r => `
-          <div style="display:flex;justify-content:space-between;padding:4px 8px;border-bottom:1px solid var(--border);font-size:12px;">
-            <span><code>${esc(r.provider_key)}</code>${r.model ? ` <span class="muted">${esc(r.model)}</span>` : ''}</span>
-            <span>${r.ok ? '<span class="pill pill-ok">通过</span>' : '<span class="pill pill-bad">失败</span>'} ${r.elapsed_sec}s ${esc((r.error || '').slice(0, 60))}</span>
-          </div>`).join('');
-        document.getElementById('smoke-results').innerHTML = html;
-        showToast(res.all_ok ? '测活全部通过' : '部分路由未通过，已更新健康灯', !res.all_ok);
-        await refreshState();
-      } catch (err) { showToast(err.message, true); }
+    function renderSmokeResults() {
+      const html = (STATE.smokeLog || []).map(item => {
+        const badge = item.pending
+          ? '<span class="pill pill-info pulse">测活中…</span>'
+          : (item.ok ? `<span class="pill pill-ok">通过</span> ${item.elapsed_sec}s` : `<span class="pill pill-bad">失败</span> ${item.elapsed_sec}s ${esc((item.error || '').slice(0, 56))}`);
+        return `<div class="smoke-row">
+          <span><code>${esc(item.provider_key)}</code>${item.model ? ` <span class="muted">${esc(item.model)}</span>` : ''}</span>
+          <span>${badge}</span>
+        </div>`;
+      }).join('');
+      const el1 = document.getElementById('smoke-results');
+      const el2 = document.getElementById('overview-smoke-results');
+      if (el1) el1.innerHTML = html;
+      if (el2) el2.innerHTML = html;
     }
 
-    document.getElementById('btn-smoke-overview').addEventListener('click', () => runSmoke(''));
-    document.getElementById('btn-smoke-routing').addEventListener('click', () => {
-      runSmoke(STATE.rightSubTab === 'pools' ? STATE.selectedPool : '');
+    function buildSmokeJobs(mode = 'all', poolFilter = '', singleKey = '') {
+      const cfg = STATE.data?.global_config || {};
+      const psMap = cfg.provider_settings || {};
+      const cat = STATE.data?.catalog || {};
+      const pools = cfg.provider_pools || {};
+      const jobs = [];
+      const seen = new Set();
+      const addJob = (runner, provider, model = '') => {
+        const key = `${runner}:${provider}:${model}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        jobs.push({ runner, provider, model, pkey: `${runner}:${provider}` });
+      };
+
+      if (mode === 'single' && singleKey) {
+        const [ag, pv] = singleKey.split(':', 2);
+        const pmeta = (cat[ag] || {})[pv] || {};
+        let mod = '';
+        if (ag === 'dsh') {
+          for (const pc of Object.values(pools)) {
+            if ((pc.agent || 'dsh') !== 'dsh') continue;
+            const hit = (pc.routes || []).find(r => r.provider === pv && r.model);
+            if (hit) { mod = hit.model; break; }
+          }
+        } else if (ag === 'agy') {
+          const allAgys = (cat.agy?.native?.models || []).map(m => m.id);
+          mod = allAgys.includes('gemini-4-hydrogen') ? 'gemini-4-hydrogen' : (allAgys[0] || '');
+        }
+        addJob(ag, pv, mod || (pmeta.models?.[0]?.id || ''));
+        return jobs;
+      }
+
+      const targetPools = mode === 'pool' && poolFilter ? (pools[poolFilter] ? { [poolFilter]: pools[poolFilter] } : {}) : pools;
+      Object.values(targetPools).forEach(pc => {
+        const pag = (pc.agent || 'dsh').toLowerCase();
+        (pc.routes || []).forEach(rt => {
+          if (rt.enabled === false || !rt.provider) return;
+          if (psMap[`${pag}:${rt.provider}`]?.enabled === false) return;
+          addJob(pag, rt.provider, rt.model || '');
+        });
+      });
+      if (mode === 'all') {
+        [['agy', 'native', 'gemini-4-hydrogen'], ['claude', 'cc-switch', 'haiku']].forEach(([ag, pv, md]) => {
+          if (psMap[`${ag}:${pv}`]?.enabled !== false) addJob(ag, pv, md);
+        });
+      }
+      return jobs;
+    }
+
+    async function runSmoke(opts = {}) {
+      if (STATE.smokeBusy) return;
+      const mode = opts.mode || (opts.poolFilter ? 'pool' : 'all');
+      const jobs = buildSmokeJobs(mode, opts.poolFilter || '', opts.singleKey || '');
+      if (!jobs.length) {
+        showToast('没有已启用的待测路由', true);
+        return;
+      }
+
+      STATE.smokeBusy = true;
+      const triggerBtn = opts.triggerBtn || null;
+      const origLabel = triggerBtn ? triggerBtn.textContent : '';
+      let done = 0;
+      const total = jobs.length;
+      const updateTriggerText = () => {
+        if (triggerBtn) triggerBtn.textContent = `测活中 (${done}/${total})…`;
+      };
+      STATE.smokeLog = jobs.map(j => ({ provider_key: j.pkey, model: j.model, pending: true, ok: false, elapsed_sec: 0, error: '' }));
+      STATE.smokingKeys = new Set(jobs.map(j => j.pkey));
+      renderOverview();
+      renderRouting();
+      if (triggerBtn) triggerBtn.disabled = true;
+      updateTriggerText();
+
+      let idxCursor = 0;
+      let allOk = true;
+      const worker = async () => {
+        while (idxCursor < jobs.length) {
+          const i = idxCursor++;
+          const job = jobs[i];
+          try {
+            const res = await apiPost('/api/provider/smoke', {
+              targets: [{ runner: job.runner, provider: job.provider, model: job.model }],
+            });
+            const r = (res.results || [])[0] || { ok: false, elapsed_sec: 0, error: 'empty result' };
+            STATE.smokeLog[i] = {
+              provider_key: job.pkey,
+              model: r.model || job.model,
+              pending: false,
+              ok: Boolean(r.ok),
+              elapsed_sec: r.elapsed_sec || 0,
+              error: r.error || '',
+            };
+            if (!r.ok) allOk = false;
+          } catch (err) {
+            allOk = false;
+            STATE.smokeLog[i] = { provider_key: job.pkey, model: job.model, pending: false, ok: false, elapsed_sec: 0, error: err.message };
+          }
+          done += 1;
+          const stillPending = jobs.some((j, jIdx) => j.pkey === job.pkey && STATE.smokeLog[jIdx]?.pending);
+          if (!stillPending) STATE.smokingKeys.delete(job.pkey);
+          updateTriggerText();
+          renderSmokeResults();
+        }
+      };
+
+      try {
+        await Promise.all([worker(), worker()]);
+        showToast(allOk ? '测活全部通过' : '部分路由未通过，已更新健康灯', !allOk);
+      } finally {
+        STATE.smokingKeys.clear();
+        STATE.smokeBusy = false;
+        if (triggerBtn) {
+          triggerBtn.disabled = false;
+          triggerBtn.textContent = origLabel;
+        }
+        await refreshState();
+      }
+    }
+
+    document.getElementById('btn-smoke-overview').addEventListener('click', (e) => runSmoke({ mode: 'all', triggerBtn: e.currentTarget }));
+    document.getElementById('btn-smoke-pool').addEventListener('click', (e) => runSmoke({ mode: 'pool', poolFilter: STATE.selectedPool, triggerBtn: e.currentTarget }));
+    document.getElementById('btn-smoke-all').addEventListener('click', (e) => runSmoke({ mode: 'all', triggerBtn: e.currentTarget }));
+    document.getElementById('btn-toggle-all-profiles').addEventListener('click', () => {
+      const names = Object.keys(STATE.data?.global_config?.profiles || {});
+      const allOpen = names.length > 0 && names.every(n => STATE.expandedProfiles.has(n));
+      if (allOpen) STATE.expandedProfiles.clear();
+      else names.forEach(n => STATE.expandedProfiles.add(n));
+      renderRouting();
+    });
+
+    let auditSearchTimer = null;
+    document.getElementById('audit-search').addEventListener('input', (e) => {
+      STATE.auditRuns.q = e.target.value;
+      clearTimeout(auditSearchTimer);
+      auditSearchTimer = setTimeout(() => {
+        loadAuditRunsPage(1).catch(err => showToast(err.message, true));
+      }, 220);
+    });
+    document.getElementById('audit-status-filter').addEventListener('change', (e) => {
+      STATE.auditRuns.status = e.target.value;
+      loadAuditRunsPage(1).catch(err => showToast(err.message, true));
+    });
+    document.getElementById('btn-prune-audit').addEventListener('click', async () => {
+      try {
+        const pre = await apiPost('/api/audit/prune', { dry_run: true });
+        openModal(`
+          <h3>清理过期运行日志</h3>
+          <p class="muted" style="margin:0 0 12px;">将清理超过留存期的数据（质检记录保留 60 天，配置审计保留 90 天，仓内详细运行文件保留 30 天并至少留最新 50 个）：</p>
+          <ul style="font-size:13px;line-height:1.8;padding-left:20px;margin:0 0 14px;">
+            <li>SQLite 质检记录：<strong>${pre.deleted_audit_runs}</strong> 条（L3 抽检 ${pre.deleted_l3_spot_audits} 条）</li>
+            <li>SQLite 配置审计：<strong>${pre.deleted_config_audit}</strong> 条</li>
+            <li>各仓旧运行 JSON/Log：<strong>${pre.deleted_run_files}</strong> 个（预计释放 ${(pre.freed_bytes / 1024).toFixed(1)} KB）</li>
+          </ul>
+          <div class="actions-row" style="justify-content:flex-end;">
+            <button type="button" class="btn" onclick="closeModal()">取消</button>
+            <button type="button" class="btn btn-primary" id="btn-confirm-prune">立即清理</button>
+          </div>
+        `);
+        document.getElementById('btn-confirm-prune').onclick = async () => {
+          try {
+            const res = await apiPost('/api/audit/prune', { dry_run: false });
+            closeModal();
+            showToast(`清理完成：删审计 ${res.deleted_audit_runs} 条、运行文件 ${res.deleted_run_files} 个`);
+            await refreshState();
+          } catch (err) { showToast(err.message, true); }
+        };
+      } catch (err) { showToast(err.message, true); }
     });
     document.getElementById('btn-refresh-models').addEventListener('click', async () => {
       showToast('正在拉取各 Agent 可用模型...');
@@ -1253,7 +1619,9 @@
       `);
       document.getElementById('btn-submit-add-profile').onclick = async () => {
         try {
-          await apiPost('/api/profile/create', { name: document.getElementById('np-name').value });
+          const np = document.getElementById('np-name').value.trim();
+          await apiPost('/api/profile/create', { name: np });
+          if (np) STATE.expandedProfiles.add(np);
           closeModal();
           showToast('已创建执行档位');
           await refreshState();
@@ -1625,6 +1993,33 @@
         const idx = Number(delPoolRt.dataset.delPoolRoute);
         STATE.data.global_config.provider_pools[STATE.selectedPool].routes.splice(idx, 1);
         renderRouting();
+        return;
+      }
+
+      const foldProf = e.target.closest('[data-toggle-profile]');
+      if (foldProf) {
+        const pn = foldProf.dataset.toggleProfile;
+        if (STATE.expandedProfiles.has(pn)) STATE.expandedProfiles.delete(pn);
+        else STATE.expandedProfiles.add(pn);
+        renderRouting();
+        return;
+      }
+
+      const smokeOne = e.target.closest('[data-smoke-one]');
+      if (smokeOne) {
+        runSmoke({ mode: 'single', singleKey: smokeOne.dataset.smokeOne, triggerBtn: smokeOne });
+        return;
+      }
+
+      const auditPageBtn = e.target.closest('[data-audit-page]');
+      if (auditPageBtn) {
+        loadAuditRunsPage(Number(auditPageBtn.dataset.auditPage)).catch(err => showToast(err.message, true));
+        return;
+      }
+
+      const snapPageBtn = e.target.closest('[data-snap-page]');
+      if (snapPageBtn) {
+        loadSnapshotsPage(Number(snapPageBtn.dataset.snapPage)).catch(err => showToast(err.message, true));
         return;
       }
 
