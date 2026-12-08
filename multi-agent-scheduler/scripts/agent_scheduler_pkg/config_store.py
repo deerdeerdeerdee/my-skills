@@ -403,66 +403,6 @@ def default_global_config() -> dict[str, Any]:
                     },
                 ],
             },
-            "browser-pro": {
-                "description": "Complex browser DOM interaction and authenticated channel writes.",
-                "targets": [
-                    {
-                        "id": "agy-browser",
-                        "agent": "agy",
-                        "route_mode": "direct",
-                        "provider": "native",
-                        "model": "gemini-4-neon",
-                        "effort": "high",
-                        "enabled": True,
-                        "mode": "accept-edits",
-                        "skip_permissions": True,
-                    },
-                    {
-                        "id": "dsh-fallback",
-                        "agent": "dsh",
-                        "route_mode": "pool",
-                        "provider_pool": "dsh_default",
-                        "model": "",
-                        "effort": "",
-                        "enabled": True,
-                    },
-                ],
-            },
-            "fast-copy": {
-                "description": "Fast bilingual/English drafting backed by dsh and agy.",
-                "targets": [
-                    {
-                        "id": "claude-fast",
-                        "agent": "claude",
-                        "route_mode": "direct",
-                        "provider": "cc-switch",
-                        "model": "opus",
-                        "effort": "max",
-                        "enabled": True,
-                        "permission_mode": "bypassPermissions",
-                    },
-                    {
-                        "id": "dsh-fallback",
-                        "agent": "dsh",
-                        "route_mode": "pool",
-                        "provider_pool": "dsh_default",
-                        "model": "",
-                        "effort": "low",
-                        "enabled": True,
-                    },
-                    {
-                        "id": "agy-fallback",
-                        "agent": "agy",
-                        "route_mode": "direct",
-                        "provider": "native",
-                        "model": "gemini-4-neon",
-                        "effort": "high",
-                        "enabled": True,
-                        "mode": "accept-edits",
-                        "skip_permissions": True,
-                    },
-                ],
-            },
             "escalation-pro": {
                 "description": "High-capability profile for L1 retries, L2 audits, and circuit-breaker fallback.",
                 "targets": [
@@ -495,32 +435,6 @@ def default_global_config() -> dict[str, Any]:
                         "model": "",
                         "effort": "max",
                         "enabled": True,
-                    },
-                ],
-            },
-            "codex-lab": {
-                "description": "Experimental Codex profile (disabled by default until lean headless MCP config is active).",
-                "targets": [
-                    {
-                        "id": "codex-manual",
-                        "agent": "codex",
-                        "route_mode": "direct",
-                        "provider": "cc-switch",
-                        "model": "gpt-6.1-sol",
-                        "effort": "high",
-                        "enabled": False,
-                        "approve_for_me": True,
-                    },
-                    {
-                        "id": "agy-fallback",
-                        "agent": "agy",
-                        "route_mode": "direct",
-                        "provider": "native",
-                        "model": "gemini-4-neon",
-                        "effort": "high",
-                        "enabled": True,
-                        "mode": "accept-edits",
-                        "skip_permissions": True,
                     },
                 ],
             },
@@ -682,9 +596,19 @@ def _merge_with_defaults(raw: Any) -> dict[str, Any]:
             continue
         if key == "profiles" and isinstance(val, dict):
             profs = copy.deepcopy(val)
-            for pname, pval in merged["profiles"].items():
-                if pname not in profs:
-                    profs[pname] = copy.deepcopy(pval)
+            if not profs:
+                profs = copy.deepcopy(merged["profiles"])
+            else:
+                required_profs = set(SYSTEM_PROFILES)
+                prim_name = str(raw.get("single_primary_profile") or "").strip()
+                esc_name = str(raw.get("default_escalation_profile") or "").strip()
+                if prim_name in merged["profiles"]:
+                    required_profs.add(prim_name)
+                if esc_name in merged["profiles"]:
+                    required_profs.add(esc_name)
+                for pname in required_profs:
+                    if pname not in profs and pname in merged["profiles"]:
+                        profs[pname] = copy.deepcopy(merged["profiles"][pname])
             for pname, pdata in list(profs.items()):
                 if isinstance(pdata, dict) and isinstance(pdata.get("targets"), list):
                     pdata["targets"] = [

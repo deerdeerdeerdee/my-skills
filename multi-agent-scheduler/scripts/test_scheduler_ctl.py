@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import datetime as dt
 import io
 import json
@@ -884,6 +885,8 @@ class TestMultiAgentScheduler(unittest.TestCase):
 
     def test_v2_modes_single_primary_canary_and_full_tiered_precedence(self) -> None:
         cfg = config_store.default_global_config()
+        cfg["profiles"]["browser-pro"] = copy.deepcopy(cfg["profiles"]["all-agy"])
+        cfg["profiles"]["fast-copy"] = copy.deepcopy(cfg["profiles"]["deep-work"])
         cfg["task_routes"] = {
             "ft": {
                 "sweep": {"profile": "deep-work", "escalation_profile": "escalation-pro"},
@@ -2402,6 +2405,29 @@ class TestMultiAgentScheduler(unittest.TestCase):
             self.assertIsNotNone(first_daily)
             second_daily = quality_gate.maybe_auto_prune_daily(gdir, now_utc=now)
             self.assertIsNone(second_daily)
+
+    def test_delete_non_system_profile_persists_and_default_profiles_minimal(self) -> None:
+        def_cfg = config_store.default_global_config()
+        self.assertEqual(set((def_cfg.get("profiles") or {}).keys()), {"all-agy", "deep-work", "escalation-pro"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp) / "global"
+            cfg = config_store.load_global_config(gdir, create_if_missing=True)
+            for legacy_name in ("browser-pro", "fast-copy", "codex-lab"):
+                cfg["profiles"][legacy_name] = copy.deepcopy(cfg["profiles"]["deep-work"])
+            config_store.save_global_config(gdir, cfg, actor="test", reason="seed_legacy", create_snapshot=False)
+
+            for pname in ("browser-pro", "fast-copy", "codex-lab", "deep-work"):
+                res = config_store.delete_profile(gdir, pname, actor="test")
+                self.assertTrue(res["ok"])
+
+            reloaded = config_store.load_global_config(gdir)
+            self.assertEqual(set((reloaded.get("profiles") or {}).keys()), {"all-agy", "escalation-pro"})
+
+            with self.assertRaises(ValueError):
+                config_store.delete_profile(gdir, "all-agy", actor="test")
+            with self.assertRaises(ValueError):
+                config_store.delete_profile(gdir, "escalation-pro", actor="test")
 
 
 if __name__ == "__main__":
