@@ -2228,8 +2228,19 @@ def smoke_test_runner(
     if name not in VALID_RUNNERS:
         return {"ok": False, "runner": name, "error": f"Unknown runner: {name}"}
     _reg, cfg = _load_registry_and_config(state_dir)
-    profiles = cfg.get("runner_profiles") or copy.deepcopy(DEFAULT_RUNNER_PROFILES)
-    prof = profiles.get(name, {})
+    profiles = copy.deepcopy(cfg.get("runner_profiles") or copy.deepcopy(DEFAULT_RUNNER_PROFILES))
+    prof = profiles.setdefault(name, {})
+    if name == "agy":
+        if not str(prof.get("model") or "").strip():
+            prof["model"] = "gemini-4-hydrogen"
+        prof["effort"] = "low"
+    elif name == "claude":
+        if not str(prof.get("model") or "").strip():
+            prof["model"] = "haiku"
+        prof["effort"] = "low"
+        prof["allowed_tools"] = "Read"
+    elif name == "dsh":
+        prof["default_effort"] = "low"
     binary = name if runner_fn else resolve_runner_binary(name)
     if not binary:
         return {"ok": False, "runner": name, "provider": "", "model": "", "effort": "", "latency_sec": 0.0, "error": f"CLI binary not found: {name}"}

@@ -387,9 +387,13 @@
 
     function healthPill(info) {
       const st = info?.effective_status || info?.status || 'healthy';
-      if (st === 'disabled_balance') return '<span class="pill pill-bad">403 欠费禁用</span>';
-      if (st === 'disabled_manual') return '<span class="pill pill-neutral">手动停用</span>';
-      if (info?.in_cooldown || st === 'cooldown') return '<span class="pill pill-warn">冷却中</span>';
+      const errMsg = String(info?.last_error || '').trim();
+      const cd = (info?.in_cooldown && info?.cooldown_until_utc) ? `冷却至 ${info.cooldown_until_utc}` : '';
+      const tip = [cd, errMsg].filter(Boolean).join('\n');
+      const tipAttr = tip ? ` title="${esc(tip)}" style="cursor:help;"` : '';
+      if (st === 'disabled_balance') return `<span class="pill pill-bad"${tipAttr}>额度/鉴权受限</span>`;
+      if (st === 'disabled_manual') return `<span class="pill pill-neutral"${tipAttr}>手动停用</span>`;
+      if (info?.in_cooldown || st === 'cooldown') return `<span class="pill pill-warn"${tipAttr}>冷却中</span>`;
       return '<span class="pill pill-ok">健康</span>';
     }
 
@@ -888,7 +892,7 @@
         const res = await apiPost('/api/provider/smoke', {});
         const html = (res.results || []).map(r => `
           <div style="display:flex;justify-content:space-between;padding:4px 8px;border-bottom:1px solid var(--border);font-size:12px;">
-            <span><code>${esc(r.provider_key)}</code></span>
+            <span><code>${esc(r.provider_key)}</code>${r.model ? ` <span class="muted">${esc(r.model)}</span>` : ''}</span>
             <span>${r.ok ? '<span class="pill pill-ok">通过</span>' : '<span class="pill pill-bad">失败</span>'} ${r.elapsed_sec}s ${esc((r.error || '').slice(0, 60))}</span>
           </div>`).join('');
         document.getElementById('smoke-results').innerHTML = html;

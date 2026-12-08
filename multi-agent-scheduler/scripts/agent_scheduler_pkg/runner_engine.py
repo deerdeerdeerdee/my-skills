@@ -29,6 +29,14 @@ BALANCE_OR_AUTH_RE = re.compile(
     r"API error \(40[13]\)|\b403\b|\b401\b|invalid api key|unauthorized)",
     re.IGNORECASE,
 )
+AGY_ROLLING_CREDITS_RE = re.compile(
+    r"(?:credits?(?:\s+balance)?\s+(?:is\s+)?(?:too\s+)?low|out of credits?|insufficient[ _-]?credits?)",
+    re.IGNORECASE,
+)
+AUTH_HARD_RE = re.compile(
+    r"(?:API error \(40[13]\)|\b40[13]\b|invalid api key|unauthorized)",
+    re.IGNORECASE,
+)
 RATE_OR_TRANSIENT_RE = re.compile(
     r"(?:API error \((?:429|50[234])\)|\b(?:429|502|503|504)\b|Service temporarily unavailable|"
     r"quota|rate[ _-]?limit|resource_exhausted|overloaded|capacity|usage limit|limit exceeded)",
@@ -37,10 +45,13 @@ RATE_OR_TRANSIENT_RE = re.compile(
 TIMEOUT_RE = re.compile(r"(?:timed?\s*out|timeout)", re.IGNORECASE)
 
 
-def classify_provider_error(err_text: str) -> str:
+def classify_provider_error(err_text: str, *, provider_key: str = "") -> str:
     txt = str(err_text or "").strip()
     if not txt:
         return "error"
+    pkey = (provider_key or "").strip().lower()
+    if (pkey == "agy" or pkey.startswith("agy:")) and AGY_ROLLING_CREDITS_RE.search(txt) and not AUTH_HARD_RE.search(txt):
+        return "rolling_quota"
     if BALANCE_OR_AUTH_RE.search(txt):
         return "balance_or_auth"
     if RATE_OR_TRANSIENT_RE.search(txt):
@@ -80,6 +91,7 @@ def record_provider_outcome(
     error_text: str = "",
     cooldown_minutes: int = 30,
     error_cooldown_minutes: int = 15,
+    rolling_quota_cooldown_minutes: int = 60,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     ref = now_utc or utc_now()
@@ -103,9 +115,12 @@ def record_provider_outcome(
         else:
             total_fails += 1
             consec = prev_fail + 1
-            err_kind = classify_provider_error(error_text)
+            err_kind = classify_provider_error(error_text, provider_key=key)
             err_msg = (error_text or err_kind)[:400]
-            if err_kind == "balance_or_auth":
+            if err_kind == "rolling_quota":
+                status = "cooldown"
+                cd_until = to_utc_iso(ref + dt.timedelta(minutes=max(1, int(rolling_quota_cooldown_minutes))))
+            elif err_kind == "balance_or_auth":
                 status = "disabled_balance"
                 cd_until = ""
             elif err_kind == "rate_or_transient":

@@ -106,6 +106,25 @@ def _configured_model(global_cfg: dict[str, Any], runner: str, fallback: str) ->
     return fallback
 
 
+CHEAP_SMOKE_MODELS: dict[str, str] = {
+    "agy": "gemini-4-hydrogen",
+    "claude": "haiku",
+    "dsh": "deepseek-v4.1-flash",
+    "codex": "gpt-6.1-sol",
+}
+
+
+def _pick_cheap_smoke_model(runner: str, provider: str, global_cfg: dict[str, Any]) -> str:
+    key = (runner or "").strip().lower()
+    if key == "agy":
+        return "gemini-4-hydrogen"
+    if key == "claude":
+        return "haiku"
+    if key == "dsh":
+        return "deepseek-flash" if provider == "deepseek-official" else "deepseek-v4.1-flash"
+    return CHEAP_SMOKE_MODELS.get(key) or _configured_model(global_cfg, key, "")
+
+
 def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any]) -> dict[str, Any]:
     import tempfile
     import scheduler_ctl
@@ -113,18 +132,14 @@ def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any])
     t0 = time.monotonic()
     binary = scheduler_ctl.resolve_runner_binary(runner)
     if not binary:
-        return {"ok": False, "runner": runner, "provider": provider, "elapsed_sec": 0.0, "error": f"binary not found: {runner}"}
+        return {"ok": False, "runner": runner, "provider": provider, "model": "", "elapsed_sec": 0.0, "error": f"binary not found: {runner}"}
 
     prompt = "Reply with the exact single word: OK"
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         try:
             if runner == "dsh" and provider:
-                dsh_model = (
-                    "deepseek-flash"
-                    if provider == "deepseek-official"
-                    else _configured_model(global_cfg, "dsh", "deepseek-v4.1-flash")
-                )
+                dsh_model = _pick_cheap_smoke_model("dsh", provider, global_cfg)
                 prof = {"profile": "headless", "default_model": dsh_model, "default_effort": "low"}
                 overlay, _ = scheduler_ctl._build_dsh_overlay_patch(
                     tmp_dir,
@@ -142,12 +157,13 @@ def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any])
                     "ok": bool(parsed.get("ok")),
                     "runner": "dsh",
                     "provider": provider,
+                    "model": dsh_model,
                     "elapsed_sec": round(time.monotonic() - t0, 2),
                     "error": str(parsed.get("error") or ""),
                 }
 
             if runner == "agy":
-                raw_mod = _configured_model(global_cfg, "agy", "gemini-4-neon")
+                raw_mod = _pick_cheap_smoke_model("agy", provider, global_cfg)
                 norm_mod = normalize_agy_model_name(raw_mod, "low")
                 prof = {"mode": "accept-edits", "model": norm_mod, "effort": "low", "skip_permissions": True}
                 cmd, stdin_text, hint = scheduler_ctl.build_runner_invocation(
@@ -159,12 +175,13 @@ def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any])
                     "ok": bool(parsed.get("ok")),
                     "runner": "agy",
                     "provider": provider or "native",
+                    "model": norm_mod,
                     "elapsed_sec": round(time.monotonic() - t0, 2),
                     "error": str(parsed.get("error") or ""),
                 }
 
             if runner == "claude":
-                c_mod = _configured_model(global_cfg, "claude", "opus")
+                c_mod = _pick_cheap_smoke_model("claude", provider, global_cfg)
                 prof = {
                     "model": c_mod,
                     "effort": "low",
@@ -180,6 +197,7 @@ def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any])
                     "ok": bool(parsed.get("ok")),
                     "runner": "claude",
                     "provider": provider or "cc-switch",
+                    "model": c_mod,
                     "elapsed_sec": round(time.monotonic() - t0, 2),
                     "error": str(parsed.get("error") or ""),
                 }
@@ -188,6 +206,7 @@ def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any])
                 "ok": False,
                 "runner": runner,
                 "provider": provider or "default",
+                "model": _pick_cheap_smoke_model(runner, provider, global_cfg),
                 "elapsed_sec": round(time.monotonic() - t0, 2),
                 "error": str(exc)[:300],
             }
@@ -197,6 +216,7 @@ def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any])
             "ok": bool(res.get("ok")),
             "runner": runner,
             "provider": provider or "default",
+            "model": str(res.get("model") or ""),
             "elapsed_sec": round(time.monotonic() - t0, 2),
             "error": str(res.get("error") or ""),
         }

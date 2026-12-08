@@ -1683,18 +1683,61 @@ class TestMultiAgentScheduler(unittest.TestCase):
                 cl_res = web_console._default_smoke_probe("claude", "cc-switch", cfg_probe)
 
             self.assertTrue(agy_res["ok"], agy_res)
+            self.assertEqual(agy_res["model"], "gemini-4-hydrogen")
             self.assertTrue(cl_res["ok"], cl_res)
+            self.assertEqual(cl_res["model"], "haiku")
             agy_cmd, agy_to = seen_calls[0]
             cl_cmd, cl_to = seen_calls[1]
             self.assertEqual(agy_to, 45.0)
             self.assertIn("--model", agy_cmd)
-            self.assertEqual(agy_cmd[agy_cmd.index("--model") + 1], "gemini-4-neon")
+            self.assertEqual(agy_cmd[agy_cmd.index("--model") + 1], "gemini-4-hydrogen")
             self.assertIn("--effort", agy_cmd)
             self.assertEqual(agy_cmd[agy_cmd.index("--effort") + 1], "low")
             self.assertEqual(cl_to, 60.0)
-            self.assertEqual(cl_cmd[cl_cmd.index("--model") + 1], "opus")
+            self.assertEqual(cl_cmd[cl_cmd.index("--model") + 1], "haiku")
             self.assertEqual(cl_cmd[cl_cmd.index("--effort") + 1], "low")
             self.assertEqual(cl_cmd[cl_cmd.index("--allowedTools") + 1], "Read")
+
+    def test_agy_rolling_credits_uses_cooldown_while_dsh_403_disables(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp) / "global"
+            t0 = dt.datetime(2026, 12, 8, 9, 0, tzinfo=dt.timezone.utc)
+
+            r_agy = runner_engine.record_provider_outcome(
+                gdir,
+                "agy:native",
+                ok=False,
+                error_text="Your AI credits balance is too low to continue.",
+                now_utc=t0,
+            )
+            self.assertEqual(r_agy["status"], "cooldown")
+            self.assertEqual(r_agy["last_error_kind"], "rolling_quota")
+
+            h30 = runner_engine.get_provider_health(gdir, now_utc=t0 + dt.timedelta(minutes=30))["agy:native"]
+            self.assertTrue(h30["in_cooldown"])
+            self.assertEqual(h30["effective_status"], "cooldown")
+
+            h61 = runner_engine.get_provider_health(gdir, now_utc=t0 + dt.timedelta(minutes=61))["agy:native"]
+            self.assertFalse(h61["in_cooldown"])
+            self.assertEqual(h61["effective_status"], "healthy")
+
+            r_agy_auth = runner_engine.record_provider_outcome(
+                gdir,
+                "agy:native",
+                ok=False,
+                error_text="API error (401): unauthorized",
+                now_utc=t0 + dt.timedelta(minutes=62),
+            )
+            self.assertEqual(r_agy_auth["status"], "disabled_balance")
+
+            r_dsh = runner_engine.record_provider_outcome(
+                gdir,
+                "dsh:codekey-copy",
+                ok=False,
+                error_text="Your AI credits balance is too low to continue.",
+                now_utc=t0,
+            )
+            self.assertEqual(r_dsh["status"], "disabled_balance")
 
 
 if __name__ == "__main__":
