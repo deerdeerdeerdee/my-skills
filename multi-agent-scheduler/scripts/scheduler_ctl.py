@@ -1201,23 +1201,244 @@ def _collect_dsh_merged_pi_providers(
     profile: str = "headless",
     dsh_home: Path | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, list[str]]]:
-    headless_provs = _extract_pi_providers_from_profile(profile, dsh_home=dsh_home)
-    desktop_provs = _extract_pi_providers_from_profile("desktop", dsh_home=dsh_home) if profile != "desktop" else {}
-    merged = copy.deepcopy(headless_provs)
-    sources: dict[str, list[str]] = {p: [profile] for p in headless_provs}
+    primary_provs = _extract_pi_providers_from_profile(profile, dsh_home=dsh_home)
+    merged = copy.deepcopy(primary_provs)
+    sources: dict[str, list[str]] = {p: [profile] for p in primary_provs}
 
-    for pname, dcfg in desktop_provs.items():
-        if pname in merged:
-            sources.setdefault(pname, []).append("desktop")
-            hcfg = merged[pname]
-            hcfg["models"] = _merge_pi_model_items(hcfg.get("models"), dcfg.get("models"))
-            for k, v in dcfg.items():
-                if k not in hcfg:
-                    hcfg[k] = copy.deepcopy(v)
+    for extra_prof in ("desktop", "web", "headless"):
+        if extra_prof == profile:
+            continue
+        extra_provs = _extract_pi_providers_from_profile(extra_prof, dsh_home=dsh_home)
+        for pname, dcfg in extra_provs.items():
+            if pname in merged:
+                if extra_prof not in sources.setdefault(pname, []):
+                    sources[pname].append(extra_prof)
+                hcfg = merged[pname]
+                hcfg["models"] = _merge_pi_model_items(hcfg.get("models"), dcfg.get("models"))
+                for k, v in dcfg.items():
+                    if k not in hcfg:
+                        hcfg[k] = copy.deepcopy(v)
+            else:
+                merged[pname] = copy.deepcopy(dcfg)
+                sources[pname] = [extra_prof]
+    return merged, primary_provs, sources
+
+
+def _dsh_provider_signature(cfg: dict[str, Any]) -> dict[str, Any]:
+    models = sorted(
+        str(m.get("id") or "").strip()
+        for m in (cfg.get("models") or [])
+        if isinstance(m, dict) and str(m.get("id") or "").strip()
+    )
+    hdrs = cfg.get("headers")
+    return {
+        "displayName": str(cfg.get("displayName") or ""),
+        "api": str(cfg.get("api") or ""),
+        "baseURL": str(cfg.get("baseURL") or ""),
+        "apiKeyEnv": str(cfg.get("apiKeyEnv") or ""),
+        "headers_keys": sorted(str(k) for k in hdrs.keys()) if isinstance(hdrs, dict) else [],
+        "models": models,
+    }
+
+
+def inspect_dsh_profile_drift(dsh_home: Path | None = None) -> dict[str, Any]:
+    """Compare redacted llm-pi-ai provider definitions across ~/.dsh/profiles/{desktop,web,headless}."""
+    base = _dsh_home_dir(dsh_home) / "profiles"
+    profiles_found: list[str] = []
+    by_prof: dict[str, dict[str, dict[str, Any]]] = {}
+    for prof in ("desktop", "web", "headless"):
+        pf = base / prof / "cordis.patch.yml"
+        if pf.is_file():
+            profiles_found.append(prof)
+            by_prof[prof] = _extract_pi_providers_from_profile(prof, dsh_home=dsh_home)
+
+    all_providers = sorted({pname for provs in by_prof.values() for pname in provs})
+    drifted: list[dict[str, Any]] = []
+    missing_in: dict[str, list[str]] = {}
+
+    for pname in all_providers:
+        present_sigs: dict[str, dict[str, Any]] = {}
+        missing_profs: list[str] = []
+        for prof in profiles_found:
+            pcfg = by_prof[prof].get(pname)
+            if pcfg is None:
+                missing_profs.append(prof)
+            else:
+                present_sigs[prof] = _dsh_provider_signature(pcfg)
+        if missing_profs:
+            missing_in[pname] = missing_profs
+        unique_blobs = {json.dumps(sig, sort_keys=True, ensure_ascii=False) for sig in present_sigs.values()}
+        if len(unique_blobs) > 1 or (missing_profs and len(profiles_found) >= 2):
+            drifted.append({"provider": pname, "missing_in": missing_profs, "by_profile": present_sigs})
+
+    return {
+        "profiles_found": profiles_found,
+        "in_sync": len(drifted) == 0 and len(missing_in) == 0,
+        "drifted_providers": drifted,
+        "missing_in": missing_in,
+    }
+
+
+_DSH_LLM_START_RE = re.compile(r"^-\s+id:\s*llm-pi-ai\s*(?:#.*)?$")
+_DSH_TOP_ITEM_RE = re.compile(r"^-\s+")
+
+
+def _extract_raw_llm_block(lines: list[str]) -> tuple[int, int] | None:
+    start_idx = next((idx for idx, line in enumerate(lines) if _DSH_LLM_START_RE.match(line.rstrip("\r\n"))), None)
+    if start_idx is None:
+        return None
+    end_idx = len(lines)
+    for idx in range(start_idx + 1, len(lines)):
+        if _DSH_TOP_ITEM_RE.match(lines[idx]):
+            end_idx = idx
+            break
+    return start_idx, end_idx
+
+
+def align_dsh_profiles(
+    source_profile: str,
+    *,
+    dsh_home: Path | None = None,
+) -> dict[str, Any]:
+    """Copy the raw `- id: llm-pi-ai` block from source_profile to sibling dsh profiles with .bak backups."""
+    src_name = (source_profile or "").strip().lower()
+    if src_name not in ("desktop", "web", "headless"):
+        raise ValueError(f"Unsupported source_profile: {source_profile!r}")
+
+    profiles_root = _dsh_home_dir(dsh_home) / "profiles"
+    src_path = profiles_root / src_name / "cordis.patch.yml"
+    if not src_path.is_file():
+        raise ValueError(f"Source profile patch file not found: {src_path}")
+
+    src_lines = src_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    span = _extract_raw_llm_block(src_lines)
+    if span is None:
+        raise ValueError(f"Source profile {src_name!r} has no '- id: llm-pi-ai' block")
+    src_block = list(src_lines[span[0] : span[1]])
+    if src_block and not src_block[-1].endswith(("\n", "\r\n")):
+        src_block[-1] += "\n"
+
+    stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
+    updated: list[str] = []
+    backups: list[str] = []
+
+    for tgt_name in ("desktop", "web", "headless"):
+        if tgt_name == src_name:
+            continue
+        tgt_path = profiles_root / tgt_name / "cordis.patch.yml"
+        if not tgt_path.is_file():
+            continue
+        raw_tgt = tgt_path.read_text(encoding="utf-8")
+        bak_path = tgt_path.with_name(f"cordis.patch.yml.bak.{stamp}")
+        bak_path.write_text(raw_tgt, encoding="utf-8")
+        backups.append(str(bak_path))
+
+        tgt_lines = raw_tgt.splitlines(keepends=True)
+        tspan = _extract_raw_llm_block(tgt_lines)
+        if tspan is not None:
+            new_lines = tgt_lines[: tspan[0]] + src_block + tgt_lines[tspan[1] :]
         else:
-            merged[pname] = copy.deepcopy(dcfg)
-            sources[pname] = ["desktop"]
-    return merged, headless_provs, sources
+            if tgt_lines and not tgt_lines[-1].endswith(("\n", "\r\n")):
+                tgt_lines[-1] += "\n"
+            new_lines = tgt_lines + src_block
+
+        tmp_path = tgt_path.with_name(f".cordis.patch.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+        tmp_path.write_text("".join(new_lines), encoding="utf-8")
+        os.replace(tmp_path, tgt_path)
+        updated.append(tgt_name)
+
+    return {
+        "ok": True,
+        "source": src_name,
+        "updated_profiles": updated,
+        "backups": backups,
+        "drift": inspect_dsh_profile_drift(dsh_home),
+    }
+
+
+def discover_available_models(
+    *,
+    dsh_discovered: dict[str, Any] | None = None,
+    agy_models_fn: Callable[[], list[str]] | None = None,
+    probe_agy: bool = True,
+    home_dir: Path | None = None,
+) -> dict[str, list[str]]:
+    """Collect normalized base model suggestions across agy, dsh, claude, and codex."""
+    def _dedupe(items: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            s = str(item or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+        return out
+
+    agy_defaults = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "claude-opus-5-5", "claude-sonnet-5-5"]
+    agy_raw: list[str] = []
+    if agy_models_fn is not None:
+        try:
+            agy_raw = [config_store.normalize_agy_model_name(m, "high") for m in (agy_models_fn() or [])]
+        except Exception:
+            agy_raw = []
+    elif probe_agy:
+        agy_bin = resolve_runner_binary("agy")
+        if agy_bin:
+            try:
+                proc = runner_engine.run_subprocess_tree([agy_bin, "models"], "", Path.cwd(), 15.0)
+                text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+                for line in text.splitlines():
+                    s = line.strip()
+                    if not s or s.startswith(("Fetching", "Usage", "Available", "agy ")):
+                        continue
+                    tok = s.split()[0].strip()
+                    if re.match(r"^[a-z0-9][a-z0-9._-]{2,}$", tok, re.I):
+                        agy_raw.append(config_store.normalize_agy_model_name(tok, "high"))
+            except Exception:
+                pass
+    agy_models = _dedupe(agy_raw or agy_defaults)
+
+    dsh_raw: list[str] = []
+    if isinstance(dsh_discovered, dict):
+        for pmeta in dsh_discovered.values():
+            if not isinstance(pmeta, dict):
+                continue
+            for m in pmeta.get("models") or []:
+                if isinstance(m, dict) and str(m.get("id") or "").strip():
+                    dsh_raw.append(str(m["id"]).strip())
+    dsh_models = _dedupe(dsh_raw + ["deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-flash"])
+
+    home = Path(home_dir).expanduser() if home_dir else Path.home()
+    claude_raw = ["opus", "sonnet", "haiku"]
+    claude_cfg = home / ".claude" / "settings.json"
+    if claude_cfg.is_file():
+        try:
+            cobj = json.loads(claude_cfg.read_text(encoding="utf-8-sig"))
+            if isinstance(cobj, dict) and isinstance(cobj.get("model"), str) and cobj["model"].strip():
+                claude_raw.insert(0, cobj["model"].strip())
+        except (OSError, json.JSONDecodeError):
+            pass
+    claude_models = _dedupe(claude_raw)
+
+    codex_raw: list[str] = []
+    codex_cfg = home / ".codex" / "config.toml"
+    if codex_cfg.is_file():
+        try:
+            for line in codex_cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+                m = re.match(r'^\s*model\s*=\s*["\']([^"\']+)["\']', line)
+                if m and m.group(1).strip():
+                    codex_raw.append(m.group(1).strip())
+                    break
+        except OSError:
+            pass
+    codex_models = _dedupe(codex_raw + ["gpt-6.1-sol"])
+
+    return {
+        "agy": agy_models,
+        "dsh": dsh_models,
+        "claude": claude_models,
+        "codex": codex_models,
+    }
 
 
 def discover_dsh_providers(
@@ -1436,14 +1657,15 @@ def build_runner_invocation(
     prof = profile_cfg or DEFAULT_RUNNER_PROFILES.get(runner, {})
     if runner == "agy":
         mode = str(prof.get("mode") or "accept-edits").strip()
-        model = str(prof.get("model") or "").strip()
+        raw_model = str(prof.get("model") or "").strip()
         effort = str(prof.get("effort") or "").strip()
+        model = config_store.normalize_agy_model_name(raw_model, effort)
         skip_perms = bool(prof.get("skip_permissions", True))
         cmd = [binary, "--input-format", "stream-json", "--output-format", "stream-json", "--mode", mode, "--print-timeout", f"{timeout_seconds}s"]
         if model:
             cmd.extend(["--model", model])
-        if effort:
-            cmd.extend(["--effort", effort])
+            if effort:
+                cmd.extend(["--effort", effort])
         if skip_perms:
             cmd.append("--dangerously-skip-permissions")
         stdin_text = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
@@ -1977,9 +2199,12 @@ def _invoke_single_runner(
         parsed = _parse_runner_output(runner, proc, default_hint=hint, output_last_path=last_msg_path)
         parsed["stdout"] = proc.stdout or ""
         parsed["stderr"] = proc.stderr or ""
+        raw_model = str(prof.get("model") or "")
+        effort_val = str(prof.get("reasoning_effort") or prof.get("effort") or "")
+        norm_model = config_store.normalize_agy_model_name(raw_model, effort_val) if runner == "agy" else raw_model
         parsed["provider_used"] = str(prof.get("mode") if runner == "agy" else "proxy/default")
-        parsed["model_used"] = str(prof.get("model") or "(default)")
-        parsed["effort_used"] = str(prof.get("reasoning_effort") or prof.get("effort") or "(default)")
+        parsed["model_used"] = str(norm_model or "(default)")
+        parsed["effort_used"] = str(effort_val or "(default)")
         return parsed
     finally:
         if last_msg_path is not None and last_msg_path.is_file():

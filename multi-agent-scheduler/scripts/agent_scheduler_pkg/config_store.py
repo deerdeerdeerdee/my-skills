@@ -20,6 +20,17 @@ VALID_MODES = ("single_primary", "canary_split", "full_tiered_split")
 VALID_AGENTS = ("agy", "dsh", "codex", "claude")
 VALID_ADAPTERS = ("standard", "pengbridge")
 MAX_SNAPSHOTS = 30
+_AGY_EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh)$", re.IGNORECASE)
+
+
+def normalize_agy_model_name(model: str, effort: str = "") -> str:
+    """Strip trailing intensity suffixes from agy model IDs when an explicit effort flag is provided."""
+    clean = (model or "").strip()
+    if not clean:
+        return ""
+    if (effort or "").strip():
+        clean = _AGY_EFFORT_SUFFIX_RE.sub("", clean)
+    return clean
 
 
 def utc_now() -> dt.datetime:
@@ -215,7 +226,7 @@ def default_global_config() -> dict[str, Any]:
                         "id": "agy-primary",
                         "agent": "agy",
                         "provider": "native",
-                        "model": "gemini-4-neon-high",
+                        "model": "gemini-4-neon",
                         "effort": "high",
                         "enabled": True,
                         "mode": "accept-edits",
@@ -255,7 +266,7 @@ def default_global_config() -> dict[str, Any]:
                         "id": "agy-fallback",
                         "agent": "agy",
                         "provider": "native",
-                        "model": "gemini-4-neon-high",
+                        "model": "gemini-4-neon",
                         "effort": "high",
                         "enabled": True,
                         "mode": "accept-edits",
@@ -279,7 +290,7 @@ def default_global_config() -> dict[str, Any]:
                         "id": "agy-browser",
                         "agent": "agy",
                         "provider": "native",
-                        "model": "gemini-4-neon-high",
+                        "model": "gemini-4-neon",
                         "effort": "high",
                         "enabled": True,
                         "mode": "accept-edits",
@@ -319,7 +330,7 @@ def default_global_config() -> dict[str, Any]:
                         "id": "agy-fallback",
                         "agent": "agy",
                         "provider": "native",
-                        "model": "gemini-4-neon-high",
+                        "model": "gemini-4-neon",
                         "effort": "high",
                         "enabled": True,
                         "mode": "accept-edits",
@@ -334,7 +345,7 @@ def default_global_config() -> dict[str, Any]:
                         "id": "agy-esc",
                         "agent": "agy",
                         "provider": "native",
-                        "model": "gemini-4-neon-high",
+                        "model": "gemini-4-neon",
                         "effort": "high",
                         "enabled": True,
                         "mode": "accept-edits",
@@ -375,7 +386,7 @@ def default_global_config() -> dict[str, Any]:
                         "id": "agy-fallback",
                         "agent": "agy",
                         "provider": "native",
-                        "model": "gemini-4-neon-high",
+                        "model": "gemini-4-neon",
                         "effort": "high",
                         "enabled": True,
                         "mode": "accept-edits",

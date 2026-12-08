@@ -1346,6 +1346,13 @@ class TestMultiAgentScheduler(unittest.TestCase):
                 token="secret-test-tok",
                 smoke_fn=lambda r, p, _c: smoke_calls.append((r, p)) or {"ok": True, "runner": r, "provider": p, "elapsed_sec": 0.1},
                 discover_dsh_fn=lambda: {"xcodexs02x": {"display_name": "灵犀渡"}},
+                discover_models_fn=lambda _d, _f: {
+                    "agy": ["gemini-4-neon"],
+                    "dsh": ["deepseek-v4.1-flash"],
+                    "claude": ["opus"],
+                    "codex": ["gpt-6.1-sol"],
+                },
+                dsh_home=root / "empty-dsh",
             )
             port = server.server_address[1]
             origin = f"http://127.0.0.1:{port}"
@@ -1435,6 +1442,259 @@ class TestMultiAgentScheduler(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 th.join(timeout=3)
+
+    def test_agy_model_normalization_and_empty_effort_guard(self) -> None:
+        self.assertEqual(config_store.normalize_agy_model_name("gemini-4-neon-high", "low"), "gemini-4-neon")
+        self.assertEqual(config_store.normalize_agy_model_name("gemini-4-neon-xhigh", "high"), "gemini-4-neon")
+        self.assertEqual(config_store.normalize_agy_model_name("gemini-4-neon-high", ""), "gemini-4-neon-high")
+        self.assertEqual(config_store.normalize_agy_model_name("", "high"), "")
+
+        cmd_norm, _, _ = ctl.build_runner_invocation(
+            "agy",
+            "agy",
+            "hi",
+            Path("."),
+            profile_cfg={"model": "gemini-4-neon-high", "effort": "low"},
+        )
+        self.assertIn("--model", cmd_norm)
+        self.assertEqual(cmd_norm[cmd_norm.index("--model") + 1], "gemini-4-neon")
+        self.assertIn("--effort", cmd_norm)
+        self.assertEqual(cmd_norm[cmd_norm.index("--effort") + 1], "low")
+
+        cmd_empty, _, _ = ctl.build_runner_invocation(
+            "agy",
+            "agy",
+            "hi",
+            Path("."),
+            profile_cfg={"model": "", "effort": "high"},
+        )
+        self.assertNotIn("--model", cmd_empty)
+        self.assertNotIn("--effort", cmd_empty)
+
+        def_cfg = config_store.default_global_config()
+        for pname, pdata in (def_cfg.get("profiles") or {}).items():
+            for tgt in pdata.get("targets") or []:
+                if tgt.get("agent") == "agy":
+                    self.assertNotIn("gemini-4-neon-high", str(tgt.get("model") or ""), f"{pname} still has suffix")
+                    self.assertEqual(tgt.get("model"), "gemini-4-neon")
+
+    def test_dsh_profile_drift_and_align_preserves_yaml_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dsh_home = Path(tmp) / "dsh"
+            for prof in ("desktop", "web", "headless"):
+                (dsh_home / "profiles" / prof).mkdir(parents=True, exist_ok=True)
+
+            desktop_yml = """- insert: extra-block
+  items:
+    - foo
+- id: other-plugin
+  config:
+    off: null
+    enabled: true
+- id: llm-pi-ai
+  config:
+    providers:
+      codekey-copy:
+        displayName: "土豆-0.15x"
+        api: openai-responses
+        baseURL: https://example.com/v1
+        apiKeyEnv: CODEKEY_COPY_KEY
+        models:
+          - id: deepseek-v4.1-flash
+            name: DeepSeek V4.1 Flash
+            reasoningEfforts:
+              off: null
+              low: low
+              high: high
+      extra-desktop-prov:
+        displayName: "桌面新增"
+        api: openai-responses
+        baseURL: https://desk.example.com/v1
+        apiKeyEnv: DESK_KEY
+        models:
+          - id: deepseek-v4.1-flash
+            name: DeepSeek Flash
+- id: tail-plugin
+  config:
+    off: null
+"""
+            web_or_headless_yml = """- id: other-plugin
+  config:
+    off: null
+    kept: yes
+- id: llm-pi-ai
+  config:
+    providers:
+      codekey-copy:
+        displayName: "土豆-0.07x"
+        api: openai-responses
+        baseURL: https://example.com/v1
+        apiKeyEnv: CODEKEY_COPY_KEY
+        models:
+          - id: deepseek-v4.1-flash
+            name: DeepSeek V4.1 Flash
+- id: after-llm
+  config:
+    off: null
+"""
+            (dsh_home / "profiles" / "desktop" / "cordis.patch.yml").write_text(desktop_yml, encoding="utf-8")
+            (dsh_home / "profiles" / "web" / "cordis.patch.yml").write_text(web_or_headless_yml, encoding="utf-8")
+            (dsh_home / "profiles" / "headless" / "cordis.patch.yml").write_text(web_or_headless_yml, encoding="utf-8")
+
+            disc = ctl.discover_dsh_providers(dsh_home=dsh_home)
+            self.assertIn("extra-desktop-prov", disc)
+            self.assertIn("desktop", disc["extra-desktop-prov"]["sources"])
+
+            drift_before = ctl.inspect_dsh_profile_drift(dsh_home=dsh_home)
+            self.assertFalse(drift_before["in_sync"])
+            drifted_names = {d["provider"] for d in drift_before["drifted_providers"]}
+            self.assertIn("codekey-copy", drifted_names)
+            self.assertIn("extra-desktop-prov", drifted_names)
+
+            res = ctl.align_dsh_profiles("desktop", dsh_home=dsh_home)
+            self.assertTrue(res["ok"])
+            self.assertEqual(set(res["updated_profiles"]), {"web", "headless"})
+            self.assertEqual(len(res["backups"]), 2)
+            for bak in res["backups"]:
+                self.assertTrue(Path(bak).is_file())
+            self.assertTrue(res["drift"]["in_sync"])
+
+            for prof in ("web", "headless"):
+                raw_after = (dsh_home / "profiles" / prof / "cordis.patch.yml").read_text(encoding="utf-8")
+                self.assertIn("off: null", raw_after)
+                self.assertIn("- id: other-plugin", raw_after)
+                self.assertIn("- id: after-llm", raw_after)
+                self.assertIn("extra-desktop-prov", raw_after)
+                self.assertIn("土豆-0.15x", raw_after)
+
+    def test_discover_available_models_strips_suffixes_and_reads_configs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            (fake_home / ".claude").mkdir(parents=True)
+            (fake_home / ".codex").mkdir(parents=True)
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "claude-opus-5-5"}), encoding="utf-8"
+            )
+            (fake_home / ".codex" / "config.toml").write_text(
+                'model = "gpt-6.1-sol-custom"\nreasoning_effort = "high"\n', encoding="utf-8"
+            )
+            models = ctl.discover_available_models(
+                dsh_discovered={"p1": {"models": [{"id": "custom-dsh-model"}]}},
+                agy_models_fn=lambda: ["gemini-4-neon-high", "gemini-4-neon-low", "claude-opus-5-5-xhigh"],
+                home_dir=fake_home,
+            )
+            self.assertEqual(models["agy"], ["gemini-4-neon", "claude-opus-5-5"])
+            self.assertIn("custom-dsh-model", models["dsh"])
+            self.assertEqual(models["claude"][0], "claude-opus-5-5")
+            self.assertIn("opus", models["claude"])
+            self.assertEqual(models["codex"][0], "gpt-6.1-sol-custom")
+
+    def test_web_console_v21_smoke_probe_and_sync_align_apis(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gdir = root / "global"
+            dsh_home = root / "dsh"
+            for prof in ("desktop", "web", "headless"):
+                (dsh_home / "profiles" / prof).mkdir(parents=True, exist_ok=True)
+            (dsh_home / "profiles" / "desktop" / "cordis.patch.yml").write_text(
+                "- id: llm-pi-ai\n  config:\n    providers:\n      codekey-copy:\n        displayName: \"土豆-0.15x\"\n        baseURL: https://d.example.com/v1\n        apiKeyEnv: K1\n        models:\n          - id: deepseek-v4.1-flash\n      desk-only:\n        displayName: \"桌面独占\"\n        baseURL: https://only.example.com/v1\n        apiKeyEnv: K2\n        models:\n          - id: deepseek-v4.1-flash\n",
+                encoding="utf-8",
+            )
+            shared_web = "- id: llm-pi-ai\n  config:\n    providers:\n      codekey-copy:\n        displayName: \"土豆-0.07x\"\n        baseURL: https://d.example.com/v1\n        apiKeyEnv: K1\n        models:\n          - id: deepseek-v4.1-flash\n"
+            (dsh_home / "profiles" / "web" / "cordis.patch.yml").write_text(shared_web, encoding="utf-8")
+            (dsh_home / "profiles" / "headless" / "cordis.patch.yml").write_text(shared_web, encoding="utf-8")
+
+            refresh_flags: list[bool] = []
+
+            def _fake_models(_d, force: bool) -> dict[str, list[str]]:
+                refresh_flags.append(force)
+                return {
+                    "agy": ["gemini-4-neon", "gemini-4-carbon"] if force else ["gemini-4-neon"],
+                    "dsh": ["deepseek-v4.1-flash"],
+                    "claude": ["opus"],
+                    "codex": ["gpt-6.1-sol"],
+                }
+
+            server, _ctx, _base_url = web_console.create_console_server(
+                gdir,
+                host="127.0.0.1",
+                port=0,
+                strict_port=True,
+                token="v21-test-tok",
+                discover_models_fn=_fake_models,
+                dsh_home=dsh_home,
+            )
+            port = server.server_address[1]
+            origin = f"http://127.0.0.1:{port}"
+            th = threading.Thread(target=server.serve_forever, daemon=True)
+            th.start()
+
+            def _req(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+                headers = {"X-Scheduler-Token": "v21-test-tok"}
+                data = None
+                if body is not None:
+                    headers["Content-Type"] = "application/json"
+                    data = json.dumps(body).encode("utf-8")
+                req = urllib.request.Request(f"{origin}{path}", data=data, headers=headers, method=method)
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+
+            try:
+                sc_st, st = _req("GET", "/api/state")
+                self.assertEqual(sc_st, 200)
+                self.assertFalse(st["dsh_drift"]["in_sync"])
+                self.assertIn("available_models", st)
+
+                sc_mod, mod_res = _req("POST", "/api/models/refresh", {})
+                self.assertEqual(sc_mod, 200)
+                self.assertTrue(True in refresh_flags)
+                self.assertIn("gemini-4-carbon", mod_res["available_models"]["agy"])
+
+                sc_sync, sync_res = _req("POST", "/api/provider/sync-dsh", {})
+                self.assertEqual(sc_sync, 200)
+                self.assertIn("desk-only", sync_res["added"])
+
+                sc_al, al_res = _req("POST", "/api/provider/align-dsh", {"source": "desktop"})
+                self.assertEqual(sc_al, 200)
+                self.assertTrue(al_res["ok"])
+                self.assertTrue(al_res["dsh_drift"]["in_sync"])
+                self.assertEqual(len(al_res["backups"]), 2)
+            finally:
+                server.shutdown()
+                server.server_close()
+                th.join(timeout=3)
+
+            seen_calls: list[tuple[list[str], float]] = []
+
+            def _fake_subproc(cmd: list[str], _stdin: str, _cwd: Path, timeout_s: float) -> subprocess.CompletedProcess[str]:
+                seen_calls.append((list(cmd), float(timeout_s)))
+                if Path(cmd[0]).name.startswith("agy") or cmd[0] == "fake-agy":
+                    out = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "OK"}})
+                else:
+                    out = json.dumps({"result": "OK", "session_id": "s1"})
+                return subprocess.CompletedProcess(cmd, 0, out, "")
+
+            cfg_probe = config_store.default_global_config()
+            cfg_probe["profiles"]["all-agy"]["targets"][0]["model"] = "gemini-4-neon-high"
+            with mock.patch.object(ctl, "resolve_runner_binary", side_effect=lambda r: f"fake-{r}"), mock.patch.object(
+                ctl, "_default_subprocess_runner", side_effect=_fake_subproc
+            ):
+                agy_res = web_console._default_smoke_probe("agy", "native", cfg_probe)
+                cl_res = web_console._default_smoke_probe("claude", "cc-switch", cfg_probe)
+
+            self.assertTrue(agy_res["ok"], agy_res)
+            self.assertTrue(cl_res["ok"], cl_res)
+            agy_cmd, agy_to = seen_calls[0]
+            cl_cmd, cl_to = seen_calls[1]
+            self.assertEqual(agy_to, 45.0)
+            self.assertIn("--model", agy_cmd)
+            self.assertEqual(agy_cmd[agy_cmd.index("--model") + 1], "gemini-4-neon")
+            self.assertIn("--effort", agy_cmd)
+            self.assertEqual(agy_cmd[agy_cmd.index("--effort") + 1], "low")
+            self.assertEqual(cl_to, 60.0)
+            self.assertEqual(cl_cmd[cl_cmd.index("--model") + 1], "opus")
+            self.assertEqual(cl_cmd[cl_cmd.index("--effort") + 1], "low")
+            self.assertEqual(cl_cmd[cl_cmd.index("--allowedTools") + 1], "Read")
 
 
 if __name__ == "__main__":

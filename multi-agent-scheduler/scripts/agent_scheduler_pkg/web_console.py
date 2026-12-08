@@ -18,6 +18,7 @@ import webbrowser
 from .config_store import (
     load_global_config,
     list_config_snapshots,
+    normalize_agy_model_name,
     register_repo,
     resolve_global_dir,
     rollback_global_config,
@@ -82,14 +83,30 @@ def _read_console_template() -> str:
     return html_path.read_text(encoding="utf-8")
 
 
-def _default_discover_dsh() -> dict[str, Any]:
+def _default_discover_dsh(dsh_home: Path | None = None) -> dict[str, Any]:
     import scheduler_ctl
 
-    return scheduler_ctl.discover_dsh_providers()
+    return scheduler_ctl.discover_dsh_providers(dsh_home=dsh_home)
+
+
+def _configured_model(global_cfg: dict[str, Any], runner: str, fallback: str) -> str:
+    profiles = global_cfg.get("profiles") or {}
+    prim = str(global_cfg.get("single_primary_profile") or "all-agy")
+    order = ([prim] if prim in profiles else []) + [k for k in profiles if k != prim]
+    for only_enabled in (True, False):
+        for pname in order:
+            for tgt in (profiles.get(pname) or {}).get("targets") or []:
+                if not isinstance(tgt, dict) or str(tgt.get("agent") or "").lower() != runner:
+                    continue
+                if only_enabled and not tgt.get("enabled", True):
+                    continue
+                mod = str(tgt.get("model") or "").strip()
+                if mod:
+                    return mod
+    return fallback
 
 
 def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any]) -> dict[str, Any]:
-    import shutil
     import tempfile
     import scheduler_ctl
 
@@ -97,22 +114,29 @@ def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any])
     binary = scheduler_ctl.resolve_runner_binary(runner)
     if not binary:
         return {"ok": False, "runner": runner, "provider": provider, "elapsed_sec": 0.0, "error": f"binary not found: {runner}"}
+
+    prompt = "Reply with the exact single word: OK"
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
-        if runner == "dsh" and provider:
-            prof = {"profile": "headless", "default_model": "deepseek-v4.1-flash", "default_effort": "low"}
-            overlay, _ = scheduler_ctl._build_dsh_overlay_patch(
-                tmp_dir,
-                profile="headless",
-                provider=provider,
-                model=("deepseek-flash" if provider == "deepseek-official" else "deepseek-v4.1-flash"),
-                reasoning_effort="low",
-            )
-            cmd, stdin_text, hint = scheduler_ctl.build_runner_invocation(
-                "dsh", binary, "Reply with the exact single word: OK", tmp_dir, 30, profile_cfg=prof, overlay_path=overlay
-            )
-            try:
-                proc = scheduler_ctl._default_subprocess_runner(cmd, stdin_text, tmp_dir, 30)
+        try:
+            if runner == "dsh" and provider:
+                dsh_model = (
+                    "deepseek-flash"
+                    if provider == "deepseek-official"
+                    else _configured_model(global_cfg, "dsh", "deepseek-v4.1-flash")
+                )
+                prof = {"profile": "headless", "default_model": dsh_model, "default_effort": "low"}
+                overlay, _ = scheduler_ctl._build_dsh_overlay_patch(
+                    tmp_dir,
+                    profile="headless",
+                    provider=provider,
+                    model=dsh_model,
+                    reasoning_effort="low",
+                )
+                cmd, stdin_text, hint = scheduler_ctl.build_runner_invocation(
+                    "dsh", binary, prompt, tmp_dir, 35, profile_cfg=prof, overlay_path=overlay
+                )
+                proc = scheduler_ctl._default_subprocess_runner(cmd, stdin_text, tmp_dir, 35)
                 parsed = scheduler_ctl._parse_runner_output("dsh", proc, default_hint=hint)
                 return {
                     "ok": bool(parsed.get("ok")),
@@ -121,9 +145,54 @@ def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any])
                     "elapsed_sec": round(time.monotonic() - t0, 2),
                     "error": str(parsed.get("error") or ""),
                 }
-            except Exception as exc:
-                return {"ok": False, "runner": "dsh", "provider": provider, "elapsed_sec": round(time.monotonic() - t0, 2), "error": str(exc)}
-        res = scheduler_ctl.smoke_test_runner(runner, repo_root=tmp_dir, state_dir=tmp_dir, timeout_seconds=35)
+
+            if runner == "agy":
+                raw_mod = _configured_model(global_cfg, "agy", "gemini-4-neon")
+                norm_mod = normalize_agy_model_name(raw_mod, "low")
+                prof = {"mode": "accept-edits", "model": norm_mod, "effort": "low", "skip_permissions": True}
+                cmd, stdin_text, hint = scheduler_ctl.build_runner_invocation(
+                    "agy", binary, prompt, tmp_dir, 45, profile_cfg=prof
+                )
+                proc = scheduler_ctl._default_subprocess_runner(cmd, stdin_text, tmp_dir, 45)
+                parsed = scheduler_ctl._parse_runner_output("agy", proc, default_hint=hint)
+                return {
+                    "ok": bool(parsed.get("ok")),
+                    "runner": "agy",
+                    "provider": provider or "native",
+                    "elapsed_sec": round(time.monotonic() - t0, 2),
+                    "error": str(parsed.get("error") or ""),
+                }
+
+            if runner == "claude":
+                c_mod = _configured_model(global_cfg, "claude", "opus")
+                prof = {
+                    "model": c_mod,
+                    "effort": "low",
+                    "permission_mode": "bypassPermissions",
+                    "allowed_tools": "Read",
+                }
+                cmd, stdin_text, hint = scheduler_ctl.build_runner_invocation(
+                    "claude", binary, prompt, tmp_dir, 60, profile_cfg=prof
+                )
+                proc = scheduler_ctl._default_subprocess_runner(cmd, stdin_text, tmp_dir, 60)
+                parsed = scheduler_ctl._parse_runner_output("claude", proc, default_hint=hint)
+                return {
+                    "ok": bool(parsed.get("ok")),
+                    "runner": "claude",
+                    "provider": provider or "cc-switch",
+                    "elapsed_sec": round(time.monotonic() - t0, 2),
+                    "error": str(parsed.get("error") or ""),
+                }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "runner": runner,
+                "provider": provider or "default",
+                "elapsed_sec": round(time.monotonic() - t0, 2),
+                "error": str(exc)[:300],
+            }
+
+        res = scheduler_ctl.smoke_test_runner(runner, repo_root=tmp_dir, state_dir=tmp_dir, timeout_seconds=45)
         return {
             "ok": bool(res.get("ok")),
             "runner": runner,
@@ -131,6 +200,59 @@ def _default_smoke_probe(runner: str, provider: str, global_cfg: dict[str, Any])
             "elapsed_sec": round(time.monotonic() - t0, 2),
             "error": str(res.get("error") or ""),
         }
+
+
+def _sync_dsh_pool_into_global(
+    global_dir: Path,
+    *,
+    dsh_home: Path | None = None,
+    prune_missing: bool = True,
+    actor: str = "web-ui",
+) -> dict[str, Any]:
+    import scheduler_ctl
+
+    discovered = scheduler_ctl.discover_dsh_providers(dsh_home=dsh_home)
+    disc_non_builtin = {k: v for k, v in discovered.items() if isinstance(v, dict) and not v.get("is_builtin")}
+    cfg = load_global_config(global_dir, create_if_missing=True)
+    pool = cfg.setdefault("provider_pools", {}).setdefault("dsh_default", {"auto_discover": True, "routes": []})
+    old_routes = list(pool.get("routes") or [])
+
+    new_routes: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    removed: list[str] = []
+    for rt in old_routes:
+        if not isinstance(rt, dict):
+            continue
+        pname = str(rt.get("provider") or "").strip()
+        if not pname or pname in seen:
+            continue
+        if pname == "deepseek-official" or pname in disc_non_builtin or not prune_missing:
+            new_routes.append(copy.deepcopy(rt))
+            seen.add(pname)
+        else:
+            removed.append(pname)
+
+    added: list[str] = []
+    for pname in sorted(disc_non_builtin):
+        if pname not in seen:
+            new_routes.append({"provider": pname, "enabled": True, "max_concurrency": 2, "priority": len(new_routes) + 1})
+            seen.add(pname)
+            added.append(pname)
+
+    for idx, rt in enumerate(new_routes, 1):
+        if int(rt.get("priority", 0)) != 99:
+            rt["priority"] = idx
+
+    pool["routes"] = new_routes
+    save_res = save_global_config(global_dir, cfg, actor=actor, reason="provider:sync_dsh")
+    drift = scheduler_ctl.inspect_dsh_profile_drift(dsh_home=dsh_home)
+    return {
+        "ok": True,
+        "added": added,
+        "removed": removed,
+        "snapshot_id": save_res["snapshot_id"],
+        "dsh_drift": drift,
+    }
 
 
 class ConsoleContext:
@@ -144,15 +266,63 @@ class ConsoleContext:
         smoke_fn: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
         run_task_fn: Callable[..., dict[str, Any]] | None = None,
         discover_dsh_fn: Callable[[], dict[str, Any]] | None = None,
+        discover_models_fn: Callable[[dict[str, Any], bool], dict[str, list[str]]] | None = None,
+        dsh_home: Path | None = None,
     ) -> None:
         self.global_dir = global_dir
         self.token = token
         self.smoke_fn = smoke_fn or _default_smoke_probe
         self.run_task_fn = run_task_fn
-        self.discover_dsh_fn = discover_dsh_fn or _default_discover_dsh
+        self.discover_dsh_fn = discover_dsh_fn or partial(_default_discover_dsh, dsh_home=dsh_home)
+        self.discover_models_fn = discover_models_fn
+        self.dsh_home = dsh_home
+        self._models_cache: dict[str, list[str]] | None = None
+        self._models_lock = threading.Lock()
+        self._bg_probe_started = False
         self.server: ThreadingHTTPServer | None = None
 
+    def get_available_models(
+        self,
+        dsh_disc: dict[str, Any],
+        *,
+        force_refresh: bool = False,
+    ) -> dict[str, list[str]]:
+        if self.discover_models_fn is not None:
+            models = self.discover_models_fn(dsh_disc, force_refresh)
+            with self._models_lock:
+                self._models_cache = copy.deepcopy(models)
+            return models
+
+        import scheduler_ctl
+
+        if force_refresh:
+            models = scheduler_ctl.discover_available_models(dsh_discovered=dsh_disc, probe_agy=True)
+            with self._models_lock:
+                self._models_cache = copy.deepcopy(models)
+            return models
+
+        with self._models_lock:
+            if self._models_cache is not None:
+                return copy.deepcopy(self._models_cache)
+            fast = scheduler_ctl.discover_available_models(dsh_discovered=dsh_disc, probe_agy=False)
+            self._models_cache = copy.deepcopy(fast)
+            if not self._bg_probe_started:
+                self._bg_probe_started = True
+
+                def _bg() -> None:
+                    try:
+                        live = scheduler_ctl.discover_available_models(dsh_discovered=dsh_disc, probe_agy=True)
+                        with self._models_lock:
+                            self._models_cache = copy.deepcopy(live)
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_bg, daemon=True).start()
+            return fast
+
     def build_state_payload(self, selected_slug: str = "") -> dict[str, Any]:
+        import scheduler_ctl
+
         cfg = load_global_config(self.global_dir, create_if_missing=False)
         repos = cfg.get("repos") or {}
         chosen_slug = selected_slug if selected_slug in repos else (next(iter(repos), "") if repos else "")
@@ -161,6 +331,10 @@ class ConsoleContext:
             dsh_disc = self.discover_dsh_fn()
         except Exception:
             dsh_disc = {}
+        try:
+            dsh_drift = scheduler_ctl.inspect_dsh_profile_drift(dsh_home=self.dsh_home)
+        except Exception:
+            dsh_drift = {"profiles_found": [], "in_sync": True, "drifted_providers": [], "missing_in": {}}
         return {
             "ok": True,
             "global_dir": str(self.global_dir),
@@ -168,6 +342,8 @@ class ConsoleContext:
             "provider_health": get_provider_health(self.global_dir),
             "active_slots": list_active_provider_slots(self.global_dir),
             "dsh_discovered": dsh_disc,
+            "dsh_drift": dsh_drift,
+            "available_models": self.get_available_models(dsh_disc, force_refresh=False),
             "repos": repos,
             "selected_repo": chosen_slug,
             "repo_snapshot": repo_snap,
@@ -426,6 +602,38 @@ def _make_handler(ctx: ConsoleContext):
                     )
                 return 200, {"ok": True, "snapshot_id": snap_id}
 
+            if path == "/api/models/refresh":
+                try:
+                    dsh_disc = ctx.discover_dsh_fn()
+                except Exception:
+                    dsh_disc = {}
+                models = ctx.get_available_models(dsh_disc, force_refresh=True)
+                return 200, {"ok": True, "available_models": models}
+
+            if path == "/api/provider/sync-dsh":
+                res = _sync_dsh_pool_into_global(
+                    gdir,
+                    dsh_home=ctx.dsh_home,
+                    prune_missing=bool(body.get("prune_missing", True)),
+                    actor="web-ui",
+                )
+                return 200, res
+
+            if path == "/api/provider/align-dsh":
+                import scheduler_ctl
+
+                source = str(body.get("source") or "").strip().lower()
+                align_res = scheduler_ctl.align_dsh_profiles(source, dsh_home=ctx.dsh_home)
+                sync_res = _sync_dsh_pool_into_global(gdir, dsh_home=ctx.dsh_home, prune_missing=True, actor="web-ui")
+                return 200, {
+                    "ok": True,
+                    "source": align_res["source"],
+                    "updated_profiles": align_res["updated_profiles"],
+                    "backups": align_res["backups"],
+                    "sync": {"added": sync_res["added"], "removed": sync_res["removed"]},
+                    "dsh_drift": align_res["drift"],
+                }
+
             if path == "/api/provider/smoke":
                 cfg = load_global_config(gdir, create_if_missing=False)
                 cd_rate = int(cfg.get("cooldown_minutes_rate_limit", 30))
@@ -505,6 +713,8 @@ def create_console_server(
     smoke_fn: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
     run_task_fn: Callable[..., dict[str, Any]] | None = None,
     discover_dsh_fn: Callable[[], dict[str, Any]] | None = None,
+    discover_models_fn: Callable[[dict[str, Any], bool], dict[str, list[str]]] | None = None,
+    dsh_home: Path | None = None,
 ) -> tuple[ThreadingHTTPServer, ConsoleContext, str]:
     gdir = resolve_global_dir(global_dir)
     load_global_config(gdir, create_if_missing=True)
@@ -515,6 +725,8 @@ def create_console_server(
         smoke_fn=smoke_fn,
         run_task_fn=run_task_fn,
         discover_dsh_fn=discover_dsh_fn,
+        discover_models_fn=discover_models_fn,
+        dsh_home=dsh_home,
     )
     server = _bind_server(host, int(port), _make_handler(ctx), strict_port=strict_port)
     ctx.server = server
