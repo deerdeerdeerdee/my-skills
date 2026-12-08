@@ -19,10 +19,11 @@ Reusable personal skills for Codex, Claude Code, Cursor and other agents that su
 
 ## Installation
 
-### Install `knowledge-guard` & `web-gateway` CLI globally (recommended across multiple repos)
+### Install `knowledge-guard`, `web-gateway` & `agent-scheduler` CLIs globally (recommended across multiple repos)
 
 ```bash
 uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"
+uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirectory=multi-agent-scheduler"
 ```
 
 After installation:
@@ -34,7 +35,8 @@ After installation:
   web-gateway install-mcp --all
   web-gateway doctor
   ```
-`uv tool upgrade knowledge-guard` updates both CLIs across all repos at once. The bundled PEP 723 script paths (`uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py` and `uv run agent-web-gateway/scripts/web_gateway.py`) remain 100% compatible as zero-install fallbacks.
+- `agent-scheduler` (alias `asched`) runs in its own isolated tool venv (`agent-scheduler` / `asched`) to manage three-layer profiles (`~/.agent-scheduler/`), upstream `dsh` provider pools & concurrency semaphores, L1/L2/L3 quality gates, and the on-demand local Web console (`asched ui`) across registered repos.
+`uv tool upgrade knowledge-guard` and `uv tool upgrade agent-scheduler` update the CLIs independently across all repos. The bundled PEP 723 script paths (`uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`, `uv run agent-web-gateway/scripts/web_gateway.py`, and `uv run multi-agent-scheduler/scripts/scheduler_ctl.py`) remain 100% compatible as zero-install fallbacks.
 
 ### Install skill instructions
 

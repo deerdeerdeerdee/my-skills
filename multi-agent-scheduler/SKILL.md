@@ -12,17 +12,22 @@ description: >-
 
 Keep scheduled and recurring tasks inside your repository instead of tying them to one desktop IDE or one agent subscription quota.
 
-## Core Architecture
+## Core Architecture (v2 Three-Layer Routing + Quality Gate)
 
-1. **One silent OS tick (`--async`)**: Register a single OS scheduler job (Windows Task Scheduler / Linux user cron / macOS LaunchAgent) that scans `.agent-scheduler/registry.json` every N minutes and dispatches due runs asynchronously without blocking the tick lock.
-2. **Sandwich zero-token prechecks**: Run an optional deterministic `--precheck-cmd` before waking any LLM; skip empty queues at zero token cost.
-3. **Global UTC + DST time engine**: Compute cron due slots using `zoneinfo` (`tzdata`) and `CRON_TZ=<IANA_TZ>`, store UTC internally, and render reports in the operator's primary timezone.
-4. **Per-runner profiles & dynamic `dsh` routing**: Configure explicit model/effort profiles for `agy`, `dsh`, `codex`, and `claude` inside `.agent-scheduler/config.json`; `dsh` dynamically discovers providers across `headless` and `desktop` configs, emits JSON-YAML 1.2 `--patch` overlays (fixing YAML 1.1 `off` -> `false` so `max` reasoning effort validates cleanly), and supports built-in `deepseek-official` toggling.
-5. **Quota failover, slot locks & review inbox**: Acquire an atomic SQLite `(task_id, slot_key)` lease (`BEGIN IMMEDIATE`) so multiple ticks never double-run a slot, fail over across `agy -> dsh -> codex -> claude`, and log `NEEDS_HUMAN_INPUT:` lines to `.agent-scheduler/inbox/REVIEW_INBOX.md`.
-6. **Priority one-off override queue (`priority-queue.json`)**: Stage operator-approved one-off items (`queue-add` / `queue-list` / `queue-mark`) with optional `not_before_utc` gating; precheck receives `SCHEDULER_PRIORITY_COUNT` and `SCHEDULER_PRIORITY_JSON`, and `execute_task()` injects `[PRIORITY OVERRIDE QUEUE]` ahead of routine backlog.
-7. **Zero-token desktop/browser readiness & detached GUI auto-launch**: Configure `desktop_app` (e.g. `--desktop-app ego-lite`) or custom `--desktop-probe-cmd` + `--desktop-launch-cmd`; `execute_task()` probes readiness first, launches closed GUI browsers detached (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, omitting `CREATE_NO_WINDOW`) and polls for IPC recovery, or logs a zero-token `needs_human_input` handoff instead of waking an LLM against a dead browser.
+1. **Three-layer configuration (`~/.agent-scheduler/global.json`)**:
+   - **Global provider pools (`provider_pools`)**: manage upstream `dsh` routes, priorities, manual switches, `max_concurrency` semaphores, and `provider-health.db` (`403` balance disable vs `503`/`429` cooldown); `claude`/`codex` strictly inherit `cc-switch`.
+   - **Named execution profiles (`profiles`)**: ordered multi-target chains (`targets[]`) allowing mixed agents, providers, models, and efforts inside one profile (`all-agy`, `deep-work`, `browser-pro`, `fast-copy`, `escalation-pro`, `codex-lab` with `codex` disabled by default).
+   - **Repo task routing (`repos` + `mode`)**: supports `single_primary` (default `all-agy`), `canary_split`, and `full_tiered_split` modes so all tasks can stay on `agy` or canary-shift selectively.
+   - **Agents MUST manage schedules and routes exclusively through CLI subcommands (`agent-scheduler` / `asched`), never hand-editing `global.json` or `registry.json` directly.** Every save creates an atomic backup snapshot (up to `30`) with one-command `rollback`.
+2. **One silent OS tick (`--async`) + process-tree timeout cleanup**: Cross-platform tree termination (`taskkill /T /F` on Windows, `killpg` on POSIX) prevents orphaned CLI grandchildren from stalling pipe reads on timeouts.
+3. **Sandwich zero-token prechecks & desktop readiness**: Skip empty queues and check `desktop_app` / exclusive browser leases before waking any LLM.
+4. **Three-tier quality gate (`quality_gate.py`)**:
+   - **L1** deterministic verify (`@json` or `--verify-cmd`) runs on every run (0 tokens); fails retry once on same profile, then escalate to `escalation-pro`;
+   - **L2** read-only strong-model audit triggers ONLY on L1 anomaly flags (`PASS` / `ESCALATE_RERUN` / `BLOCK_NOTIFY`); consecutive non-primary failures trip a task circuit breaker back to `single_primary_profile`;
+   - **L3** periodic spot audits feed the 7-day scorecard (`asched audit report`).
+5. **On-demand local Web Console (`asched ui`)**: Localhost-only (`127.0.0.1:8787`) session-token-gated UI with 4 views (`总览` / `任务控制` / `档位与渠道池` / `日志与质检`).
 
-See [architecture.md](references/architecture.md) for layout, CLI adapters, desktop browser contracts, and protocol details.
+See [architecture.md](references/architecture.md) for layout, CLI adapters, quality-gate contracts, and Web UI APIs.
 
 ## Quick Start
 
@@ -89,6 +94,18 @@ uv run scripts/scheduler_ctl.py check-desktop --app ego-lite --wait 20
 > **Ego Lite headless automation rules**: Always probe `ego-browser nodejs -e "const spaces = await listTaskSpaces(); console.log('ego-ready:' + spaces.length);"` without `--timeout-ms` (`--timeout-ms` requires `--session <1-64 [a-z0-9-]>`). On Windows PowerShell 5.1, write UTF-8 `.mjs` files with a fresh filename per edit and run `ego-browser nodejs --session <id> --timeout-ms 120000 -e "(await import('file:///...')).default"`. On login, 2FA, QR, or CAPTCHA screens, stop without bypassing, call `await task.handOff()`, and emit `NEEDS_HUMAN_INPUT: <reason>`.
 
 ```bash
+# Global console & v2 multi-repo commands (available anywhere once installed via uv tool)
+asched ui                                              # Launch on-demand local Web console on 127.0.0.1:8787
+asched repo register . --slug my-repo                  # Register repo in ~/.agent-scheduler/global.json
+asched mode set canary_split --primary-profile all-agy # Switch global mode: single_primary | canary_split | full_tiered_split
+asched task-route set daily-digest --repo my-repo --profile deep-work --escalation escalation-pro
+asched task-route canary-add daily-digest --repo my-repo
+asched provider list
+asched provider set-order xcodexs02x,qimux03x,codekey
+asched provider set-concurrency xcodexs02x 2
+asched audit report --repo my-repo --days 7
+asched audit rollback                                  # Roll back to latest pre-change snapshot
+
 # Retire a task permanently (keeps SQLite run history; --purge-files also deletes prompt)
 uv run scripts/scheduler_ctl.py retire daily-digest --reason "replaced"
 uv run scripts/scheduler_ctl.py retire daily-digest --purge-files --dry-run

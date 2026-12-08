@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-scheduler"
+version = "2.0.0"
+description = "Portable multi-agent repo task scheduler, three-layer profile router, quality gate, and local Web console."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+  "pyyaml>=6.0.2",
+  "tzdata>=2024.1",
+]
+
+[project.urls]
+Repository = "https://github.com/deerdeerdeerdee/my-skills"
+
+[project.scripts]
+agent-scheduler = "scheduler_ctl:main"
+asched = "scheduler_ctl:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = [
+  "scripts/scheduler_ctl.py",
+  "scripts/agent_scheduler_pkg",
+]
+
+[tool.hatch.build.targets.wheel.sources]
+"scripts" = ""
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "pyproject.toml",
+  "README.md",
+  "SKILL.md",
+  "references",
+  "scripts/scheduler_ctl.py",
+  "scripts/agent_scheduler_pkg",
+  "scripts/test_scheduler_ctl.py",
+]

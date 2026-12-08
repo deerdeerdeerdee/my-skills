@@ -67,3 +67,18 @@ Every prompt runs with an injected UTC + operator-TZ header instructing the head
   - Probes via `ego-browser nodejs -e "const spaces = await listTaskSpaces(); console.log('ego-ready:' + spaces.length);"` (do not pass `--timeout-ms` without `--session <id>`).
   - Resolves `ego.exe` from `EGO_LITE_EXE`, standard `C:/Program Files/Citro Labs/ego lite/Application/ego.exe`, `%LOCALAPPDATA%/Programs/ego lite/ego.exe`, `/Applications/ego lite.app/Contents/MacOS/ego`, or `PATH`.
   - Runs multi-step browser automation via fresh UTF-8 `.mjs` files (`--session <id> --timeout-ms 120000 -e "(await import('file:///...')).default"`) and calls `await task.handOff()` + `NEEDS_HUMAN_INPUT:` immediately on login/QR/2FA/CAPTCHA screens without bypassing.
+
+## 8. v2 Global Config, Quality Gate & Local Web Console
+
+- **Global directory (`~/.agent-scheduler/` or `$AGENT_SCHEDULER_HOME`)**:
+  - `global.json`: `mode` (`single_primary` default -> `canary_split` -> `full_tiered_split`), `single_primary_profile` (`all-agy`), `default_escalation_profile` (`escalation-pro`), ordered multi-target `profiles`, `provider_pools` (including per-provider `max_concurrency`), `repos` (`standard` or `pengbridge`), `canary_tasks`, and `task_routes`.
+  - `snapshots/`: automatic pre-save snapshots (max `30`) enabling one-command `audit rollback`.
+  - `locks/provider-slots.json`: cross-process TTL concurrency slots preventing parallel sweeps from saturating one proxy.
+  - `provider-health.db` (SQLite WAL): `provider_health` (`disabled_balance` on 403/auth vs `cooldown` on 503/429), `task_circuit_breakers`, `config_audit`, `audit_runs`, and `l3_spot_audits`.
+- **Subprocess tree timeout safety**: `runner_engine.run_subprocess_tree()` isolates child process groups (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` on Windows; `start_new_session=True` on POSIX) and performs tree termination (`taskkill /T /F` / `os.killpg`) on timeout so grandchildren never hold stdout pipes open.
+- **Three-tier quality gate (`quality_gate.py`)**:
+  - L1 deterministic verifier runs on every task; failed outputs trigger 1 same-profile retry then escalation to `escalation_profile`.
+  - L2 read-only audit runs ONLY when L1 emits anomaly flags (`PASS` / `ESCALATE_RERUN` / `BLOCK_NOTIFY`).
+  - Two consecutive non-primary failures trip `task_circuit_breakers` back to `single_primary_profile`.
+- **On-demand Web Console (`agent-scheduler ui` / `asched ui`)**:
+  - Binds exclusively to `127.0.0.1` (`8787`, scanning `+20` if busy) with a per-session random `token`. `GET /` requires `?token=<token>` to embed the `<meta name="asched-token">` tag; every `/api/*` endpoint enforces `X-Scheduler-Token` (`403` otherwise).

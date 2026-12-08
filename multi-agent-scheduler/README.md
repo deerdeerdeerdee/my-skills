@@ -11,12 +11,13 @@ Repo-hosted deterministic task scheduler and headless multi-agent failover syste
 - **Global DST precision**: Powered by Python `zoneinfo` + `tzdata` with `CRON_TZ=<IANA_TZ>`, `UTC` internal timestamps, and operator-timezone presentation.
 - **Per-runner profiles & dynamic `dsh` routing**: Explicit model/effort overrides for `agy`, `dsh`, `codex`, and `claude`, automatic discovery of `dsh` providers across `headless` and `desktop` profiles, JSON-YAML 1.2 `--patch` overlays enabling true `max` thinking effort, and built-in `deepseek-official` toggling.
 - **Automatic quota failover & smoke testing**: Detects HTTP 429 / quota / capacity limits, puts the exhausted runner into cooldown, fails over down the configured order, and supports `doctor --smoke-test` + `reset-health`.
-- **Clean lifecycle management**: Includes `disable`, `pause-all`, `retire` (with tombstone + retained history), `uninstall`, `decommission`, and `export-plugin`.
+- **Three-layer profiles, quality gates & local Web console**: Configurable via `agent-scheduler` (`asched`) global CLI and on-demand localhost UI (`asched ui`) with atomic config snapshots, concurrency semaphores, L1/L2/L3 verification, and circuit breakers.
 
-## Install via `npx skills`
+## Install Globally & via `npx skills`
 
 ```bash
-npx --yes skills add <your-skills-repo> --skill multi-agent-scheduler --copy -y
+uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirectory=multi-agent-scheduler"
+npx --yes skills add deerdeerdeerdee/my-skills --skill multi-agent-scheduler --copy -y
 ```
 
 ## Verify Locally

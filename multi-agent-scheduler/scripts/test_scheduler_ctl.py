@@ -9,17 +9,24 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
 from pathlib import Path
+import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
+import urllib.error
+import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scheduler_ctl as ctl  # noqa: E402
+from agent_scheduler_pkg import config_store, quality_gate, repo_adapter, runner_engine, web_console  # noqa: E402
 
 
 class TestMultiAgentScheduler(unittest.TestCase):
@@ -841,6 +848,593 @@ class TestMultiAgentScheduler(unittest.TestCase):
             self.assertEqual(llm_called, [])
             inbox_txt = (state / "inbox" / "REVIEW_INBOX.md").read_text(encoding="utf-8")
             self.assertIn("Desktop app not ready", inbox_txt)
+
+    def test_v2_config_validation_snapshots_rollback_and_codex_disabled(self) -> None:
+        cfg = config_store.default_global_config()
+        self.assertEqual(config_store.validate_global_config(cfg), [])
+        self.assertEqual(cfg["mode"], "single_primary")
+        self.assertEqual(cfg["single_primary_profile"], "all-agy")
+        for pname, pdata in cfg["profiles"].items():
+            for tgt in pdata["targets"]:
+                if tgt["agent"] == "codex":
+                    self.assertFalse(tgt.get("enabled", True), f"codex must be disabled by default in {pname}")
+
+        bad_cfg = dict(cfg, mode="invalid_mode")
+        self.assertTrue(config_store.validate_global_config(bad_cfg))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp) / "global"
+            config_store.save_global_config(gdir, cfg, actor="test", reason="init", create_snapshot=False)
+            res1 = config_store.set_global_mode(gdir, "canary_split", actor="test")
+            self.assertTrue(res1["ok"])
+            self.assertTrue(res1["snapshot_id"])
+            res2 = config_store.set_global_mode(gdir, "full_tiered_split", actor="test")
+            self.assertTrue(res2["ok"])
+
+            snaps = config_store.list_config_snapshots(gdir)
+            self.assertGreaterEqual(len(snaps), 2)
+            rb = config_store.rollback_global_config(gdir, res2["snapshot_id"], actor="test")
+            self.assertTrue(rb["ok"])
+            loaded = config_store.load_global_config(gdir)
+            self.assertEqual(loaded["mode"], "canary_split")
+
+    def test_v2_modes_single_primary_canary_and_full_tiered_precedence(self) -> None:
+        cfg = config_store.default_global_config()
+        cfg["task_routes"] = {
+            "ft": {
+                "sweep": {"profile": "deep-work", "escalation_profile": "escalation-pro"},
+                "social": {"profile": "browser-pro", "escalation_profile": "escalation-pro"},
+            }
+        }
+        cfg["canary_tasks"] = {"ft": ["sweep"]}
+
+        # 1. single_primary -> both route to all-agy
+        cfg["mode"] = "single_primary"
+        r1 = config_store.resolve_effective_profile(cfg, repo_slug="ft", task_id="sweep")
+        r2 = config_store.resolve_effective_profile(cfg, repo_slug="ft", task_id="social")
+        self.assertEqual(r1["profile_name"], "all-agy")
+        self.assertEqual(r2["profile_name"], "all-agy")
+        self.assertEqual(r1["routing_reason"], "mode:single_primary")
+
+        # 2. canary_split -> sweep uses deep-work, social stays all-agy
+        cfg["mode"] = "canary_split"
+        c1 = config_store.resolve_effective_profile(cfg, repo_slug="ft", task_id="sweep")
+        c2 = config_store.resolve_effective_profile(cfg, repo_slug="ft", task_id="social")
+        self.assertEqual(c1["profile_name"], "deep-work")
+        self.assertEqual(c1["routing_reason"], "mode:canary_selected")
+        self.assertEqual(c2["profile_name"], "all-agy")
+
+        # 3. full_tiered_split -> each uses configured profile unless circuit-broken or forced
+        cfg["mode"] = "full_tiered_split"
+        f2 = config_store.resolve_effective_profile(cfg, repo_slug="ft", task_id="social")
+        self.assertEqual(f2["profile_name"], "browser-pro")
+        broken = config_store.resolve_effective_profile(cfg, repo_slug="ft", task_id="sweep", circuit_broken=True)
+        self.assertEqual(broken["profile_name"], "all-agy")
+        self.assertEqual(broken["routing_reason"], "circuit_breaker_primary")
+        forced = config_store.resolve_effective_profile(
+            cfg, repo_slug="ft", task_id="sweep", circuit_broken=True, force_profile="fast-copy"
+        )
+        self.assertEqual(forced["profile_name"], "fast-copy")
+
+    def test_v2_multi_target_failover_balance_403_and_503_cooldown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp) / "global"
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            sdir = repo / ".agent-scheduler"
+            sdir.mkdir()
+            cfg = config_store.default_global_config()
+            config_store.save_global_config(gdir, cfg, create_snapshot=False)
+            now = dt.datetime(2026, 12, 8, 6, 0, tzinfo=dt.timezone.utc)
+
+            calls: list[str] = []
+
+            def fake_invoke(spec: dict) -> dict:
+                pkey = spec["provider_key"]
+                calls.append(pkey)
+                if pkey == "dsh:xcodexs02x":
+                    return {"ok": False, "error": "dsh: AUTH: API error (403): INSUFFICIENT_BALANCE"}
+                if pkey == "dsh:qimux03x":
+                    return {"ok": False, "error": "dsh: SERVER: API error (503): Service temporarily unavailable"}
+                if pkey == "dsh:codekey":
+                    return {"ok": True, "response_text": "codekey ok", "provider_used": "codekey"}
+                return {"ok": False, "error": "unexpected"}
+
+            res = runner_engine.execute_profile_targets(
+                global_dir=gdir,
+                global_cfg=cfg,
+                profile_name="deep-work",
+                prompt="test prompt",
+                repo_root=repo,
+                state_dir=sdir,
+                invoke_target_fn=fake_invoke,
+                now_utc=now,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["provider_used"], "codekey")
+            self.assertEqual(calls, ["dsh:xcodexs02x", "dsh:qimux03x", "dsh:codekey"])
+
+            health = runner_engine.get_provider_health(gdir, now_utc=now + dt.timedelta(minutes=5))
+            self.assertEqual(health["dsh:xcodexs02x"]["status"], "disabled_balance")
+            self.assertTrue(health["dsh:qimux03x"]["in_cooldown"])
+            self.assertEqual(health["dsh:codekey"]["status"], "healthy")
+
+            # Subsequent call skips disabled_balance + cooldown directly to codekey
+            calls.clear()
+            res2 = runner_engine.execute_profile_targets(
+                global_dir=gdir,
+                global_cfg=cfg,
+                profile_name="deep-work",
+                prompt="test prompt 2",
+                repo_root=repo,
+                state_dir=sdir,
+                invoke_target_fn=fake_invoke,
+                now_utc=now + dt.timedelta(minutes=5),
+            )
+            self.assertTrue(res2["ok"])
+            self.assertEqual(calls, ["dsh:codekey"])
+            self.assertEqual(runner_engine.reset_provider_health(gdir), 3)
+
+    def test_v2_provider_concurrency_semaphore_spills_and_recovers_expired_ttl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp) / "global"
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            sdir = repo / ".agent-scheduler"
+            sdir.mkdir()
+            cfg = config_store.default_global_config()
+            config_store.save_global_config(gdir, cfg, create_snapshot=False)
+            now = dt.datetime(2026, 12, 8, 6, 0, tzinfo=dt.timezone.utc)
+
+            # Expired slot should be pruned automatically
+            stale = runner_engine.try_acquire_provider_slot(
+                gdir, "dsh:xcodexs02x", 2, owner="old", ttl_seconds=10, now_utc=now - dt.timedelta(seconds=20)
+            )
+            self.assertIsNotNone(stale)
+            s1 = runner_engine.try_acquire_provider_slot(gdir, "dsh:xcodexs02x", 2, owner="w1", ttl_seconds=120, now_utc=now)
+            s2 = runner_engine.try_acquire_provider_slot(gdir, "dsh:xcodexs02x", 2, owner="w2", ttl_seconds=120, now_utc=now)
+            s3 = runner_engine.try_acquire_provider_slot(gdir, "dsh:xcodexs02x", 2, owner="w3", ttl_seconds=120, now_utc=now)
+            self.assertIsNotNone(s1)
+            self.assertIsNotNone(s2)
+            self.assertIsNone(s3)
+
+            seen: list[str] = []
+            res = runner_engine.execute_profile_targets(
+                global_dir=gdir,
+                global_cfg=cfg,
+                profile_name="deep-work",
+                prompt="parallel shard",
+                repo_root=repo,
+                state_dir=sdir,
+                invoke_target_fn=lambda sp: seen.append(sp["provider_key"]) or {"ok": True, "response_text": "done"},
+                now_utc=now,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(seen, ["dsh:qimux03x"])
+            self.assertTrue(any(a.get("skipped") == "at_max_concurrency" for a in res["attempts"]))
+
+            runner_engine.release_provider_slot(gdir, s1)
+            runner_engine.release_provider_slot(gdir, s2)
+            self.assertEqual(runner_engine.list_active_provider_slots(gdir, now_utc=now), [])
+
+    def test_v2_run_subprocess_tree_kills_process_tree_on_timeout(self) -> None:
+        killed_pids: list[int] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            t0 = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                runner_engine.run_subprocess_tree(
+                    [sys.executable, "-c", "import time; time.sleep(15)"],
+                    "",
+                    cwd,
+                    0.4,
+                    kill_tree_fn=lambda pid: killed_pids.append(pid),
+                )
+            self.assertEqual(len(killed_pids), 1)
+            self.assertLess(time.monotonic() - t0, 4.0)
+
+            # Verify default OS tree killer returns promptly without hanging
+            t1 = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                runner_engine.run_subprocess_tree(
+                    [sys.executable, "-c", "import time; time.sleep(15)"],
+                    "",
+                    cwd,
+                    0.4,
+                )
+            self.assertLess(time.monotonic() - t1, 5.0)
+
+    def test_v2_quality_gate_l1_l2_escalation_circuit_breaker_and_l3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp) / "global"
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            sdir = repo / ".agent-scheduler"
+            sdir.mkdir()
+            cfg = config_store.default_global_config()
+            cfg["mode"] = "full_tiered_split"
+            config_store.save_global_config(gdir, cfg, create_snapshot=False)
+            now = dt.datetime(2026, 12, 8, 7, 0, tzinfo=dt.timezone.utc)
+
+            # Case A: L1 fails on deep-work (initial + 1 retry), escalates to escalation-pro (agy) and passes
+            l1_calls = {"n": 0}
+            invoked_profiles: list[str] = []
+
+            def fake_invoker_a(spec: dict) -> dict:
+                invoked_profiles.append(spec["provider_key"])
+                return {"ok": True, "response_text": "escalated output"}
+
+            def fake_l1_a() -> dict:
+                l1_calls["n"] += 1
+                if l1_calls["n"] <= 2:
+                    return {"ok": False, "score": 40, "hard_fails": ["missing evidence"], "anomaly_flags": []}
+                return {"ok": True, "score": 98, "hard_fails": [], "anomaly_flags": []}
+
+            routing_a = config_store.resolve_effective_profile(
+                cfg, repo_slug="ft", task_id="qual", task_entry={"default_profile": "deep-work"}
+            )
+            res_a = quality_gate.run_with_quality_gate(
+                global_dir=gdir,
+                global_cfg=cfg,
+                repo_slug="ft",
+                task_id="qual",
+                slot_key="2026-12-08T07:00Z",
+                routing_info=routing_a,
+                prompt="rate prospects",
+                repo_root=repo,
+                state_dir=sdir,
+                verify_fn=fake_l1_a,
+                invoke_target_fn=fake_invoker_a,
+                now_utc=now,
+            )
+            self.assertTrue(res_a["ok"])
+            self.assertTrue(res_a["retried_same_profile"])
+            self.assertTrue(res_a["escalated"])
+            self.assertEqual(res_a["profile_used"], "escalation-pro")
+            self.assertEqual(res_a["breaker"]["consecutive_failures"], 1)
+            self.assertFalse(res_a["breaker"]["circuit_broken"])
+
+            # Case B: L2 anomaly review returns ESCALATE_RERUN, trips circuit breaker on 2nd non-primary escalation
+            l2_l1_calls = {"n": 0}
+
+            def fake_invoker_b(spec: dict) -> dict:
+                if "[L2 READ-ONLY QUALITY AUDIT]" in spec["prompt"]:
+                    return {"ok": True, "response_text": '{"verdict": "ESCALATE_RERUN", "reason": "all S-tier identical"}'}
+                return {"ok": True, "response_text": "run output"}
+
+            def fake_l1_b() -> dict:
+                l2_l1_calls["n"] += 1
+                if l2_l1_calls["n"] == 1:
+                    return {"ok": True, "score": 95, "hard_fails": [], "anomaly_flags": ["all_s_tier_no_reject"]}
+                return {"ok": True, "score": 99, "hard_fails": [], "anomaly_flags": []}
+
+            res_b = quality_gate.run_with_quality_gate(
+                global_dir=gdir,
+                global_cfg=cfg,
+                repo_slug="ft",
+                task_id="qual",
+                slot_key="2026-12-08T08:00Z",
+                routing_info=routing_a,
+                prompt="rate prospects",
+                repo_root=repo,
+                state_dir=sdir,
+                verify_fn=fake_l1_b,
+                invoke_target_fn=fake_invoker_b,
+                now_utc=now + dt.timedelta(hours=1),
+            )
+            self.assertTrue(res_b["l2_invoked"])
+            self.assertEqual(res_b["l2_verdict"], "ESCALATE_RERUN")
+            self.assertTrue(res_b["escalated"])
+            self.assertTrue(res_b["breaker"]["circuit_broken"])
+            self.assertTrue(res_b["breaker"]["newly_tripped"])
+
+            # Next resolution enforces primary profile because breaker tripped
+            br = runner_engine.get_task_breaker(gdir, "ft", "qual")
+            self.assertTrue(br["circuit_broken"])
+            forced_primary = config_store.resolve_effective_profile(
+                cfg,
+                repo_slug="ft",
+                task_id="qual",
+                task_entry={"default_profile": "deep-work"},
+                circuit_broken=br["circuit_broken"],
+            )
+            self.assertEqual(forced_primary["profile_name"], "all-agy")
+
+            # L3 spot audit & scorecard
+            spot = quality_gate.record_l3_spot_audit(
+                gdir,
+                audit_run_id=res_a["audit_run_id"],
+                repo_slug="ft",
+                task_id="qual",
+                profile_used="escalation-pro",
+                reviewer_profile="all-agy",
+                score=4,
+                notes="good recovery",
+                now_utc=now,
+            )
+            self.assertTrue(spot["ok"])
+            card = quality_gate.build_profile_scorecard(gdir, repo_slug="ft", days=7, now_utc=now + dt.timedelta(hours=2))
+            self.assertEqual(len(card["open_circuit_breakers"]), 1)
+            self.assertTrue(any(p["l3_spot_count"] == 1 for p in card["by_profile"]))
+
+    def test_v2_cli_end_to_end_isolated_global_dir_and_execute_task(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project-demo"
+            root.mkdir()
+            sdir = root / ".agent-scheduler"
+            gdir = Path(tmp) / "global-home"
+
+            def _run_cli(args: list[str]) -> dict:
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = ctl.main(["--root", str(root), "--state-dir", str(sdir), "--global-dir", str(gdir), *args])
+                out = json.loads(buf.getvalue())
+                self.assertEqual(rc, 0, out)
+                self.assertTrue(out.get("ok"), out)
+                return out
+
+            _run_cli(["init"])
+            _run_cli(
+                [
+                    "add",
+                    "--id",
+                    "sweep-demo",
+                    "--name",
+                    "Sweep Demo",
+                    "--cron",
+                    "CRON_TZ=UTC 0 * * * *",
+                    "--prompt",
+                    "Inspect demo page and output JSON.",
+                    "--default-profile",
+                    "deep-work",
+                    "--verify-cmd",
+                    'python -c "import json; print(json.dumps({\'ok\': True, \'score\': 99, \'hard_fails\': [], \'anomaly_flags\': []}))"',
+                ]
+            )
+            reg_out = _run_cli(["repo", "register", str(root), "--slug", "demo"])
+            self.assertEqual(reg_out["slug"], "demo")
+            _run_cli(["task-route", "set", "sweep-demo", "--repo", "demo", "--profile", "deep-work"])
+            _run_cli(["task-route", "canary-add", "sweep-demo", "--repo", "demo"])
+            _run_cli(["mode", "set", "canary_split"])
+            _run_cli(["provider", "set-order", "qimux03x,xcodexs02x"])
+            _run_cli(["provider", "set-concurrency", "qimux03x", "3"])
+            _run_cli(["profile", "toggle-target", "deep-work", "claude-fallback", "--enabled", "false"])
+
+            seen_cmds: list[list[str]] = []
+            res_exec = ctl.execute_task(
+                task_id="sweep-demo",
+                repo_root=root,
+                state_dir=sdir,
+                slot_key="2026-12-08T10:00Z",
+                global_dir=gdir,
+                repo_slug="demo",
+                runner_fn=lambda cmd, stdin, cwd, to: seen_cmds.append(cmd) or subprocess.CompletedProcess(cmd, 0, "done", ""),
+                verify_fn=lambda: {"ok": True, "score": 99, "hard_fails": [], "anomaly_flags": []},
+            )
+            self.assertTrue(res_exec["ok"], res_exec)
+            self.assertEqual(res_exec["runner"], "dsh")
+            self.assertEqual(res_exec["provider_used"], "qimux03x")
+            self.assertEqual(seen_cmds[0][0], "dsh")
+
+            runs_out = _run_cli(["audit", "runs", "--repo", "demo"])
+            self.assertEqual(runs_out["count"], 1)
+            snaps = _run_cli(["audit", "snapshots"])
+            self.assertGreaterEqual(snaps["count"], 4)
+            rb = _run_cli(["audit", "rollback"])
+            self.assertTrue(rb["ok"])
+
+    def test_v2_repo_adapter_standard_and_pengbridge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gdir = root / "global"
+            cfg = config_store.default_global_config()
+            cfg["mode"] = "canary_split"
+            config_store.save_global_config(gdir, cfg, create_snapshot=False)
+
+            # 1. Synthetic pengbridge repo
+            pb = root / "ft-repo"
+            (pb / "scripts" / "automations" / "prompts").mkdir(parents=True)
+            (pb / ".soho-state").mkdir(parents=True)
+            (pb / "scripts" / "automation_gateway.py").write_text("# stub\n", encoding="utf-8")
+            (pb / "scripts" / "automations" / "prompts" / "sweep.md").write_text("sweep prompt\n", encoding="utf-8")
+            (pb / "scripts" / "automations" / "registry.json").write_text(
+                json.dumps(
+                    {
+                        "automations": [
+                            {
+                                "id": "pengbridge-prospect-sweep",
+                                "display_name": "Sweep",
+                                "tier": "green_auto",
+                                "cron": "CRON_TZ=Asia/Shanghai 10 9 * * 1-6",
+                                "prompt_file": "scripts/automations/prompts/sweep.md",
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (pb / ".soho-state" / "automation-config.json").write_text(
+                json.dumps({"paused_all": False, "disabled_tasks": []}), encoding="utf-8"
+            )
+            db = sqlite3.connect(pb / ".soho-state" / "outreach.db")
+            db.execute(
+                "CREATE TABLE automation_runs (run_id TEXT, task_id TEXT, status TEXT, runner TEXT, started_at_utc TEXT, zero_token INTEGER, summary TEXT)"
+            )
+            db.execute(
+                "INSERT INTO automation_runs VALUES ('r1', 'pengbridge-prospect-sweep', 'succeeded', 'agy', '2026-12-08T01:10:00Z', 0, 'ok')"
+            )
+            db.commit()
+            db.close()
+
+            reg_pb = config_store.register_repo(gdir, pb, slug="ft", adapter="pengbridge")["repo"]
+            snap = repo_adapter.inspect_repo(reg_pb, config_store.load_global_config(gdir), gdir)
+            self.assertEqual(len(snap["tasks"]), 1)
+            self.assertEqual(snap["tasks"][0]["last_run"]["runner"], "agy")
+            self.assertTrue(snap["tasks"][0]["enabled"])
+
+            repo_adapter.toggle_repo_task(reg_pb, "pengbridge-prospect-sweep", False)
+            repo_adapter.set_repo_paused(reg_pb, True)
+            repo_adapter.edit_repo_task(reg_pb, "pengbridge-prospect-sweep", cron="CRON_TZ=Asia/Shanghai 15 9 * * 1-6", display_name="Sweep v2")
+            repo_adapter.add_repo_task(
+                reg_pb,
+                task_id="extra-job",
+                display_name="Extra Job",
+                cron="CRON_TZ=UTC 0 * * * *",
+                prompt_text="Check extra.",
+            )
+            snap2 = repo_adapter.inspect_repo(reg_pb, config_store.load_global_config(gdir), gdir)
+            self.assertTrue(snap2["paused_all"])
+            self.assertEqual(len(snap2["tasks"]), 2)
+            by_id = {t["id"]: t for t in snap2["tasks"]}
+            self.assertFalse(by_id["pengbridge-prospect-sweep"]["enabled"])
+            self.assertEqual(by_id["pengbridge-prospect-sweep"]["display_name"], "Sweep v2")
+
+            seen_cmd: list[list[str]] = []
+            trig = repo_adapter.trigger_repo_task(
+                reg_pb,
+                "pengbridge-prospect-sweep",
+                dry_run=True,
+                force_profile="deep-work",
+                run_fn=lambda cmd, _cwd, _to: seen_cmd.append(cmd) or subprocess.CompletedProcess(cmd, 0, "dry ok", ""),
+            )
+            self.assertTrue(trig["ok"])
+            self.assertIn("--dry-run", seen_cmd[0])
+            self.assertIn("--force-profile", seen_cmd[0])
+
+            ret = repo_adapter.retire_repo_task(reg_pb, "extra-job", reason="cleanup")
+            self.assertTrue(ret["ok"])
+
+            # 2. Standard repo layout
+            std = root / "std-repo"
+            std.mkdir()
+            ctl.init_workspace(repo_root=std, state_dir=std / ".agent-scheduler")
+            ctl.add_task(
+                task_id="std-check",
+                name="Std Check",
+                cron="CRON_TZ=UTC 0 * * * *",
+                prompt_text="Check std.",
+                repo_root=std,
+                state_dir=std / ".agent-scheduler",
+            )
+            reg_std = config_store.register_repo(gdir, std, slug="std", adapter="standard")["repo"]
+            trig_std = repo_adapter.trigger_repo_task(reg_std, "std-check", dry_run=True, global_dir=gdir)
+            self.assertTrue(trig_std["ok"])
+
+    def test_v2_web_console_security_and_rest_apis(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gdir = root / "global"
+            repo = root / "demo-repo"
+            repo.mkdir()
+            ctl.init_workspace(repo_root=repo, state_dir=repo / ".agent-scheduler")
+            ctl.add_task(
+                task_id="demo-job",
+                name="Demo Job",
+                cron="CRON_TZ=UTC 0 * * * *",
+                prompt_text="Run demo job.",
+                repo_root=repo,
+                state_dir=repo / ".agent-scheduler",
+            )
+
+            smoke_calls: list[tuple[str, str]] = []
+            server, _ctx, base_url = web_console.create_console_server(
+                gdir,
+                host="127.0.0.1",
+                port=0,
+                strict_port=True,
+                token="secret-test-tok",
+                smoke_fn=lambda r, p, _c: smoke_calls.append((r, p)) or {"ok": True, "runner": r, "provider": p, "elapsed_sec": 0.1},
+                discover_dsh_fn=lambda: {"xcodexs02x": {"display_name": "灵犀渡"}},
+            )
+            port = server.server_address[1]
+            origin = f"http://127.0.0.1:{port}"
+            th = threading.Thread(target=server.serve_forever, daemon=True)
+            th.start()
+
+            def _req(method: str, path: str, body: dict | None = None, *, tok: str = "secret-test-tok") -> tuple[int, str]:
+                headers = {}
+                data = None
+                if tok:
+                    headers["X-Scheduler-Token"] = tok
+                if body is not None:
+                    headers["Content-Type"] = "application/json"
+                    data = json.dumps(body).encode("utf-8")
+                req = urllib.request.Request(f"{origin}{path}", data=data, headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, resp.read().decode("utf-8")
+                except urllib.error.HTTPError as e:
+                    return e.code, e.read().decode("utf-8")
+
+            try:
+                # Token gate checks
+                s_gate, gate_html = _req("GET", "/", tok="")
+                self.assertEqual(s_gate, 200)
+                self.assertNotIn("secret-test-tok", gate_html)
+                self.assertIn("访问令牌", gate_html)
+
+                s_unauth, _ = _req("GET", "/api/state", tok="")
+                self.assertEqual(s_unauth, 403)
+                s_bad, _ = _req("POST", "/api/mode", {"mode": "canary_split"}, tok="wrong")
+                self.assertEqual(s_bad, 403)
+
+                s_ok, ui_html = _req("GET", "/?token=secret-test-tok", tok="")
+                self.assertEqual(s_ok, 200)
+                self.assertIn('<meta name="asched-token" content="secret-test-tok">', ui_html)
+
+                # Register repo & inspect state
+                st_code, raw_reg = _req("POST", "/api/repo/register", {"path": str(repo), "slug": "demo", "adapter": "standard"})
+                self.assertEqual(st_code, 200, raw_reg)
+                st_code, raw_st = _req("GET", "/api/state?repo=demo")
+                self.assertEqual(st_code, 200)
+                st = json.loads(raw_st)
+                self.assertEqual(st["selected_repo"], "demo")
+                self.assertEqual(st["repo_snapshot"]["tasks"][0]["id"], "demo-job")
+
+                # Mode + route + toggle + edit + add + dry-run
+                self.assertEqual(_req("POST", "/api/mode", {"mode": "canary_split", "primary_profile": "all-agy"})[0], 200)
+                self.assertEqual(
+                    _req("POST", "/api/task/route", {"repo": "demo", "task_id": "demo-job", "profile": "deep-work", "in_canary": True})[0],
+                    200,
+                )
+                self.assertEqual(_req("POST", "/api/task/toggle", {"repo": "demo", "task_id": "demo-job", "enabled": False})[0], 200)
+                self.assertEqual(_req("POST", "/api/task/toggle", {"repo": "demo", "task_id": "demo-job", "enabled": True})[0], 200)
+                self.assertEqual(_req("POST", "/api/task/edit", {"repo": "demo", "task_id": "demo-job", "display_name": "Demo Updated"})[0], 200)
+                self.assertEqual(
+                    _req("POST", "/api/task/add", {"repo": "demo", "task_id": "demo-2", "display_name": "Demo 2", "cron": "CRON_TZ=UTC 5 * * * *", "prompt_text": "hi"})[0],
+                    200,
+                )
+                sc_run, raw_run = _req("POST", "/api/task/run", {"repo": "demo", "task_id": "demo-job", "dry_run": True})
+                self.assertEqual(sc_run, 200, raw_run)
+
+                # Profile save, provider update, smoke test, spot audit, rollback
+                sc_prof, _ = _req(
+                    "POST",
+                    "/api/profile/save",
+                    {"name": "fast-copy", "targets": [{"id": "c1", "agent": "claude", "provider": "cc-switch", "model": "opus", "effort": "max", "enabled": True}]},
+                )
+                self.assertEqual(sc_prof, 200)
+                sc_pool, _ = _req(
+                    "POST",
+                    "/api/provider/update",
+                    {"pool": "dsh_default", "routes": [{"provider": "xcodexs02x", "enabled": True, "max_concurrency": 3, "priority": 1}]},
+                )
+                self.assertEqual(sc_pool, 200)
+                sc_smk, raw_smk = _req("POST", "/api/provider/smoke", {})
+                self.assertEqual(sc_smk, 200)
+                self.assertTrue(json.loads(raw_smk)["all_ok"])
+                self.assertTrue(smoke_calls)
+                self.assertEqual(
+                    _req("POST", "/api/audit/spot", {"repo": "demo", "audit_run_id": "aud-1", "task_id": "demo-job", "profile_used": "deep-work", "score": 5})[0],
+                    200,
+                )
+                self.assertEqual(_req("POST", "/api/rollback", {})[0], 200)
+                self.assertEqual(_req("POST", "/api/shutdown", {})[0], 200)
+            finally:
+                server.shutdown()
+                server.server_close()
+                th.join(timeout=3)
 
 
 if __name__ == "__main__":

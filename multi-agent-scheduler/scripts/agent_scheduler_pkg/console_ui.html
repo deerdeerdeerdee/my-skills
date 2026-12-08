@@ -1,0 +1,1066 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <!--ASCHED_TOKEN_META-->
+  <title>Agent Scheduler · 多 Agent 调度与质检控制台</title>
+  <style>
+    :root {
+      --bg: #f7f6f2;
+      --surface: #ffffff;
+      --surface-alt: #faf9f5;
+      --border: #e5e3dc;
+      --border-strong: #cfcbb8;
+      --ink: #18181b;
+      --muted: #57534e;
+      --accent: #0f766e;
+      --accent-hover: #115e59;
+      --accent-soft: #ecfdf5;
+      --warn: #b45309;
+      --warn-soft: #fffbeb;
+      --danger: #b91c1c;
+      --danger-soft: #fef2f2;
+      --mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      --sans: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 14px; line-height: 1.5; overflow-x: hidden; }
+    code, pre, .mono { font-family: var(--mono); font-size: 12px; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+      outline: 2px solid var(--accent); outline-offset: 2px;
+    }
+
+    .topbar {
+      position: sticky; top: 0; z-index: 20; background: rgba(255,255,255,.96); backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border); padding: 12px 24px;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-mark {
+      width: 30px; height: 30px; border-radius: 8px; background: var(--accent); color: #fff;
+      display: grid; place-items: center; font-weight: 700; font-family: var(--mono); font-size: 13px;
+    }
+    .brand h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+    .brand-sub { font-size: 12px; color: var(--muted); }
+
+    .top-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .ctrl-group {
+      display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 8px;
+      background: var(--surface-alt); border: 1px solid var(--border); border-radius: 8px; max-width: 100%;
+    }
+    .ctrl-label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+    select, input[type="text"], input[type="number"], textarea {
+      background: var(--surface); border: 1px solid var(--border-strong); border-radius: 6px;
+      padding: 5px 8px; font-size: 13px;
+    }
+    .seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 7px; overflow: hidden; background: var(--surface); }
+    .seg button {
+      border: 0; background: transparent; padding: 5px 10px; font-size: 12px; color: var(--muted); white-space: nowrap;
+    }
+    .seg button + button { border-left: 1px solid var(--border); }
+    .seg button.active { background: var(--accent); color: #fff; font-weight: 600; }
+
+    .btn {
+      border: 1px solid var(--border-strong); background: var(--surface); border-radius: 7px;
+      padding: 6px 11px; font-size: 12px; font-weight: 500; white-space: nowrap; transition: background .12s;
+    }
+    .btn:hover { background: var(--surface-alt); }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-warn { background: var(--warn-soft); border-color: #f59e0b; color: #92400e; }
+    .btn-danger { background: var(--danger-soft); border-color: #fca5a5; color: var(--danger); }
+    .btn-sm { padding: 4px 8px; font-size: 12px; }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+
+    .nav-tabs {
+      max-width: 1380px; margin: 16px auto 0; padding: 0 24px;
+      display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--border);
+    }
+    .nav-tabs button {
+      border: 0; background: transparent; padding: 10px 16px; font-size: 14px; font-weight: 500;
+      color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px;
+    }
+    .nav-tabs button.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+
+    main { max-width: 1380px; margin: 0 auto; padding: 18px 24px 48px; }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px;
+      margin-bottom: 16px;
+    }
+    .kpi-card { margin-bottom: 0; }
+    .kpi-title { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .kpi-val { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+    .card-hd { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+    .card-hd h2 { margin: 0; font-size: 15px; font-weight: 600; }
+    .muted { color: var(--muted); font-size: 12px; }
+
+    .table-wrap { width: 100%; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { font-size: 12px; font-weight: 600; color: var(--muted); background: var(--surface-alt); white-space: nowrap; }
+    tr:last-child td { border-bottom: 0; }
+
+    .pill {
+      display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
+      font-size: 11px; font-weight: 600; white-space: nowrap; border: 1px solid transparent;
+    }
+    .pill-ok { background: var(--accent-soft); color: #065f46; border-color: #a7f3d0; }
+    .pill-warn { background: var(--warn-soft); color: #92400e; border-color: #fde68a; }
+    .pill-bad { background: var(--danger-soft); color: #991b1b; border-color: #fecaca; }
+    .pill-neutral { background: #f4f4f5; color: #3f3f46; border-color: #e4e4e7; }
+
+    .split-grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; align-items: start; }
+    .profile-box { border: 1px solid var(--border); border-radius: 9px; padding: 12px; margin-bottom: 12px; background: var(--surface-alt); }
+    .target-row {
+      display: grid; grid-template-columns: 56px 76px 110px 1fr 90px 58px; gap: 6px; align-items: center;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; margin-top: 6px;
+    }
+    .target-row input, .target-row select { width: 100%; min-width: 0; padding: 4px 6px; font-size: 12px; }
+    .pool-row {
+      display: grid; grid-template-columns: 56px 1fr 72px 58px 92px; gap: 8px; align-items: center;
+      padding: 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); margin-bottom: 8px;
+    }
+    .pool-row input[type="number"] { width: 100%; padding: 4px 6px; text-align: center; }
+    .actions-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; z-index: 60; padding: 10px 14px; border-radius: 8px;
+      background: #18181b; color: #fff; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,.18);
+      max-width: 420px; display: none;
+    }
+    .toast.err { background: var(--danger); }
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 50; background: rgba(24,24,27,.45); display: none;
+      place-items: center; padding: 16px;
+    }
+    .modal-backdrop.open { display: grid; }
+    .modal {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      width: min(540px, 95vw); max-height: 88vh; overflow-y: auto; padding: 20px;
+    }
+    .modal h3 { margin: 0 0 12px; font-size: 16px; }
+    .field { margin-bottom: 12px; }
+    .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+    .field input, .field select, .field textarea { width: 100%; }
+
+    @media (max-width: 1024px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .split-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 640px) {
+      .topbar, main, .nav-tabs { padding-left: 12px; padding-right: 12px; }
+      .kpi-grid { grid-template-columns: 1fr; }
+      .target-row { grid-template-columns: 1fr 1fr; }
+      .pool-row { grid-template-columns: 1fr 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">AS</div>
+      <div>
+        <h1>Agent Scheduler 控制台</h1>
+        <div class="brand-sub" id="top-subtitle">本机多 Agent 分级调度与质检中枢</div>
+      </div>
+    </div>
+
+    <div class="top-controls">
+      <div class="ctrl-group">
+        <span class="ctrl-label">项目</span>
+        <select id="repo-select" aria-label="切换托管项目"></select>
+        <button class="btn btn-sm" id="btn-open-register" type="button">+ 注册</button>
+        <button class="btn btn-sm" id="btn-unregister-repo" type="button" title="从控制台移除此项目（不删代码）">移除</button>
+      </div>
+
+      <div class="ctrl-group">
+        <span class="ctrl-label">全局模式</span>
+        <div class="seg" id="mode-seg" role="group" aria-label="全局运行模式">
+          <button type="button" data-mode="single_primary">全量主力</button>
+          <button type="button" data-mode="canary_split">渐进灰度</button>
+          <button type="button" data-mode="full_tiered_split">全量分级</button>
+        </div>
+        <select id="primary-profile-select" aria-label="主力档位" title="全量主力模式或兜底时使用的档位"></select>
+      </div>
+
+      <button class="btn btn-warn" id="btn-pause-repo" type="button">暂停本仓</button>
+      <button class="btn" id="btn-quick-rollback" type="button">回滚配置</button>
+      <button class="btn" id="btn-refresh" type="button">刷新</button>
+      <button class="btn btn-danger" id="btn-shutdown" type="button">关闭控制台</button>
+    </div>
+  </header>
+
+  <nav class="nav-tabs" role="tablist" aria-label="控制台功能分页">
+    <button type="button" role="tab" data-tab="overview" aria-selected="true" class="active">总览</button>
+    <button type="button" role="tab" data-tab="tasks" aria-selected="false">任务控制</button>
+    <button type="button" role="tab" data-tab="routing" aria-selected="false">档位与渠道池</button>
+    <button type="button" role="tab" data-tab="audit" aria-selected="false">日志与质检</button>
+  </nav>
+
+  <main>
+    <section id="tab-overview" class="tab-panel active">
+      <div class="kpi-grid" id="kpi-grid"></div>
+      <div class="card" id="breakers-card">
+        <div class="card-hd">
+          <h2>熔断器状态（连续 2 次异常自动切回主力）</h2>
+          <span class="muted">非主力档位连续质检失败或报错达到阈值后自动保护</span>
+        </div>
+        <div id="breakers-body"></div>
+      </div>
+      <div class="card">
+        <div class="card-hd">
+          <h2>近 7 日各档位靠谱度评分卡</h2>
+          <span class="muted">统计 L1 校验一次通过率、升级重跑率及 L3 抽检评分</span>
+        </div>
+        <div class="table-wrap" id="scorecard-body"></div>
+      </div>
+      <div class="card">
+        <div class="card-hd">
+          <h2>上游渠道即时健康灯</h2>
+          <button class="btn btn-sm btn-primary" id="btn-smoke-overview" type="button">一键全渠道测活</button>
+        </div>
+        <div id="overview-health-body"></div>
+      </div>
+    </section>
+
+    <section id="tab-tasks" class="tab-panel">
+      <div class="card">
+        <div class="card-hd">
+          <div class="actions-row">
+            <h2 style="margin-right:8px;">定时任务清单</h2>
+            <input type="text" id="task-filter" placeholder="搜索任务 ID / 名称..." aria-label="搜索任务">
+          </div>
+          <div class="actions-row">
+            <span class="muted" id="tasks-hint"></span>
+            <button class="btn btn-primary" id="btn-open-add-task" type="button">+ 新建任务</button>
+          </div>
+        </div>
+        <div class="table-wrap" id="tasks-table-wrap"></div>
+      </div>
+    </section>
+
+    <section id="tab-routing" class="tab-panel">
+      <div class="split-grid">
+        <div class="card">
+          <div class="card-hd">
+            <h2>执行档位与多 Agent 优先级链</h2>
+            <span class="muted">每个档位可配多个 Agent/模型，按由上到下顺序兜底</span>
+          </div>
+          <div id="profiles-editor"></div>
+        </div>
+
+        <div>
+          <div class="card">
+            <div class="card-hd">
+              <h2>dsh 上游渠道池（<code>dsh_default</code>）</h2>
+              <div class="actions-row">
+                <button class="btn btn-sm" id="btn-reset-health" type="button">重置健康状态</button>
+                <button class="btn btn-sm btn-primary" id="btn-smoke-routing" type="button">测活</button>
+              </div>
+            </div>
+            <div id="pool-editor"></div>
+            <div class="actions-row" style="margin-top:10px;justify-content:space-between;">
+              <span class="muted">每家默认并发上限为 2，满并发自动溢出下一渠道</span>
+              <button class="btn btn-primary" id="btn-save-pool" type="button">保存渠道池配置</button>
+            </div>
+            <div id="smoke-results" style="margin-top:12px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-hd"><h2>cc-switch 继承说明（claude / codex）</h2></div>
+            <p class="muted" style="margin:0;line-height:1.6;">
+              <code>claude</code> 与 <code>codex</code> 严格继承本机 <code>cc-switch</code> 生效的供应商与凭据，控制台只调整要使用的模型名与思考强度，绝不覆盖你的 <code>cc-switch</code> 配置。<code>codex</code> 因工作区重型 MCP 暂保留为手动停用状态，可随时在左侧 <code>codex-lab</code> 档位内勾选启用。
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-audit" class="tab-panel">
+      <div class="card">
+        <div class="card-hd">
+          <h2>质检执行明细（L1 硬规则 / L2 复审 / L3 抽检）</h2>
+          <span class="muted">展示最近 40 次受全局质检护栏管理的运行记录</span>
+        </div>
+        <div class="table-wrap" id="audit-runs-wrap"></div>
+      </div>
+      <div class="card">
+        <div class="card-hd">
+          <h2>配置变更快照与一键回滚</h2>
+          <span class="muted">每次在界面或 CLI 改动配置都会先自动保存旧版快照</span>
+        </div>
+        <div class="table-wrap" id="snapshots-wrap"></div>
+      </div>
+    </section>
+  </main>
+
+  <div class="modal-backdrop" id="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal" id="modal-box"></div>
+  </div>
+  <div class="toast" id="toast" role="status"></div>
+
+  <script>
+    const TOKEN = document.querySelector('meta[name="asched-token"]')?.getAttribute('content') || '';
+    const STATE = { data: null, activeTab: 'overview', selectedRepo: '', taskFilter: '' };
+
+    function esc(v) {
+      return String(v ?? '').replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
+    }
+
+    function showToast(msg, isErr = false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = isErr ? 'toast err' : 'toast';
+      el.style.display = 'block';
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = 'none'; }, 3800);
+    }
+
+    async function apiGet(path) {
+      const res = await fetch(path, { headers: { 'X-Scheduler-Token': TOKEN } });
+      const data = await res.json();
+      if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    async function apiPost(path, payload = {}) {
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Scheduler-Token': TOKEN },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function openModal(html) {
+      const bd = document.getElementById('modal-backdrop');
+      document.getElementById('modal-box').innerHTML = html;
+      bd.classList.add('open');
+    }
+
+    function closeModal() {
+      document.getElementById('modal-backdrop').classList.remove('open');
+    }
+
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+    document.getElementById('modal-backdrop').addEventListener('click', (e) => {
+      if (e.target.id === 'modal-backdrop') closeModal();
+    });
+
+    function modeLabel(mode) {
+      return { single_primary: '全量主力', canary_split: '渐进灰度', full_tiered_split: '全量分级' }[mode] || mode;
+    }
+
+    function healthPill(info) {
+      const st = info?.effective_status || info?.status || 'healthy';
+      if (st === 'disabled_balance') return '<span class="pill pill-bad">403 欠费禁用</span>';
+      if (st === 'disabled_manual') return '<span class="pill pill-neutral">手动停用</span>';
+      if (info?.in_cooldown || st === 'cooldown') return '<span class="pill pill-warn">冷却中</span>';
+      return '<span class="pill pill-ok">健康</span>';
+    }
+
+    async function refreshState() {
+      const q = STATE.selectedRepo ? `?repo=${encodeURIComponent(STATE.selectedRepo)}` : '';
+      STATE.data = await apiGet(`/api/state${q}`);
+      if (!STATE.selectedRepo && STATE.data.selected_repo) STATE.selectedRepo = STATE.data.selected_repo;
+      renderAll();
+    }
+
+    function renderAll() {
+      const d = STATE.data;
+      if (!d) return;
+      const cfg = d.global_config;
+      const repos = d.repos || {};
+      const snap = d.repo_snapshot;
+
+      // Repo select
+      const repoSel = document.getElementById('repo-select');
+      const slugs = Object.keys(repos);
+      repoSel.innerHTML = slugs.length
+        ? slugs.map(s => `<option value="${esc(s)}" ${s === d.selected_repo ? 'selected' : ''}>${esc(s)} (${esc(repos[s].adapter)})</option>`).join('')
+        : '<option value="">(暂未注册项目)</option>';
+      document.getElementById('btn-unregister-repo').disabled = !slugs.length;
+
+      // Primary profile select & mode seg
+      const profNames = Object.keys(cfg.profiles || {});
+      const primSel = document.getElementById('primary-profile-select');
+      primSel.innerHTML = profNames.map(p => `<option value="${esc(p)}" ${p === cfg.single_primary_profile ? 'selected' : ''}>${esc(p)}</option>`).join('');
+      document.querySelectorAll('#mode-seg button').forEach(b => {
+        b.classList.toggle('active', b.dataset.mode === cfg.mode);
+      });
+
+      const btnPause = document.getElementById('btn-pause-repo');
+      if (snap) {
+        btnPause.disabled = false;
+        btnPause.textContent = snap.paused_all ? '恢复本仓运行' : '暂停本仓';
+        btnPause.className = snap.paused_all ? 'btn btn-primary' : 'btn btn-warn';
+        document.getElementById('top-subtitle').textContent = `项目目录: ${snap.path} | 模式: ${modeLabel(cfg.mode)}`;
+      } else {
+        btnPause.disabled = true;
+        document.getElementById('top-subtitle').textContent = `全局配置目录: ${d.global_dir} | 模式: ${modeLabel(cfg.mode)}`;
+      }
+
+      renderOverview();
+      renderTasks();
+      renderRouting();
+      renderAudit();
+    }
+
+    function renderOverview() {
+      const d = STATE.data;
+      const cfg = d.global_config;
+      const snap = d.repo_snapshot;
+      const tasks = snap?.tasks || [];
+      const enabledCount = tasks.filter(t => t.enabled).length;
+      const card = d.scorecard || {};
+      const breakers = card.open_circuit_breakers || [];
+      const rows = card.by_profile || [];
+      const totalRuns = rows.reduce((a, r) => a + (r.total_runs || 0), 0);
+      const weightedL1 = totalRuns ? (rows.reduce((a, r) => a + (r.avg_l1_score || 0) * (r.total_runs || 0), 0) / totalRuns).toFixed(1) : '—';
+
+      document.getElementById('kpi-grid').innerHTML = `
+        <div class="card kpi-card">
+          <div class="kpi-title">当前全局运行模式</div>
+          <div class="kpi-val">${esc(modeLabel(cfg.mode))}</div>
+          <div class="kpi-sub">主力档位：<code>${esc(cfg.single_primary_profile)}</code></div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-title">本仓定时任务</div>
+          <div class="kpi-val">${enabledCount} / ${tasks.length}</div>
+          <div class="kpi-sub">${snap?.paused_all ? '状态：全仓已暂停' : '状态：按计划调度中'}</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-title">触发熔断数</div>
+          <div class="kpi-val" style="color:${breakers.length ? 'var(--danger)' : 'var(--accent)'}">${breakers.length}</div>
+          <div class="kpi-sub">${breakers.length ? '已自动切回主力兜底' : '全部分流任务运行稳定'}</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-title">7 日质检均分 / 审计数</div>
+          <div class="kpi-val">${esc(weightedL1)}</div>
+          <div class="kpi-sub">近 7 天审计记录 ${totalRuns} 次</div>
+        </div>
+      `;
+
+      const brBody = document.getElementById('breakers-body');
+      if (!breakers.length) {
+        brBody.innerHTML = '<div class="muted">当前无已触发的熔断器。</div>';
+      } else {
+        brBody.innerHTML = `<div class="table-wrap"><table><thead><tr><th>项目</th><th>任务</th><th>原档位</th><th>失败原因</th><th>操作</th></tr></thead><tbody>` +
+          breakers.map(b => `<tr>
+            <td><code>${esc(b.repo_slug)}</code></td>
+            <td><code>${esc(b.task_id)}</code></td>
+            <td><code>${esc(b.tripped_from_profile)}</code></td>
+            <td>${esc(b.last_reason || '')}</td>
+            <td><button class="btn btn-sm" data-reset-breaker="${esc(b.task_id)}" data-breaker-repo="${esc(b.repo_slug)}">复位熔断</button></td>
+          </tr>`).join('') + '</tbody></table></div>';
+      }
+
+      const scBody = document.getElementById('scorecard-body');
+      if (!rows.length) {
+        scBody.innerHTML = '<div class="muted">尚无质检运行记录（启动带质检门禁的调度后自动汇总）。</div>';
+      } else {
+        scBody.innerHTML = `<table><thead><tr><th>档位</th><th>运行次</th><th>L1 一次通过率</th><th>升级重跑率</th><th>拦截/失败</th><th>平均耗时</th><th>L1 均分</th><th>L3 抽检</th></tr></thead><tbody>` +
+          rows.map(r => `<tr>
+            <td><code>${esc(r.profile)}</code></td>
+            <td>${r.total_runs}</td>
+            <td>${(r.first_pass_rate * 100).toFixed(1)}%</td>
+            <td>${(r.escalation_rate * 100).toFixed(1)}%</td>
+            <td>${r.blocked_or_failed}</td>
+            <td>${r.avg_elapsed_sec}s</td>
+            <td>${r.avg_l1_score}</td>
+            <td>${r.l3_spot_count ? `${r.avg_l3_score} (${r.l3_spot_count}次)` : '—'}</td>
+          </tr>`).join('') + '</tbody></table>';
+      }
+
+      const ph = d.provider_health || {};
+      const keys = Object.keys(ph);
+      const ovH = document.getElementById('overview-health-body');
+      if (!keys.length) {
+        ovH.innerHTML = '<div class="muted">暂无历史渠道健康记录，点击右侧「一键全渠道测活」即可检测。</div>';
+      } else {
+        ovH.innerHTML = '<div class="actions-row">' + keys.map(k => {
+          const item = ph[k];
+          return `<div style="border:1px solid var(--border);border-radius:8px;padding:6px 10px;background:var(--surface-alt);">
+            <code>${esc(k)}</code> ${healthPill(item)}
+            <span class="muted" style="margin-left:4px;">调用 ${item.total_calls} / 失败 ${item.total_failures}</span>
+          </div>`;
+        }).join('') + '</div>';
+      }
+    }
+
+    function renderTasks() {
+      const d = STATE.data;
+      const snap = d.repo_snapshot;
+      const wrap = document.getElementById('tasks-table-wrap');
+      const btnAdd = document.getElementById('btn-open-add-task');
+      if (!snap) {
+        btnAdd.disabled = true;
+        wrap.innerHTML = '<div class="muted">请先点击顶部「+ 注册」登记一个项目仓库。</div>';
+        return;
+      }
+      btnAdd.disabled = false;
+      const cfg = d.global_config;
+      const profNames = Object.keys(cfg.profiles || {});
+      const q = STATE.taskFilter.trim().toLowerCase();
+      const tasks = (snap.tasks || []).filter(t => !q || t.id.toLowerCase().includes(q) || t.display_name.toLowerCase().includes(q));
+      document.getElementById('tasks-hint').textContent =
+        cfg.mode === 'single_primary' ? '当前为「全量主力模式」：所有任务均受顶部主力档位统一接管' :
+        cfg.mode === 'canary_split' ? '当前为「渐进灰度模式」：仅勾选灰度的任务按各自配置档位执行' :
+        '当前为「全量分级模式」：全部任务按各自绑定档位执行';
+
+      if (!tasks.length) {
+        wrap.innerHTML = '<div class="muted">没有匹配的任务。</div>';
+        return;
+      }
+
+      wrap.innerHTML = `<table><thead><tr>
+        <th>任务</th><th>开关</th><th>配置档位</th><th>升级档位</th><th>灰度</th><th>当前实际路由</th><th>最近一次运行</th><th>操作</th>
+      </tr></thead><tbody>` + tasks.map(t => {
+        const last = t.last_run;
+        const lastHtml = last
+          ? `<span class="pill ${last.status === 'succeeded' ? 'pill-ok' : (last.status.includes('fail') ? 'pill-bad' : 'pill-neutral')}">${esc(last.status)}</span>
+             <div class="muted" style="margin-top:2px;"><code>${esc(last.runner || 'python')}</code> · ${esc((last.summary || '').slice(0, 42))}</div>`
+          : '<span class="muted">暂无</span>';
+        const profOpts = profNames.map(p => `<option value="${esc(p)}" ${p === t.configured_profile ? 'selected' : ''}>${esc(p)}</option>`).join('');
+        const escOpts = profNames.map(p => `<option value="${esc(p)}" ${p === t.escalation_profile ? 'selected' : ''}>${esc(p)}</option>`).join('');
+        return `<tr data-task-row="${esc(t.id)}">
+          <td>
+            <div style="font-weight:600;">${esc(t.display_name)}</div>
+            <div class="muted"><code>${esc(t.id)}</code> · <code>${esc(t.cron)}</code></div>
+          </td>
+          <td>
+            <button type="button" class="btn btn-sm ${t.enabled ? 'btn-primary' : ''}" data-toggle-task="${esc(t.id)}" data-next-enabled="${!t.enabled}">
+              ${t.enabled ? '已启用' : '已停用'}
+            </button>
+          </td>
+          <td><select data-route-profile="${esc(t.id)}">${profOpts}</select></td>
+          <td><select data-route-esc="${esc(t.id)}">${escOpts}</select></td>
+          <td style="text-align:center;">
+            <input type="checkbox" data-canary-toggle="${esc(t.id)}" ${t.in_canary ? 'checked' : ''} aria-label="纳入灰度">
+          </td>
+          <td>
+            <span class="pill ${t.circuit_broken ? 'pill-bad' : 'pill-ok'}">${esc(t.effective_profile)}</span>
+            <div class="muted">${esc(t.routing_reason)}</div>
+          </td>
+          <td>${lastHtml}</td>
+          <td>
+            <div class="actions-row">
+              <button type="button" class="btn btn-sm" data-run-dry="${esc(t.id)}">Dry-Run</button>
+              <button type="button" class="btn btn-sm" data-run-esc="${esc(t.id)}">强档重跑</button>
+              <button type="button" class="btn btn-sm" data-edit-task="${esc(t.id)}">编辑</button>
+              <button type="button" class="btn btn-sm btn-danger" data-retire-task="${esc(t.id)}">退役</button>
+            </div>
+          </td>
+        </tr>`;
+      }).join('') + '</tbody></table>';
+    }
+
+    function renderRouting() {
+      const d = STATE.data;
+      const cfg = d.global_config;
+      const profs = cfg.profiles || {};
+      const pe = document.getElementById('profiles-editor');
+      pe.innerHTML = Object.entries(profs).map(([pname, pdata]) => {
+        const targets = pdata.targets || [];
+        const rowsHtml = targets.map((t, idx) => {
+          const provLabel = t.provider_pool ? `池:${t.provider_pool}` : (t.provider || 'native');
+          const effVal = t.effort || 'high';
+          return `<div class="target-row" data-profile="${esc(pname)}" data-idx="${idx}">
+            <div class="actions-row">
+              <button type="button" class="btn btn-sm" data-move-tgt="${esc(pname)}:${idx}:-1" ${idx === 0 ? 'disabled' : ''}>↑</button>
+              <button type="button" class="btn btn-sm" data-move-tgt="${esc(pname)}:${idx}:1" ${idx === targets.length - 1 ? 'disabled' : ''}>↓</button>
+            </div>
+            <div><code>${esc(t.agent)}</code></div>
+            <div class="muted"><code>${esc(provLabel)}</code></div>
+            <input type="text" data-tgt-model value="${esc(t.model || '')}" placeholder="默认模型">
+            <select data-tgt-effort>
+              ${['off','low','medium','high','max'].map(ev => `<option value="${ev}" ${ev === effVal ? 'selected' : ''}>${ev}</option>`).join('')}
+            </select>
+            <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;">
+              <input type="checkbox" data-tgt-enabled ${t.enabled !== false ? 'checked' : ''}>启用
+            </label>
+          </div>`;
+        }).join('');
+        return `<div class="profile-box" data-profile-box="${esc(pname)}">
+          <div class="card-hd" style="margin-bottom:4px;">
+            <div><code>${esc(pname)}</code> <span class="muted">${esc(pdata.description || '')}</span></div>
+            <button type="button" class="btn btn-sm btn-primary" data-save-profile="${esc(pname)}">保存档位</button>
+          </div>
+          ${rowsHtml}
+        </div>`;
+      }).join('');
+
+      const routes = ((cfg.provider_pools || {}).dsh_default || {}).routes || [];
+      const health = d.provider_health || {};
+      const disc = d.dsh_discovered || {};
+      const poolEl = document.getElementById('pool-editor');
+      poolEl.innerHTML = routes.map((rt, idx) => {
+        const h = health[`dsh:${rt.provider}`] || {};
+        const dmeta = disc[rt.provider] || {};
+        const label = dmeta.display_name ? `${rt.provider} (${dmeta.display_name})` : rt.provider;
+        return `<div class="pool-row" data-pool-idx="${idx}">
+          <div class="actions-row">
+            <button type="button" class="btn btn-sm" data-move-pool="${idx}:-1" ${idx === 0 ? 'disabled' : ''}>↑</button>
+            <button type="button" class="btn btn-sm" data-move-pool="${idx}:1" ${idx === routes.length - 1 ? 'disabled' : ''}>↓</button>
+          </div>
+          <div><code style="font-weight:600;">${esc(label)}</code></div>
+          <input type="number" min="1" max="16" data-pool-conc value="${Number(rt.max_concurrency || 2)}" title="最大并发">
+          <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;">
+            <input type="checkbox" data-pool-en ${rt.enabled !== false ? 'checked' : ''}>启用
+          </label>
+          <div>${healthPill(h)}</div>
+        </div>`;
+      }).join('');
+    }
+
+    function renderAudit() {
+      const d = STATE.data;
+      const runs = d.audit_runs || [];
+      const wrap = document.getElementById('audit-runs-wrap');
+      if (!runs.length) {
+        wrap.innerHTML = '<div class="muted">暂无受全局质检门禁记录的审计流水。</div>';
+      } else {
+        wrap.innerHTML = `<table><thead><tr>
+          <th>时间 (UTC)</th><th>任务</th><th>实际执行</th><th>L1</th><th>异常/升级/L2</th><th>状态</th><th>操作</th>
+        </tr></thead><tbody>` + runs.map(r => `<tr>
+          <td class="mono">${esc(r.created_at_utc)}</td>
+          <td><code>${esc(r.task_id)}</code></td>
+          <td><code>${esc(r.profile_used)}</code> / <code>${esc(r.agent_used || '—')}:${esc(r.provider_used || '—')}</code></td>
+          <td>${r.l1_score} (${r.l1_passed ? '过' : '败'})</td>
+          <td>${r.escalated ? '<span class="pill pill-warn">已升级</span> ' : ''}${r.l2_verdict ? `<code>${esc(r.l2_verdict)}</code>` : '<span class="muted">—</span>'}</td>
+          <td><span class="pill ${r.final_status === 'succeeded' ? 'pill-ok' : 'pill-bad'}">${esc(r.final_status)}</span></td>
+          <td>
+            <div class="actions-row">
+              <button type="button" class="btn btn-sm" data-run-esc="${esc(r.task_id)}">强档重跑</button>
+              <button type="button" class="btn btn-sm" data-spot-audit="${esc(r.audit_run_id)}" data-spot-task="${esc(r.task_id)}" data-spot-prof="${esc(r.profile_used)}">L3打分</button>
+            </div>
+          </td>
+        </tr>`).join('') + '</tbody></table>';
+      }
+
+      const snaps = d.snapshots || [];
+      const swrap = document.getElementById('snapshots-wrap');
+      if (!snaps.length) {
+        swrap.innerHTML = '<div class="muted">暂无历史配置快照。</div>';
+      } else {
+        swrap.innerHTML = `<table><thead><tr><th>快照 ID</th><th>时间</th><th>操作人</th><th>变更原因</th><th>操作</th></tr></thead><tbody>` +
+          snaps.map(s => `<tr>
+            <td><code>${esc(s.snapshot_id)}</code></td>
+            <td class="mono">${esc(s.created_at_utc)}</td>
+            <td>${esc(s.actor)}</td>
+            <td>${esc(s.reason)}</td>
+            <td><button type="button" class="btn btn-sm" data-rollback-id="${esc(s.snapshot_id)}">回滚至此</button></td>
+          </tr>`).join('') + '</tbody></table>';
+      }
+    }
+
+    // Tabs
+    document.querySelector('.nav-tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-tab]');
+      if (!btn) return;
+      STATE.activeTab = btn.dataset.tab;
+      document.querySelectorAll('.nav-tabs button').forEach(b => {
+        const act = b.dataset.tab === STATE.activeTab;
+        b.classList.toggle('active', act);
+        b.setAttribute('aria-selected', act ? 'true' : 'false');
+      });
+      document.querySelectorAll('.tab-panel').forEach(p => {
+        p.classList.toggle('active', p.id === `tab-${STATE.activeTab}`);
+      });
+    });
+
+    // Top bar handlers
+    document.getElementById('repo-select').addEventListener('change', (e) => {
+      STATE.selectedRepo = e.target.value;
+      refreshState().catch(err => showToast(err.message, true));
+    });
+
+    document.getElementById('mode-seg').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-mode]');
+      if (!btn) return;
+      try {
+        await apiPost('/api/mode', {
+          mode: btn.dataset.mode,
+          primary_profile: document.getElementById('primary-profile-select').value,
+        });
+        showToast(`已切换为「${modeLabel(btn.dataset.mode)}」`);
+        await refreshState();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('primary-profile-select').addEventListener('change', async (e) => {
+      try {
+        await apiPost('/api/mode', {
+          mode: STATE.data.global_config.mode,
+          primary_profile: e.target.value,
+        });
+        showToast(`主力档位已设为 ${e.target.value}`);
+        await refreshState();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('btn-pause-repo').addEventListener('click', async () => {
+      const snap = STATE.data?.repo_snapshot;
+      if (!snap) return;
+      try {
+        await apiPost('/api/repo/pause', { repo: snap.slug, paused_all: !snap.paused_all });
+        showToast(snap.paused_all ? '已恢复本仓调度' : '已暂停本仓全部定时任务');
+        await refreshState();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('btn-quick-rollback').addEventListener('click', async () => {
+      try {
+        const res = await apiPost('/api/rollback', {});
+        showToast(`已回滚至快照 ${res.rolled_back_to}`);
+        await refreshState();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('btn-refresh').addEventListener('click', () => {
+      refreshState().then(() => showToast('已刷新')).catch(err => showToast(err.message, true));
+    });
+
+    document.getElementById('btn-shutdown').addEventListener('click', async () => {
+      try {
+        await apiPost('/api/shutdown', {});
+        document.body.innerHTML = '<div style="padding:48px;text-align:center;font-family:sans-serif;"><h2>Agent Scheduler 控制台已安全关闭</h2><p style="color:#57534e;">可随时重新运行 <code>asched ui</code> 打开。</p></div>';
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('btn-open-register').addEventListener('click', () => {
+      openModal(`
+        <h3>注册本地仓库到控制台</h3>
+        <div class="field"><label>仓库绝对路径</label><input id="reg-path" placeholder="如 c:/develop_folder/my_code/foreign-trade"></div>
+        <div class="field"><label>项目代号（可选）</label><input id="reg-slug" placeholder="留空则按目录名自动生成"></div>
+        <div class="field"><label>适配器类型</label>
+          <select id="reg-adapter"><option value="standard">standard (.agent-scheduler)</option><option value="pengbridge">pengbridge (scripts/automations)</option></select>
+        </div>
+        <div class="actions-row" style="justify-content:flex-end;">
+          <button type="button" class="btn" onclick="closeModal()">取消</button>
+          <button type="button" class="btn btn-primary" id="btn-submit-register">确认注册</button>
+        </div>
+      `);
+      document.getElementById('btn-submit-register').onclick = async () => {
+        try {
+          const r = await apiPost('/api/repo/register', {
+            path: document.getElementById('reg-path').value,
+            slug: document.getElementById('reg-slug').value,
+            adapter: document.getElementById('reg-adapter').value,
+          });
+          STATE.selectedRepo = r.slug;
+          closeModal();
+          showToast(`已注册 ${r.slug}`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+      };
+    });
+
+    document.getElementById('btn-unregister-repo').addEventListener('click', async () => {
+      const slug = STATE.selectedRepo;
+      if (!slug) return;
+      try {
+        await apiPost('/api/repo/unregister', { slug });
+        STATE.selectedRepo = '';
+        showToast(`已从控制台移除 ${slug}`);
+        await refreshState();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('task-filter').addEventListener('input', (e) => {
+      STATE.taskFilter = e.target.value;
+      renderTasks();
+    });
+
+    document.getElementById('btn-open-add-task').addEventListener('click', () => {
+      const profOpts = Object.keys(STATE.data?.global_config?.profiles || {}).map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
+      openModal(`
+        <h3>新建定时任务</h3>
+        <div class="field"><label>任务 ID (英文短横线)</label><input id="add-tid" placeholder="daily-check"></div>
+        <div class="field"><label>显示名称</label><input id="add-name" placeholder="每日巡检"></div>
+        <div class="field"><label>Cron 表达式</label><input id="add-cron" value="CRON_TZ=Asia/Shanghai 0 9 * * 1-5"></div>
+        <div class="field"><label>默认档位</label><select id="add-prof">${profOpts}</select></div>
+        <div class="field"><label>任务提示词</label><textarea id="add-prompt" rows="4" placeholder="描述任务目标与产出要求..."></textarea></div>
+        <div class="actions-row" style="justify-content:flex-end;">
+          <button type="button" class="btn" onclick="closeModal()">取消</button>
+          <button type="button" class="btn btn-primary" id="btn-submit-add">保存任务</button>
+        </div>
+      `);
+      document.getElementById('btn-submit-add').onclick = async () => {
+        try {
+          await apiPost('/api/task/add', {
+            repo: STATE.selectedRepo,
+            task_id: document.getElementById('add-tid').value,
+            display_name: document.getElementById('add-name').value,
+            cron: document.getElementById('add-cron').value,
+            default_profile: document.getElementById('add-prof').value,
+            prompt_text: document.getElementById('add-prompt').value,
+          });
+          closeModal();
+          showToast('任务已创建');
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+      };
+    });
+
+    async function runSmoke() {
+      showToast('正在对已启用渠道执行测活...');
+      try {
+        const res = await apiPost('/api/provider/smoke', {});
+        const html = (res.results || []).map(r => `
+          <div style="display:flex;justify-content:space-between;padding:4px 8px;border-bottom:1px solid var(--border);font-size:12px;">
+            <span><code>${esc(r.provider_key)}</code></span>
+            <span>${r.ok ? '<span class="pill pill-ok">通过</span>' : '<span class="pill pill-bad">失败</span>'} ${r.elapsed_sec}s ${esc((r.error || '').slice(0, 60))}</span>
+          </div>`).join('');
+        document.getElementById('smoke-results').innerHTML = html;
+        showToast(res.all_ok ? '全渠道测活全部通过' : '部分渠道未通过，已自动更新健康灯', !res.all_ok);
+        await refreshState();
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    document.getElementById('btn-smoke-overview').addEventListener('click', runSmoke);
+    document.getElementById('btn-smoke-routing').addEventListener('click', runSmoke);
+    document.getElementById('btn-reset-health').addEventListener('click', async () => {
+      try {
+        await apiPost('/api/provider/update', { reset_all_health: true });
+        showToast('已清除全部冷却与余额停用记录');
+        await refreshState();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('btn-save-pool').addEventListener('click', async () => {
+      const orig = (((STATE.data?.global_config?.provider_pools || {}).dsh_default || {}).routes) || [];
+      const rows = Array.from(document.querySelectorAll('#pool-editor .pool-row')).map((rowEl, i) => {
+        const idx = Number(rowEl.dataset.poolIdx);
+        const base = orig[idx] || {};
+        return {
+          ...base,
+          priority: i + 1,
+          enabled: rowEl.querySelector('[data-pool-en]').checked,
+          max_concurrency: Math.max(1, Number(rowEl.querySelector('[data-pool-conc]').value || 2)),
+        };
+      });
+      try {
+        await apiPost('/api/provider/update', { pool: 'dsh_default', routes: rows });
+        showToast('渠道池配置已保存');
+        await refreshState();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    // Delegated clicks & changes
+    document.body.addEventListener('click', async (e) => {
+      const rbBreaker = e.target.closest('[data-reset-breaker]');
+      if (rbBreaker) {
+        try {
+          await apiPost('/api/task/breaker/reset', { repo: rbBreaker.dataset.breakerRepo, task_id: rbBreaker.dataset.resetBreaker });
+          showToast('已复位熔断器');
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+
+      const togTask = e.target.closest('[data-toggle-task]');
+      if (togTask) {
+        try {
+          await apiPost('/api/task/toggle', {
+            repo: STATE.selectedRepo,
+            task_id: togTask.dataset.toggleTask,
+            enabled: togTask.dataset.nextEnabled === 'true',
+          });
+          showToast('已更新任务开关');
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+
+      const runDry = e.target.closest('[data-run-dry]');
+      if (runDry) {
+        try {
+          const r = await apiPost('/api/task/run', { repo: STATE.selectedRepo, task_id: runDry.dataset.runDry, dry_run: true });
+          showToast(`Dry-Run 通过: ${r.task_id || ''}`);
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+
+      const runEsc = e.target.closest('[data-run-esc]');
+      if (runEsc) {
+        const escProf = STATE.data?.global_config?.default_escalation_profile || 'escalation-pro';
+        try {
+          await apiPost('/api/task/run', { repo: STATE.selectedRepo, task_id: runEsc.dataset.runEsc, dry_run: false, force_profile: escProf });
+          showToast(`已触发强档 ${escProf} 重跑`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+
+      const editT = e.target.closest('[data-edit-task]');
+      if (editT) {
+        const tid = editT.dataset.editTask;
+        const t = (STATE.data?.repo_snapshot?.tasks || []).find(x => x.id === tid);
+        if (!t) return;
+        openModal(`
+          <h3>编辑任务：<code>${esc(tid)}</code></h3>
+          <div class="field"><label>显示名称</label><input id="ed-name" value="${esc(t.display_name)}"></div>
+          <div class="field"><label>Cron 表达式</label><input id="ed-cron" value="${esc(t.cron)}"></div>
+          <div class="actions-row" style="justify-content:flex-end;">
+            <button type="button" class="btn" onclick="closeModal()">取消</button>
+            <button type="button" class="btn btn-primary" id="btn-submit-edit">保存修改</button>
+          </div>
+        `);
+        document.getElementById('btn-submit-edit').onclick = async () => {
+          try {
+            await apiPost('/api/task/edit', {
+              repo: STATE.selectedRepo,
+              task_id: tid,
+              display_name: document.getElementById('ed-name').value,
+              cron: document.getElementById('ed-cron').value,
+            });
+            closeModal();
+            showToast('任务已更新');
+            await refreshState();
+          } catch (err) { showToast(err.message, true); }
+        };
+        return;
+      }
+
+      const retT = e.target.closest('[data-retire-task]');
+      if (retT) {
+        const tid = retT.dataset.retireTask;
+        try {
+          await apiPost('/api/task/retire', { repo: STATE.selectedRepo, task_id: tid, reason: 'retired_via_web_ui' });
+          showToast(`已退役任务 ${tid}`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+
+      const moveTgt = e.target.closest('[data-move-tgt]');
+      if (moveTgt) {
+        const [pname, idxStr, deltaStr] = moveTgt.dataset.moveTgt.split(':');
+        const idx = Number(idxStr), delta = Number(deltaStr);
+        const list = STATE.data.global_config.profiles[pname].targets;
+        const swap = idx + delta;
+        if (swap >= 0 && swap < list.length) {
+          [list[idx], list[swap]] = [list[swap], list[idx]];
+          renderRouting();
+        }
+        return;
+      }
+
+      const saveProf = e.target.closest('[data-save-profile]');
+      if (saveProf) {
+        const pname = saveProf.dataset.saveProfile;
+        const box = document.querySelector(`[data-profile-box="${CSS.escape(pname)}"]`);
+        const orig = STATE.data.global_config.profiles[pname];
+        const newTargets = Array.from(box.querySelectorAll('.target-row')).map((rowEl, i) => ({
+          ...orig.targets[i],
+          model: rowEl.querySelector('[data-tgt-model]').value.trim(),
+          effort: rowEl.querySelector('[data-tgt-effort]').value,
+          enabled: rowEl.querySelector('[data-tgt-enabled]').checked,
+        }));
+        try {
+          await apiPost('/api/profile/save', { name: pname, description: orig.description, targets: newTargets });
+          showToast(`档位 ${pname} 已保存`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+
+      const movePool = e.target.closest('[data-move-pool]');
+      if (movePool) {
+        const [idxStr, deltaStr] = movePool.dataset.movePool.split(':');
+        const idx = Number(idxStr), delta = Number(deltaStr);
+        const routes = STATE.data.global_config.provider_pools.dsh_default.routes;
+        const swap = idx + delta;
+        if (swap >= 0 && swap < routes.length) {
+          [routes[idx], routes[swap]] = [routes[swap], routes[idx]];
+          renderRouting();
+        }
+        return;
+      }
+
+      const spotBtn = e.target.closest('[data-spot-audit]');
+      if (spotBtn) {
+        openModal(`
+          <h3>L3 抽检打分：<code>${esc(spotBtn.dataset.spotTask)}</code></h3>
+          <div class="field"><label>评分 (1-5)</label>
+            <select id="l3-score"><option value="5">5 · 极佳</option><option value="4" selected>4 · 达标</option><option value="3">3 · 一般</option><option value="2">2 · 偏差</option><option value="1">1 · 不可用</option></select>
+          </div>
+          <div class="field"><label>抽检评语</label><input id="l3-notes" placeholder="记录人工或强模型抽检评语..."></div>
+          <div class="actions-row" style="justify-content:flex-end;">
+            <button type="button" class="btn" onclick="closeModal()">取消</button>
+            <button type="button" class="btn btn-primary" id="btn-submit-spot">保存 L3 评分</button>
+          </div>
+        `);
+        document.getElementById('btn-submit-spot').onclick = async () => {
+          try {
+            await apiPost('/api/audit/spot', {
+              repo: STATE.selectedRepo,
+              audit_run_id: spotBtn.dataset.spotAudit,
+              task_id: spotBtn.dataset.spotTask,
+              profile_used: spotBtn.dataset.spotProf,
+              score: Number(document.getElementById('l3-score').value),
+              notes: document.getElementById('l3-notes').value,
+            });
+            closeModal();
+            showToast('L3 抽检评分已入账');
+            await refreshState();
+          } catch (err) { showToast(err.message, true); }
+        };
+        return;
+      }
+
+      const rbBtn = e.target.closest('[data-rollback-id]');
+      if (rbBtn) {
+        try {
+          await apiPost('/api/rollback', { snapshot_id: rbBtn.dataset.rollbackId });
+          showToast(`已回滚至 ${rbBtn.dataset.rollbackId}`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+      }
+    });
+
+    document.body.addEventListener('change', async (e) => {
+      const rp = e.target.closest('[data-route-profile]');
+      if (rp) {
+        try {
+          await apiPost('/api/task/route', { repo: STATE.selectedRepo, task_id: rp.dataset.routeProfile, profile: rp.value });
+          showToast(`任务 ${rp.dataset.routeProfile} 默认档位已设为 ${rp.value}`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+      const re = e.target.closest('[data-route-esc]');
+      if (re) {
+        try {
+          await apiPost('/api/task/route', { repo: STATE.selectedRepo, task_id: re.dataset.routeEsc, escalation_profile: re.value });
+          showToast(`任务 ${re.dataset.routeEsc} 升级档位已设为 ${re.value}`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+      const ct = e.target.closest('[data-canary-toggle]');
+      if (ct) {
+        try {
+          await apiPost('/api/task/route', { repo: STATE.selectedRepo, task_id: ct.dataset.canaryToggle, in_canary: ct.checked });
+          showToast(ct.checked ? '已纳入灰度列表' : '已移出灰度列表');
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+      }
+    });
+
+    refreshState().catch(err => showToast(`加载控制台失败: ${err.message}`, true));
+  </script>
+</body>
+</html>

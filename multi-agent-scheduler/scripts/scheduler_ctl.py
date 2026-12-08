@@ -30,6 +30,13 @@ import uuid
 import zipfile
 from zoneinfo import ZoneInfo
 
+SCRIPTS_HERE = Path(__file__).resolve().parent
+if str(SCRIPTS_HERE) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_HERE))
+
+import agent_scheduler_pkg as v2_pkg  # noqa: E402
+from agent_scheduler_pkg import config_store, quality_gate, runner_engine, web_console  # noqa: E402
+
 STATE_DIRNAME = ".agent-scheduler"
 DEFAULT_RUNNER_ORDER = ["agy", "dsh", "codex", "claude"]
 VALID_RUNNERS = tuple(DEFAULT_RUNNER_ORDER)
@@ -542,6 +549,10 @@ def add_task(
     desktop_probe_cmd: str = "",
     desktop_launch_cmd: str = "",
     desktop_wait_seconds: int = 20,
+    default_profile: str = "",
+    escalation_profile: str = "",
+    verify_cmd: str = "",
+    exclusive_resource: str = "",
     repo_root: str | Path | None = None,
     state_dir: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -581,6 +592,14 @@ def add_task(
         entry["desktop_launch_cmd"] = desktop_launch_cmd.strip()
     if norm_desktop_app or desktop_probe_cmd.strip() or desktop_launch_cmd.strip():
         entry["desktop_wait_seconds"] = max(2, int(desktop_wait_seconds))
+    if default_profile.strip():
+        entry["default_profile"] = default_profile.strip()
+    if escalation_profile.strip():
+        entry["escalation_profile"] = escalation_profile.strip()
+    if verify_cmd.strip():
+        entry["verify_cmd"] = verify_cmd.strip()
+    if exclusive_resource.strip():
+        entry["exclusive_resource"] = exclusive_resource.strip()
     automations.append(entry)
     reg["automations"] = automations
     _write_json_atomic(sdir / "registry.json", reg)
@@ -1439,7 +1458,7 @@ def build_runner_invocation(
     if runner == "codex":
         approve_for_me = bool(prof.get("approve_for_me", True))
         model = str(prof.get("model") or "").strip()
-        effort = str(prof.get("reasoning_effort") or "high").strip()
+        effort = str(prof.get("reasoning_effort") or prof.get("effort") or "high").strip()
         cmd = [binary, "exec", "--json"]
         if approve_for_me:
             cmd.append("--approve-for-me")
@@ -1595,17 +1614,7 @@ def _parse_runner_output(
 
 
 def _default_subprocess_runner(cmd: list[str], stdin_text: str, cwd: Path, timeout_s: int) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd,
-        input=stdin_text,
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=max(30, timeout_s),
-        **windows_no_window_kwargs(True),
-    )
+    return runner_engine.run_subprocess_tree(cmd, stdin_text, cwd, max(30, int(timeout_s)))
 
 
 def _run_precheck(cmd_str: str, cwd: Path, *, extra_env: dict[str, str] | None = None) -> tuple[bool, str]:
@@ -2058,6 +2067,79 @@ def _format_priority_prompt_block(items: list[dict[str, Any]], state_dir: Path) 
     return "\n".join(lines) + "\n\n"
 
 
+def _build_v2_target_invoker(
+    exec_fn: Callable[[list[str], str, Path, int], subprocess.CompletedProcess[str]],
+    *,
+    use_mock_binary: bool,
+    dsh_home: Path | None = None,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def _invoke(spec: dict[str, Any]) -> dict[str, Any]:
+        agent = str(spec["agent"])
+        binary = agent if use_mock_binary else resolve_runner_binary(agent)
+        if not binary:
+            return {"ok": False, "error": f"binary not found: {agent}"}
+        prof = copy.deepcopy(spec.get("profile_cfg") or {})
+        prov = str(spec.get("provider") or "")
+        model = str(spec.get("model") or "")
+        effort = str(spec.get("effort") or "")
+        if agent == "dsh":
+            dsh_prof = str(prof.get("profile") or "headless").strip()
+            prof["profile"] = dsh_prof
+            prof["default_model"] = model
+            prof["default_effort"] = effort
+            fallback_eff = str(prof.get("fallback_reasoning_effort") or "high").strip().lower()
+            overlay_path, eff_used = _build_dsh_overlay_patch(
+                Path(spec["state_dir"]),
+                profile=dsh_prof,
+                provider=prov,
+                model=model,
+                reasoning_effort=effort,
+                fallback_reasoning_effort=fallback_eff,
+                allow_effort_inject=True,
+                dsh_home=dsh_home,
+            )
+            cmd, stdin_text, hint = build_runner_invocation(
+                "dsh", binary, spec["prompt"], Path(spec["repo_root"]), int(spec["timeout_s"]), profile_cfg=prof, overlay_path=overlay_path
+            )
+            proc = exec_fn(cmd, stdin_text, Path(spec["repo_root"]), int(spec["timeout_s"]))
+            parsed = _parse_runner_output("dsh", proc, default_hint=hint)
+            parsed["provider_used"] = prov or "default"
+            parsed["model_used"] = model or "(default)"
+            parsed["effort_used"] = eff_used or effort or "(default)"
+            parsed["stdout"] = proc.stdout or ""
+            parsed["stderr"] = proc.stderr or ""
+            return parsed
+
+        prof["model"] = model
+        if agent == "codex":
+            prof["reasoning_effort"] = effort or str(prof.get("reasoning_effort") or "high")
+        elif effort:
+            prof["effort"] = effort
+        tmp_dir = Path(spec["state_dir"]) / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        last_msg_path = (tmp_dir / f"codex-last-{uuid.uuid4().hex[:6]}.txt") if agent == "codex" else None
+        cmd, stdin_text, hint = build_runner_invocation(
+            agent, binary, spec["prompt"], Path(spec["repo_root"]), int(spec["timeout_s"]), profile_cfg=prof, output_last_path=last_msg_path
+        )
+        try:
+            proc = exec_fn(cmd, stdin_text, Path(spec["repo_root"]), int(spec["timeout_s"]))
+            parsed = _parse_runner_output(agent, proc, default_hint=hint, output_last_path=last_msg_path)
+            parsed["provider_used"] = prov or ("native" if agent == "agy" else "cc-switch")
+            parsed["model_used"] = model or "(default)"
+            parsed["effort_used"] = effort or "(default)"
+            parsed["stdout"] = proc.stdout or ""
+            parsed["stderr"] = proc.stderr or ""
+            return parsed
+        finally:
+            if last_msg_path is not None and last_msg_path.is_file():
+                try:
+                    last_msg_path.unlink()
+                except OSError:
+                    pass
+
+    return _invoke
+
+
 def execute_task(
     *,
     task_id: str,
@@ -2068,6 +2150,12 @@ def execute_task(
     force: bool = False,
     dry_run: bool = False,
     runner_override: str = "",
+    force_profile: str = "",
+    global_dir: Path | str | None = None,
+    use_global_routing: bool | None = None,
+    repo_slug: str = "",
+    verify_cmd: str = "",
+    verify_fn: Callable[[], dict[str, Any]] | None = None,
     now_utc: dt.datetime | None = None,
     runner_fn: Callable[[list[str], str, Path, int], subprocess.CompletedProcess[str]] | None = None,
     dsh_home: Path | None = None,
@@ -2141,12 +2229,141 @@ def execute_task(
         f"{priority_block}{prompt_body}"
     )
 
+    exec_fn = runner_fn or _default_subprocess_runner
+    timeout_s = int(entry.get("timeout_seconds") or 300)
+
+    resolved_gdir = config_store.resolve_global_dir(global_dir) if global_dir is not None else config_store.resolve_global_dir(None)
+    should_use_global = (
+        bool(use_global_routing)
+        if use_global_routing is not None
+        else (global_dir is not None or (runner_fn is None and (resolved_gdir / "global.json").is_file()))
+    )
+    if should_use_global and not runner_override:
+        gcfg = config_store.load_global_config(resolved_gdir, create_if_missing=False)
+        rslug = repo_slug or config_store.make_repo_slug(repo_root)
+        breaker = runner_engine.get_task_breaker(resolved_gdir, rslug, task_id)
+        routing_info = config_store.resolve_effective_profile(
+            gcfg,
+            repo_slug=rslug,
+            task_id=task_id,
+            task_entry=entry,
+            circuit_broken=bool(breaker.get("circuit_broken")),
+            force_profile=force_profile,
+        )
+        invoker = _build_v2_target_invoker(exec_fn, use_mock_binary=runner_fn is not None, dsh_home=dsh_home)
+        effective_verify = verify_cmd or str(entry.get("verify_cmd") or "")
+        discover_fn = (lambda: discover_dsh_providers(dsh_home=dsh_home)) if (runner_fn is None or dsh_home is not None) else None
+        qres = quality_gate.run_with_quality_gate(
+            global_dir=resolved_gdir,
+            global_cfg=gcfg,
+            repo_slug=rslug,
+            task_id=task_id,
+            slot_key=skey,
+            routing_info=routing_info,
+            prompt=prompt,
+            repo_root=repo_root,
+            state_dir=state_dir,
+            timeout_s=timeout_s,
+            verify_cmd=effective_verify,
+            verify_fn=verify_fn,
+            invoke_target_fn=invoker,
+            discover_providers_fn=discover_fn,
+            now_utc=ref,
+        )
+        log_file = state_dir / "logs" / "runs" / f"{run_id}.json"
+        _write_json_atomic(
+            log_file,
+            {
+                "run_id": run_id,
+                "task_id": task_id,
+                "runner": qres.get("agent_used", ""),
+                "provider_used": qres.get("provider_used", ""),
+                "model_used": qres.get("model_used", ""),
+                "effort_used": qres.get("effort_used", ""),
+                "profile_used": qres.get("profile_used", ""),
+                "audit_run_id": qres.get("audit_run_id", ""),
+                "slot_key": skey,
+                "attempts": qres.get("attempts", []),
+                "stdout": qres.get("stdout", ""),
+                "stderr": qres.get("stderr", ""),
+            },
+        )
+        if not qres.get("ok"):
+            finish_slot_lease(
+                state_dir,
+                run_id=run_id,
+                status="failed",
+                runner=str(qres.get("agent_used") or ""),
+                summary=str(qres.get("error") or qres.get("l2_reason") or qres.get("final_status") or "failed")[:200],
+                log_path=str(log_file),
+                now_utc=ref,
+            )
+            return {
+                "ok": False,
+                "task_id": task_id,
+                "run_id": run_id,
+                "status": str(qres.get("final_status") or "failed"),
+                **qres,
+            }
+        hint = str(qres.get("resume_hint") or "")
+        sid = str(qres.get("session_id") or "")
+        resp_txt = str(qres.get("response_text") or "")
+        match = NEEDS_INPUT_RE.search(f"{resp_txt}\n{qres.get('stdout') or ''}")
+        if match:
+            title = match.group(1).strip()
+            rev = record_review_item(
+                state_dir,
+                task_id=task_id,
+                slot_key=skey,
+                title=title,
+                details=resp_txt[:600],
+                operator_tz=op_tz,
+                now_utc=ref,
+            )
+            finish_slot_lease(
+                state_dir,
+                run_id=run_id,
+                status="needs_human_input",
+                runner=str(qres.get("agent_used") or ""),
+                native_session_id=sid,
+                resume_hint=hint,
+                summary=title,
+                log_path=str(log_file),
+                now_utc=ref,
+            )
+            return {
+                "ok": True,
+                "task_id": task_id,
+                "run_id": run_id,
+                "status": "needs_human_input",
+                "runner": qres.get("agent_used", ""),
+                "review_item": rev,
+                **qres,
+            }
+        finish_slot_lease(
+            state_dir,
+            run_id=run_id,
+            status="succeeded",
+            runner=str(qres.get("agent_used") or ""),
+            native_session_id=sid,
+            resume_hint=hint,
+            summary=(resp_txt or "completed").strip()[:200],
+            log_path=str(log_file),
+            now_utc=ref,
+        )
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "run_id": run_id,
+            "status": "succeeded",
+            "runner": qres.get("agent_used", ""),
+            **qres,
+        }
+
     order = [runner_override] if runner_override else list(cfg.get("runner_order") or DEFAULT_RUNNER_ORDER)
     profiles = cfg.get("runner_profiles") or copy.deepcopy(DEFAULT_RUNNER_PROFILES)
     health = get_runner_health(state_dir, runners=order, now_utc=ref)
-    exec_fn = runner_fn or _default_subprocess_runner
     cd_mins = int(cfg.get("cooldown_minutes") or 30)
-    timeout_s = int(entry.get("timeout_seconds") or 300)
 
     attempts: list[dict[str, Any]] = []
     for rname in order:
@@ -2248,6 +2465,9 @@ def run_tick(
     now_utc: dt.datetime | None = None,
     dry_run: bool = False,
     dispatch_async: bool = False,
+    global_dir: Path | str | None = None,
+    use_global_routing: bool | None = None,
+    repo_slug: str = "",
     runner_fn: Callable[[list[str], str, Path, int], subprocess.CompletedProcess[str]] | None = None,
     spawner_fn: Callable[..., int] | None = None,
 ) -> dict[str, Any]:
@@ -2299,6 +2519,9 @@ def run_tick(
                 trigger_source="tick",
                 slot_key=slot,
                 dry_run=dry_run,
+                global_dir=global_dir,
+                use_global_routing=use_global_routing,
+                repo_slug=repo_slug,
                 now_utc=ref,
                 runner_fn=runner_fn,
             )
@@ -2688,11 +2911,211 @@ def export_plugin(dest: Path, *, overwrite: bool = False) -> dict[str, Any]:
     return {"ok": True, "plugin_dir": str(target), "version": "1.2.0", "config_json_untouched": True}
 
 
-def main() -> int:
+def _handle_v2_cli(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
+    gdir = config_store.resolve_global_dir(getattr(args, "global_dir", "") or None)
+    cmd = args.cmd
+
+    if cmd == "mode":
+        subcmd = getattr(args, "subcmd", None) or "show"
+        if subcmd == "show":
+            cfg = config_store.load_global_config(gdir, create_if_missing=False)
+            return {
+                "ok": True,
+                "global_dir": str(gdir),
+                "mode": cfg.get("mode"),
+                "single_primary_profile": cfg.get("single_primary_profile"),
+                "default_escalation_profile": cfg.get("default_escalation_profile"),
+            }
+        if subcmd == "set":
+            try:
+                return config_store.set_global_mode(
+                    gdir,
+                    args.mode,
+                    primary_profile=args.primary_profile,
+                    actor="cli",
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+
+    if cmd == "profile":
+        subcmd = getattr(args, "subcmd", None) or "list"
+        cfg = config_store.load_global_config(gdir, create_if_missing=(subcmd in {"set-targets", "toggle-target"}))
+        profs = cfg.get("profiles") or {}
+        if subcmd == "list":
+            return {"ok": True, "profiles": profs}
+        if subcmd == "show":
+            if args.name not in profs:
+                return {"ok": False, "error": f"Unknown profile: {args.name}"}
+            return {"ok": True, "name": args.name, "profile": profs[args.name]}
+        if subcmd == "set-targets":
+            if args.name not in profs:
+                profs[args.name] = {"description": args.description or args.name, "targets": []}
+            try:
+                parsed = json.loads(args.targets_json)
+            except json.JSONDecodeError as exc:
+                return {"ok": False, "error": f"Invalid --targets-json: {exc}"}
+            if not isinstance(parsed, list):
+                return {"ok": False, "error": "--targets-json must be a JSON array"}
+            profs[args.name]["targets"] = parsed
+            try:
+                res = config_store.save_global_config(gdir, cfg, actor="cli", reason=f"profile:set-targets:{args.name}")
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True, "name": args.name, "profile": profs[args.name], "snapshot_id": res["snapshot_id"]}
+        if subcmd == "toggle-target":
+            if args.name not in profs:
+                return {"ok": False, "error": f"Unknown profile: {args.name}"}
+            found = False
+            for tgt in profs[args.name].get("targets") or []:
+                if isinstance(tgt, dict) and str(tgt.get("id") or "") == args.target_id:
+                    tgt["enabled"] = args.enabled == "true"
+                    found = True
+                    break
+            if not found:
+                return {"ok": False, "error": f"Unknown target id {args.target_id!r} in profile {args.name!r}"}
+            res = config_store.save_global_config(
+                gdir, cfg, actor="cli", reason=f"profile:toggle-target:{args.name}/{args.target_id}"
+            )
+            return {"ok": True, "name": args.name, "target_id": args.target_id, "enabled": args.enabled == "true", "snapshot_id": res["snapshot_id"]}
+
+    if cmd == "provider":
+        subcmd = getattr(args, "subcmd", None) or "list"
+        cfg = config_store.load_global_config(
+            gdir,
+            create_if_missing=(subcmd in {"enable", "disable", "set-order", "set-concurrency"}),
+        )
+        pool_name = getattr(args, "pool", "dsh_default")
+        pools = cfg.setdefault("provider_pools", {})
+        pool = pools.setdefault(pool_name, {"auto_discover": True, "routes": []})
+        routes = pool.setdefault("routes", [])
+        if subcmd == "list":
+            health = runner_engine.get_provider_health(gdir)
+            return {"ok": True, "pool": pool_name, "routes": routes, "health": health}
+        if subcmd == "health":
+            return {"ok": True, "health": runner_engine.get_provider_health(gdir), "active_slots": runner_engine.list_active_provider_slots(gdir)}
+        if subcmd in {"enable", "disable"}:
+            want_en = subcmd == "enable"
+            pname = args.name.strip()
+            matched = False
+            for rt in routes:
+                if str(rt.get("provider") or "") == pname:
+                    rt["enabled"] = want_en
+                    if want_en:
+                        rt.pop("disabled_reason", None)
+                    elif args.reason:
+                        rt["disabled_reason"] = args.reason
+                    matched = True
+            if not matched:
+                routes.append({"provider": pname, "enabled": want_en, "max_concurrency": 2, "priority": len(routes) + 1})
+            res = config_store.save_global_config(gdir, cfg, actor="cli", reason=f"provider:{subcmd}:{pname}")
+            pkey = pname if ":" in pname else f"dsh:{pname}"
+            hres = runner_engine.set_provider_manual_status(gdir, pkey, enabled=want_en, reason=getattr(args, "reason", ""))
+            return {"ok": True, "provider": pname, "enabled": want_en, "health": hres, "snapshot_id": res["snapshot_id"]}
+        if subcmd == "set-order":
+            wanted = [x.strip() for x in args.order_csv.split(",") if x.strip()]
+            by_name = {str(rt.get("provider") or ""): rt for rt in routes}
+            new_routes: list[dict[str, Any]] = []
+            for idx, pname in enumerate(wanted, start=1):
+                item = dict(by_name.pop(pname, {"provider": pname, "enabled": True, "max_concurrency": 2}))
+                item["priority"] = idx
+                new_routes.append(item)
+            offset = len(new_routes)
+            for idx, item in enumerate(by_name.values(), start=1):
+                copied = dict(item)
+                copied["priority"] = offset + idx
+                new_routes.append(copied)
+            pool["routes"] = new_routes
+            res = config_store.save_global_config(gdir, cfg, actor="cli", reason=f"provider:set-order:{pool_name}")
+            return {"ok": True, "pool": pool_name, "routes": new_routes, "snapshot_id": res["snapshot_id"]}
+        if subcmd == "set-concurrency":
+            if int(args.max_concurrency) < 1:
+                return {"ok": False, "error": "max_concurrency must be >= 1"}
+            matched = False
+            for rt in routes:
+                if str(rt.get("provider") or "") == args.name.strip():
+                    rt["max_concurrency"] = int(args.max_concurrency)
+                    matched = True
+            if not matched:
+                routes.append(
+                    {"provider": args.name.strip(), "enabled": True, "max_concurrency": int(args.max_concurrency), "priority": len(routes) + 1}
+                )
+            res = config_store.save_global_config(gdir, cfg, actor="cli", reason=f"provider:concurrency:{args.name}")
+            return {"ok": True, "provider": args.name.strip(), "max_concurrency": int(args.max_concurrency), "snapshot_id": res["snapshot_id"]}
+        if subcmd == "reset":
+            cleared = runner_engine.reset_provider_health(gdir, args.provider or "")
+            return {"ok": True, "cleared": cleared, "provider": args.provider or "all"}
+
+    if cmd == "task-route":
+        subcmd = getattr(args, "subcmd", None) or "list"
+        if subcmd == "list":
+            cfg = config_store.load_global_config(gdir, create_if_missing=False)
+            slug = args.repo or ""
+            routes = cfg.get("task_routes") or {}
+            canaries = cfg.get("canary_tasks") or {}
+            if slug:
+                return {"ok": True, "repo_slug": slug, "task_routes": routes.get(slug) or {}, "canary_tasks": canaries.get(slug) or []}
+            return {"ok": True, "task_routes": routes, "canary_tasks": canaries}
+        if subcmd == "set":
+            try:
+                en_val = None if not args.enabled else (args.enabled == "true")
+                return config_store.set_task_route(
+                    gdir,
+                    args.repo,
+                    args.task_id,
+                    profile=args.profile,
+                    escalation_profile=args.escalation,
+                    enabled=en_val,
+                    actor="cli",
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if subcmd in {"canary-add", "canary-remove"}:
+            return config_store.set_canary_task(gdir, args.repo, args.task_id, in_canary=(subcmd == "canary-add"), actor="cli")
+        if subcmd == "reset-breaker":
+            return runner_engine.reset_task_breaker(gdir, args.repo, args.task_id)
+
+    if cmd == "repo":
+        subcmd = getattr(args, "subcmd", None) or "list"
+        if subcmd == "list":
+            cfg = config_store.load_global_config(gdir, create_if_missing=False)
+            return {"ok": True, "repos": cfg.get("repos") or {}}
+        if subcmd == "register":
+            try:
+                return config_store.register_repo(
+                    gdir,
+                    args.path or repo_root,
+                    slug=args.slug,
+                    adapter=args.adapter,
+                    state_rel=args.state_rel,
+                    actor="cli",
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        if subcmd == "unregister":
+            return config_store.unregister_repo(gdir, args.slug, actor="cli")
+
+    if cmd == "audit":
+        subcmd = getattr(args, "subcmd", None) or "report"
+        if subcmd == "report":
+            return quality_gate.build_profile_scorecard(gdir, repo_slug=args.repo, days=args.days)
+        if subcmd == "runs":
+            runs = quality_gate.list_audit_runs(gdir, repo_slug=args.repo, task_id=args.task_id, limit=args.limit)
+            return {"ok": True, "count": len(runs), "runs": runs}
+        if subcmd == "snapshots":
+            snaps = config_store.list_config_snapshots(gdir)
+            return {"ok": True, "count": len(snaps), "snapshots": snaps}
+        if subcmd == "rollback":
+            return config_store.rollback_global_config(gdir, args.snapshot_id, actor="cli")
+
+    return {"ok": False, "error": f"Unknown command: {cmd}"}
+
+
+def main(argv: list[str] | None = None) -> int:
     configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Portable multi-agent repo scheduler & failover CLI.")
     parser.add_argument("--root", default="", help="Target repository root (defaults to cwd)")
     parser.add_argument("--state-dir", default="", help="Override .agent-scheduler directory")
+    parser.add_argument("--global-dir", default="", help="Override global ~/.agent-scheduler directory")
     sub = parser.add_subparsers(dest="cmd")
 
     p_init = sub.add_parser("init")
@@ -2712,6 +3135,10 @@ def main() -> int:
     p_add.add_argument("--desktop-probe-cmd", default="")
     p_add.add_argument("--desktop-launch-cmd", default="")
     p_add.add_argument("--desktop-wait", type=int, default=20)
+    p_add.add_argument("--default-profile", default="")
+    p_add.add_argument("--escalation-profile", default="")
+    p_add.add_argument("--verify-cmd", default="")
+    p_add.add_argument("--exclusive-resource", default="")
     p_add.add_argument("--json", action="store_true")
 
     for cmd_name in ("list", "pause-all", "resume-all"):
@@ -2849,7 +3276,117 @@ def main() -> int:
     p_desk.add_argument("--wait", type=int, default=20)
     p_desk.add_argument("--json", action="store_true")
 
-    args = parser.parse_args()
+    p_mode = sub.add_parser("mode")
+    mode_sub = p_mode.add_subparsers(dest="subcmd")
+    m_show = mode_sub.add_parser("show")
+    m_show.add_argument("--json", action="store_true")
+    m_set = mode_sub.add_parser("set")
+    m_set.add_argument("mode", choices=config_store.VALID_MODES)
+    m_set.add_argument("--primary-profile", default="")
+    m_set.add_argument("--json", action="store_true")
+
+    p_vprof = sub.add_parser("profile")
+    vprof_sub = p_vprof.add_subparsers(dest="subcmd")
+    vp_list = vprof_sub.add_parser("list")
+    vp_list.add_argument("--json", action="store_true")
+    vp_show = vprof_sub.add_parser("show")
+    vp_show.add_argument("name")
+    vp_show.add_argument("--json", action="store_true")
+    vp_set = vprof_sub.add_parser("set-targets")
+    vp_set.add_argument("name")
+    vp_set.add_argument("--targets-json", required=True)
+    vp_set.add_argument("--description", default="")
+    vp_set.add_argument("--json", action="store_true")
+    vp_tog = vprof_sub.add_parser("toggle-target")
+    vp_tog.add_argument("name")
+    vp_tog.add_argument("target_id")
+    vp_tog.add_argument("--enabled", required=True, choices=("true", "false"))
+    vp_tog.add_argument("--json", action="store_true")
+
+    p_prov = sub.add_parser("provider")
+    prov_sub = p_prov.add_subparsers(dest="subcmd")
+    pr_list = prov_sub.add_parser("list")
+    pr_list.add_argument("--pool", default="dsh_default")
+    pr_list.add_argument("--json", action="store_true")
+    pr_hlth = prov_sub.add_parser("health")
+    pr_hlth.add_argument("--json", action="store_true")
+    for act_name in ("enable", "disable"):
+        pr_tog = prov_sub.add_parser(act_name)
+        pr_tog.add_argument("name")
+        pr_tog.add_argument("--pool", default="dsh_default")
+        pr_tog.add_argument("--reason", default="")
+        pr_tog.add_argument("--json", action="store_true")
+    pr_ord = prov_sub.add_parser("set-order")
+    pr_ord.add_argument("order_csv")
+    pr_ord.add_argument("--pool", default="dsh_default")
+    pr_ord.add_argument("--json", action="store_true")
+    pr_conc = prov_sub.add_parser("set-concurrency")
+    pr_conc.add_argument("name")
+    pr_conc.add_argument("max_concurrency", type=int)
+    pr_conc.add_argument("--pool", default="dsh_default")
+    pr_conc.add_argument("--json", action="store_true")
+    pr_rst = prov_sub.add_parser("reset")
+    pr_rst.add_argument("--provider", default="")
+    pr_rst.add_argument("--json", action="store_true")
+
+    p_tr = sub.add_parser("task-route")
+    tr_sub = p_tr.add_subparsers(dest="subcmd")
+    tr_list = tr_sub.add_parser("list")
+    tr_list.add_argument("--repo", default="")
+    tr_list.add_argument("--json", action="store_true")
+    tr_set = tr_sub.add_parser("set")
+    tr_set.add_argument("task_id")
+    tr_set.add_argument("--repo", required=True)
+    tr_set.add_argument("--profile", default="")
+    tr_set.add_argument("--escalation", default="")
+    tr_set.add_argument("--enabled", default="", choices=("", "true", "false"))
+    tr_set.add_argument("--json", action="store_true")
+    for act_name in ("canary-add", "canary-remove", "reset-breaker"):
+        tr_c = tr_sub.add_parser(act_name)
+        tr_c.add_argument("task_id")
+        tr_c.add_argument("--repo", required=True)
+        tr_c.add_argument("--json", action="store_true")
+
+    p_repo = sub.add_parser("repo")
+    repo_sub = p_repo.add_subparsers(dest="subcmd")
+    rp_list = repo_sub.add_parser("list")
+    rp_list.add_argument("--json", action="store_true")
+    rp_reg = repo_sub.add_parser("register")
+    rp_reg.add_argument("path", nargs="?", default="")
+    rp_reg.add_argument("--slug", default="")
+    rp_reg.add_argument("--adapter", default="standard", choices=config_store.VALID_ADAPTERS)
+    rp_reg.add_argument("--state-rel", default="")
+    rp_reg.add_argument("--json", action="store_true")
+    rp_un = repo_sub.add_parser("unregister")
+    rp_un.add_argument("slug")
+    rp_un.add_argument("--json", action="store_true")
+
+    p_aud = sub.add_parser("audit")
+    aud_sub = p_aud.add_subparsers(dest="subcmd")
+    au_rep = aud_sub.add_parser("report")
+    au_rep.add_argument("--repo", default="")
+    au_rep.add_argument("--days", type=int, default=7)
+    au_rep.add_argument("--json", action="store_true")
+    au_runs = aud_sub.add_parser("runs")
+    au_runs.add_argument("--repo", default="")
+    au_runs.add_argument("--task-id", default="")
+    au_runs.add_argument("--limit", type=int, default=20)
+    au_runs.add_argument("--json", action="store_true")
+    au_sn = aud_sub.add_parser("snapshots")
+    au_sn.add_argument("--json", action="store_true")
+    au_rb = aud_sub.add_parser("rollback")
+    au_rb.add_argument("--snapshot-id", default="")
+    au_rb.add_argument("--json", action="store_true")
+
+    p_ui = sub.add_parser("ui")
+    p_ui.add_argument("--host", default="127.0.0.1")
+    p_ui.add_argument("--port", type=int, default=8787)
+    p_ui.add_argument("--no-browser", action="store_true")
+    p_ui.add_argument("--strict-port", action="store_true")
+    p_ui.add_argument("--token", default="")
+    p_ui.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(argv)
     cmd = args.cmd or "doctor"
     repo_root = Path(args.root).resolve() if args.root else Path.cwd().resolve()
     sdir = state_dir_for(repo_root, args.state_dir or None)
@@ -2858,6 +3395,22 @@ def main() -> int:
         if sys.stdout is not None:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if payload.get("ok", True) else 1
+
+    if cmd == "ui":
+        gdir_arg = (getattr(args, "global_dir", "") or "").strip() or None
+        web_console.serve_console(
+            gdir_arg,
+            host=args.host,
+            port=args.port,
+            strict_port=args.strict_port,
+            open_browser=not args.no_browser,
+            token=args.token,
+            as_json=args.json,
+        )
+        return 0
+
+    if cmd in {"mode", "profile", "provider", "task-route", "repo", "audit"}:
+        return _emit(_handle_v2_cli(args, repo_root))
 
     if cmd == "init":
         return _emit(init_workspace(repo_root=repo_root, state_dir=sdir, operator_tz=args.operator_tz, runner_order=[x.strip() for x in args.order.split(",") if x.strip()]))
@@ -2875,6 +3428,10 @@ def main() -> int:
                 desktop_probe_cmd=args.desktop_probe_cmd,
                 desktop_launch_cmd=args.desktop_launch_cmd,
                 desktop_wait_seconds=args.desktop_wait,
+                default_profile=args.default_profile,
+                escalation_profile=args.escalation_profile,
+                verify_cmd=args.verify_cmd,
+                exclusive_resource=args.exclusive_resource,
                 repo_root=repo_root,
                 state_dir=sdir,
             )
@@ -2977,9 +3534,11 @@ def main() -> int:
         return _emit(decommission_host(repo_root=repo_root, state_dir=sdir, backup_dest=args.backup_dest, platform=args.platform))
     if cmd == "tick":
         ref = parse_utc_iso(args.now_utc) if args.now_utc else None
-        return _emit(run_tick(repo_root=repo_root, state_dir=sdir, now_utc=ref, dry_run=args.dry_run, dispatch_async=args.async_mode))
+        gdir_arg = (getattr(args, "global_dir", "") or "").strip() or None
+        return _emit(run_tick(repo_root=repo_root, state_dir=sdir, now_utc=ref, dry_run=args.dry_run, dispatch_async=args.async_mode, global_dir=gdir_arg))
     if cmd == "run":
-        return _emit(execute_task(task_id=args.id, repo_root=repo_root, state_dir=sdir, slot_key=args.slot_key, force=args.force, dry_run=args.dry_run, runner_override=args.runner))
+        gdir_arg = (getattr(args, "global_dir", "") or "").strip() or None
+        return _emit(execute_task(task_id=args.id, repo_root=repo_root, state_dir=sdir, slot_key=args.slot_key, force=args.force, dry_run=args.dry_run, runner_override=args.runner, global_dir=gdir_arg))
     if cmd == "doctor":
         rep = build_doctor_report(repo_root=repo_root, state_dir=sdir)
         if getattr(args, "smoke_test", False):
