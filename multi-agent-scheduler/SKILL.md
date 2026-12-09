@@ -18,7 +18,7 @@ Keep scheduled and recurring tasks inside your repository, and let agents inspec
 1. **Three-layer configuration (`~/.agent-scheduler/global.json`, `schema_version: 3`)**:
    - **Global provider master settings (`provider_settings`)**: Keyed by `<agent>:<provider>` (for example `dsh:magpie`, `agy:native`, `claude:cc-switch`), controlling global `enabled` and per-provider `max_concurrency` locks. Any discovered `dsh` provider (including multi-model gateways) enters Catalog and `provider_settings` automatically without altering existing curated pools.
    - **Named N×M routing pools (`provider_pools`)**: Scoped per `agent` (for example `dsh_default`). Each pool is an ordered list of explicit `(provider, model, effort)` route steps (`id`, `priority`, `enabled`), so one provider can expose multiple distinct upstream models inside a pool or across separate pools.
-   - **Execution profiles (`profiles`)**: Ordered steps (`targets[]`) where each step uses either `route_mode: "direct"` (explicit `(agent, provider, model, effort)` tuple for any agent) or `route_mode: "pool"` (referencing a named pool; empty `effort` inherits each route's configured effort, while a non-empty profile `effort` overrides it with automatic legal-effort clamping).
+   - **Execution profiles (`profiles`)**: Keep defaults lean at 3 core profiles (`all-agy`, `deep-work`, `escalation-pro`) with ordered steps (`targets[]`) using `route_mode: "direct"` (explicit `(agent, provider, model, effort)`) or `route_mode: "pool"` (empty `effort` inherits pool effort; non-empty overrides and clamps to legal capabilities). Config merging only backfills missing system profiles (`all-agy`, `escalation-pro`) when `profiles` is non-empty so user-deleted custom profiles never resurrect; keep high-IQ/escalation profiles strictly on high-IQ runners (never silently downgrade to flash pools, defer cleanly on transient quota resets instead of blocking the queue).
    - **Repo & mode routing (`repos`, `mode`, `canary_tasks`, `task_routes`)**: Supports `single_primary` (default `all-agy`), `canary_split`, and `full_tiered_split`.
    - **CLI-only mutation invariant**: Agents MUST use `agent-scheduler` (alias `asched`) CLI commands instead of hand-editing `global.json` or `registry.json`. Every mutation creates an atomic rollback snapshot (`snapshots/`, up to `30`).
 2. **Dual-level SQLite health isolation (`provider-health.db`)**:
@@ -69,6 +69,8 @@ agent-scheduler audit prune --audit-days 60 --run-days 30 --dry-run --json
 agent-scheduler audit rollback --json
 agent-scheduler ui
 ```
+
+> **PS 5.1 & gateway truth notes**: PowerShell 5.1 strips inner double quotes when passing JSON flags like `--targets-json $var` to `agent-scheduler.exe`—use atomic subcommands (`add-target` / `remove-target`) or invoke via Python `subprocess.run`. Always query local gateway `/v1/models` (`reasoning_levels`) instead of hand-editing gateway-managed `cordis.patch.yml`.
 
 ## Repo Task Lifecycle (`scheduler_ctl.py`)
 
