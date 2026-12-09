@@ -38,7 +38,24 @@ for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
+
+_VALID_LEDGER_STATUSES = (
+    "ingested",
+    "reviewed_no_delta",
+    "deferred",
+    "skipped",
+    "rejected_rule",
+    "retired",
+)
+_SKILL_WARN_BYTES = 14_000
+_SKILL_HARD_BYTES = 24_000
+_SKILL_MAX_LINE_CHARS = 700
+_SKILL_HARD_LINE_CHARS = 1_200
+_NEG_BOUNDARY_RE = re.compile(
+    r"(?:do\s+not|don't|not\s+for|never\s+use|avoid\b|instead\s+of|不要|不适用|不用于|切勿|严禁|仅用于|而非|排除)",
+    re.IGNORECASE,
+)
 
 
 # Constructed dynamically so this file does not trip its own hygiene scanner.
@@ -193,7 +210,7 @@ def cmd_guide(args: argparse.Namespace) -> int:
             },
             {
                 "name": "triage-ledger",
-                "when": "Record/filter/prune already-seen, skipped, rejected_rule, or retired videos in .agents/.video-triage-ledger.json",
+                "when": "Record/filter/list/prune ingested, reviewed_no_delta, deferred, skipped, rejected_rule, or retired videos in .agents/.video-triage-ledger.json",
                 "example": "knowledge-guard triage-ledger --action filter --ids 7711320421387518955 BV1STumzxEfN",
             },
             {
@@ -213,8 +230,8 @@ def cmd_guide(args: argparse.Namespace) -> int:
             },
             {
                 "name": "check-skill",
-                "when": "After creating or editing any SKILL.md directory (optionally pass --repo-root to catch untracked repo skills)",
-                "example": "knowledge-guard check-skill --path .agents/skills --repo-root . --strict-tracking",
+                "when": "After creating or editing any SKILL.md directory (checks naming, size/wall-of-text bloat, orphan references, and with --repo-root verifies .gitignore tracking & live execution wiring)",
+                "example": "knowledge-guard check-skill --path .agents/skills --repo-root . --strict-tracking --strict-wiring --strict-quality",
             },
             {
                 "name": "check-anchors",
@@ -712,18 +729,26 @@ def cmd_triage_ledger(args: argparse.Namespace) -> int:
     if args.action == "record":
         if not args.source_id or not args.status:
             return _emit(
-                {"ok": False, "error": "--source-id and --status are required for record", "remedies": ["Pass --source-id <id> --status ingested|skipped|rejected_rule|retired"]},
+                {
+                    "ok": False,
+                    "error": "--source-id and --status are required for record",
+                    "remedies": [f"Pass --source-id <id> --status {'|'.join(_VALID_LEDGER_STATUSES)}"],
+                },
                 ["[ERROR] record requires --source-id and --status"],
                 args.json,
                 2,
             )
         key = args.source_id.strip()
-        entries[key] = {
+        entry_obj: dict[str, Any] = {
             "status": args.status,
             "title": (args.title or "").strip(),
             "reason": (args.reason or "").strip(),
             "updated_at": today_val.isoformat(),
         }
+        topic_val = (getattr(args, "topic", "") or "").strip()
+        if topic_val:
+            entry_obj["topic"] = topic_val
+        entries[key] = entry_obj
         if not args.dry_run:
             ledger_path.parent.mkdir(parents=True, exist_ok=True)
             ledger_path.write_text(
@@ -738,40 +763,67 @@ def cmd_triage_ledger(args: argparse.Namespace) -> int:
         for k in entries:
             for tok in _extract_source_tokens(k):
                 token_index.setdefault(tok, k)
+        include_deferred = bool(getattr(args, "include_deferred", False))
         unseen: list[str] = []
         already_seen: list[dict[str, Any]] = []
+        deferred_ids: list[str] = []
         for raw_id in args.ids or []:
             matched_key = next((token_index[tok] for tok in _extract_source_tokens(raw_id) if tok in token_index), None)
             if matched_key:
                 ent = entries[matched_key]
+                ent_status = str(ent.get("status") or "")
+                if ent_status == "deferred":
+                    deferred_ids.append(raw_id)
+                    if include_deferred:
+                        unseen.append(raw_id)
+                        continue
                 already_seen.append({
                     "id": raw_id,
                     "matched_key": matched_key,
-                    "status": ent.get("status"),
+                    "status": ent_status,
+                    "topic": ent.get("topic", ""),
                     "title": ent.get("title", ""),
                     "reason": ent.get("reason", ""),
                     "updated_at": ent.get("updated_at", ""),
                 })
             else:
                 unseen.append(raw_id)
-        payload = {"ok": True, "action": "filter", "unseen": unseen, "already_seen": already_seen, "ledger": str(ledger_path)}
-        lines = [f"[triage-ledger] unseen={len(unseen)} | already_seen={len(already_seen)}"]
+        payload = {
+            "ok": True,
+            "action": "filter",
+            "unseen": unseen,
+            "already_seen": already_seen,
+            "deferred_ids": deferred_ids,
+            "include_deferred": include_deferred,
+            "ledger": str(ledger_path),
+        }
+        lines = [f"[triage-ledger] unseen={len(unseen)} | already_seen={len(already_seen)} | deferred={len(deferred_ids)}"]
         for hit in already_seen:
-            lines.append(f"  - SKIP {hit['id']} ({hit['status']} @ {hit['updated_at']}): {hit['reason'] or hit['title']}")
+            tag = "DEFERRED" if hit["status"] == "deferred" else ("REVIEWED" if hit["status"] == "reviewed_no_delta" else "SKIP")
+            lines.append(f"  - {tag} {hit['id']} ({hit['status']} @ {hit['updated_at']}): {hit['reason'] or hit['title']}")
         return _emit(payload, lines, args.json, 0)
 
     if args.action == "list":
-        rows = [
-            {"source_id": k, **v}
-            for k, v in entries.items()
-            if not args.status or v.get("status") == args.status
-        ]
+        q_val = (getattr(args, "query", "") or "").strip().lower()
+        topic_filter = (getattr(args, "topic", "") or "").strip().lower()
+        rows = []
+        for k, v in entries.items():
+            if args.status and v.get("status") != args.status:
+                continue
+            if topic_filter and topic_filter not in str(v.get("topic") or "").lower():
+                continue
+            if q_val:
+                hay = " ".join([k, str(v.get("title") or ""), str(v.get("reason") or ""), str(v.get("topic") or "")]).lower()
+                if q_val not in hay:
+                    continue
+            rows.append({"source_id": k, **v})
         rows.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
         shown = rows[: max(1, args.limit)]
         payload = {"ok": True, "action": "list", "total": len(rows), "items": shown, "ledger": str(ledger_path)}
         lines = [f"[triage-ledger] total={len(rows)} | shown={len(shown)}"]
         for row in shown:
-            lines.append(f"  - {row['source_id']} [{row.get('status')} @ {row.get('updated_at')}]: {row.get('title') or row.get('reason')}")
+            t_tag = f" #{row['topic']}" if row.get("topic") else ""
+            lines.append(f"  - {row['source_id']} [{row.get('status')} @ {row.get('updated_at')}]{t_tag}: {row.get('title') or row.get('reason')}")
         return _emit(payload, lines, args.json, 0)
 
     # prune: remove old 'skipped' items older than --older-than-days
@@ -1268,16 +1320,58 @@ _ALLOWED_SKILL_FM_KEYS = frozenset({"name", "description", "license", "allowed-t
 _SAFE_DESC_OPS_RE = re.compile(r"(?:->|<-|>=|<=)")
 
 
-def _audit_single_skill(skill_dir: Path) -> dict[str, Any]:
+def _measure_body_line_lengths(content: str) -> tuple[int, list[tuple[int, int]]]:
+    """Measure non-code, non-table body line lengths to detect compressed wall-of-text bloat."""
+    in_frontmatter = False
+    in_fence = False
+    max_chars = 0
+    wall_lines: list[tuple[int, int]] = []
+    lines = content.splitlines()
+    for idx, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if idx == 1 and stripped == "---":
+            in_frontmatter = True
+            continue
+        if in_frontmatter:
+            if stripped == "---":
+                in_frontmatter = False
+            continue
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped or stripped.startswith("|"):
+            continue
+        ln_len = len(line)
+        if ln_len > max_chars:
+            max_chars = ln_len
+        if ln_len > _SKILL_MAX_LINE_CHARS:
+            wall_lines.append((idx, ln_len))
+    return max_chars, wall_lines
+
+
+def _audit_single_skill(skill_dir: Path, *, strict_quality: bool = False) -> dict[str, Any]:
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
     skill_md = skill_dir / "SKILL.md"
     if not skill_md.is_file():
         errors.append({"code": "MISSING_SKILL_MD", "detail": f"Missing SKILL.md in {skill_dir}"})
-        return {"name": skill_dir.name, "path": str(skill_dir), "lines": 0, "has_openai_yaml": False, "errors": errors, "warnings": warnings}
+        return {
+            "name": skill_dir.name,
+            "path": str(skill_dir),
+            "lines": 0,
+            "bytes": 0,
+            "max_line_chars": 0,
+            "references_count": 0,
+            "orphan_references": [],
+            "has_openai_yaml": False,
+            "errors": errors,
+            "warnings": warnings,
+        }
 
     content = _read_utf8(skill_md)
     line_count = len(content.splitlines())
+    bytes_size = len(content.encode("utf-8"))
+    max_line_chars, wall_lines = _measure_body_line_lengths(content)
     fm = _parse_frontmatter(content)
     fm_name = fm.get("name", "")
     fm_desc = fm.get("description", "")
@@ -1305,6 +1399,11 @@ def _audit_single_skill(skill_dir: Path) -> dict[str, Any]:
     desc_no_ops = _SAFE_DESC_OPS_RE.sub("", fm_desc)
     if "<" in desc_no_ops or ">" in desc_no_ops:
         errors.append({"code": "SKILL_DESC_ANGLE_BRACKETS", "detail": "Frontmatter `description` cannot contain raw angle brackets or XML tags (< or >; operators >=, <=, ->, <- are allowed)."})
+    if strict_quality and 20 <= len(fm_desc) <= 1024 and not _NEG_BOUNDARY_RE.search(fm_desc):
+        warnings.append({
+            "code": "MISSING_NEGATIVE_BOUNDARY",
+            "detail": "Frontmatter `description` lacks a negative trigger boundary (e.g. 'Do NOT use for ...' / '不适用于...'), increasing sibling skill misfires.",
+        })
 
     if len(fm_compat) > 500:
         errors.append({"code": "SKILL_COMPAT_TOO_LONG", "detail": f"Frontmatter `compatibility` is {len(fm_compat)} chars (hard limit 500)."})
@@ -1314,13 +1413,58 @@ def _audit_single_skill(skill_dir: Path) -> dict[str, Any]:
     elif line_count > 200:
         warnings.append({"code": "SKILL_LONG_WARN", "detail": f"SKILL.md is {line_count} lines (recommended <= 200)."})
 
+    if bytes_size > _SKILL_HARD_BYTES:
+        bucket = errors if strict_quality else warnings
+        bucket.append({
+            "code": "SKILL_BYTE_BLOAT_HIGH",
+            "detail": f"SKILL.md is {bytes_size} bytes (> {_SKILL_HARD_BYTES} hard budget); split scenario playbooks into references/ and route on demand.",
+        })
+    elif bytes_size > _SKILL_WARN_BYTES:
+        warnings.append({
+            "code": "SKILL_BYTE_BLOAT",
+            "detail": f"SKILL.md is {bytes_size} bytes (> {_SKILL_WARN_BYTES} recommended); move detailed tactics into references/ to avoid context rot.",
+        })
+
+    if wall_lines:
+        worst_ln, worst_len = max(wall_lines, key=lambda x: x[1])
+        bucket = errors if (strict_quality and worst_len > _SKILL_HARD_LINE_CHARS) else warnings
+        bucket.append({
+            "code": "WALL_OF_TEXT_LINE",
+            "detail": (
+                f"SKILL.md has {len(wall_lines)} ultra-long body line(s) > {_SKILL_MAX_LINE_CHARS} chars "
+                f"(max {worst_len} chars at L{worst_ln}); split dense paragraphs into references/ instead of compressing lines."
+            ),
+        })
+
+    linked_rel_paths: set[str] = set()
     for m in _MD_LINK_RE.finditer(content):
         raw_target = m.group(1)
         if raw_target.startswith(("http://", "https://", "mailto:", "file://", "#")):
             continue
         rel_path = raw_target.split("#", 1)[0]
-        if rel_path and not (skill_dir / rel_path).exists():
-            errors.append({"code": "BROKEN_REL_LINK", "detail": f"Relative link target missing: `{raw_target}`"})
+        if rel_path.startswith("./"):
+            rel_path = rel_path[2:]
+        if rel_path:
+            linked_rel_paths.add(rel_path.replace("\\", "/"))
+            if not (skill_dir / rel_path).exists():
+                errors.append({"code": "BROKEN_REL_LINK", "detail": f"Relative link target missing: `{raw_target}`"})
+
+    refs_dir = skill_dir / "references"
+    ref_files: list[str] = []
+    orphan_refs: list[str] = []
+    if refs_dir.is_dir():
+        for rf in sorted(refs_dir.rglob("*.md")):
+            if not rf.is_file():
+                continue
+            rel_ref = str(rf.relative_to(skill_dir)).replace("\\", "/")
+            ref_files.append(rel_ref)
+            if rel_ref not in linked_rel_paths and rel_ref not in content:
+                orphan_refs.append(rel_ref)
+                bucket = errors if strict_quality else warnings
+                bucket.append({
+                    "code": "ORPHAN_REFERENCE",
+                    "detail": f"Reference `{rel_ref}` is never linked or routed from SKILL.md (agents will not know when to load it).",
+                })
 
     for f in skill_dir.rglob("*"):
         if not f.is_file() or f.suffix.lower() not in {".md", ".yaml", ".yml", ".json", ".py", ".sh", ".ps1"}:
@@ -1337,10 +1481,104 @@ def _audit_single_skill(skill_dir: Path) -> dict[str, Any]:
         "name": fm_name or skill_dir.name,
         "path": str(skill_dir),
         "lines": line_count,
+        "bytes": bytes_size,
+        "max_line_chars": max_line_chars,
+        "references_count": len(ref_files),
+        "orphan_references": orphan_refs,
         "has_openai_yaml": has_openai,
         "errors": errors,
         "warnings": warnings,
     }
+
+
+def _check_repo_skill_wiring(
+    repo_root: Path,
+    project_skills: list[str],
+    *,
+    strict_wiring: bool = False,
+) -> tuple[list[dict[str, str]], list[dict[str, str]], dict[str, Any]]:
+    """Verify project-owned skills are actually wired into entry routers or active runtime prompts/workflows."""
+    errors: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+    if not project_skills:
+        return errors, warnings, {"project_skills": [], "wired": [], "unwired": [], "details": {}}
+
+    entry_files: list[Path] = []
+    for top in ("AGENTS.md", "CLAUDE.md", "README.md"):
+        tp = repo_root / top
+        if tp.is_file():
+            entry_files.append(tp)
+    for wf_dir in ("工作流", "workflows", "docs"):
+        wd = repo_root / wf_dir
+        if wd.is_dir():
+            entry_files.extend(sorted(p for p in wd.rglob("*.md") if p.is_file()))
+
+    runtime_files: list[Path] = []
+    for rt_glob_dir in (
+        repo_root / "scripts" / "automations" / "prompts",
+        repo_root / ".claude" / "commands",
+        repo_root / ".agents" / "commands",
+    ):
+        if rt_glob_dir.is_dir():
+            runtime_files.extend(sorted(p for p in rt_glob_dir.rglob("*") if p.is_file() and p.suffix.lower() in {".md", ".txt", ".json"}))
+    for reg_file in (
+        repo_root / "scripts" / "automations" / "registry.json",
+        repo_root / ".agent-scheduler" / "registry.json",
+    ):
+        if reg_file.is_file():
+            runtime_files.append(reg_file)
+
+    other_skill_files: list[tuple[str, Path]] = []
+    skills_root = repo_root / ".agents" / "skills"
+    if skills_root.is_dir():
+        for sd in sorted(skills_root.iterdir()):
+            sm = sd / "SKILL.md"
+            if sd.is_dir() and sm.is_file():
+                other_skill_files.append((sd.name, sm))
+
+    entry_texts = [(str(p.relative_to(repo_root)).replace("\\", "/"), _read_utf8(p)) for p in entry_files]
+    runtime_texts = [(str(p.relative_to(repo_root)).replace("\\", "/"), _read_utf8(p)) for p in runtime_files]
+    skill_texts = [(sname, str(p.relative_to(repo_root)).replace("\\", "/"), _read_utf8(p)) for sname, p in other_skill_files]
+
+    details: dict[str, dict[str, Any]] = {}
+    wired: list[str] = []
+    unwired: list[str] = []
+    for sname in sorted(set(project_skills)):
+        e_hits = [rel for rel, txt in entry_texts if sname in txt]
+        r_hits = [rel for rel, txt in runtime_texts if sname in txt]
+        s_hits = [rel for other, rel, txt in skill_texts if other != sname and sname in txt]
+        total = len(e_hits) + len(r_hits) + len(s_hits)
+        details[sname] = {
+            "entry_refs": e_hits,
+            "runtime_refs": r_hits,
+            "cross_skill_refs": s_hits,
+            "total_refs": total,
+        }
+        if total == 0:
+            unwired.append(sname)
+            bucket = errors if strict_wiring else warnings
+            bucket.append({
+                "code": "UNWIRED_PROJECT_SKILL",
+                "detail": (
+                    f"Project skill `{sname}` has 0 references across AGENTS.md/CLAUDE.md/workflows/prompts/sibling skills; "
+                    f"wire a clear trigger route so agents actually load it in live work."
+                ),
+            })
+        else:
+            wired.append(sname)
+            if not e_hits:
+                warnings.append({
+                    "code": "SKILL_MISSING_ENTRY_ROUTE",
+                    "detail": f"Project skill `{sname}` is referenced in runtime/sibling files but missing from top-level entry docs (AGENTS.md / README.md / workflows).",
+                })
+
+    stats = {
+        "project_skills": sorted(set(project_skills)),
+        "wired": wired,
+        "unwired": unwired,
+        "details": details,
+    }
+    return errors, warnings, stats
 
 
 _KNOWN_TOOLKIT_SKILLS = frozenset({
@@ -1446,10 +1684,15 @@ def cmd_check_skill(args: argparse.Namespace) -> int:
         children = [d for d in sorted(target.iterdir()) if d.is_dir() and (d / "SKILL.md").is_file()]
         skill_dirs = children if children else [target]
 
-    reports = [_audit_single_skill(sd) for sd in skill_dirs]
+    strict_quality = bool(getattr(args, "strict_quality", False))
+    strict_wiring = bool(getattr(args, "strict_wiring", False))
+    reports = [_audit_single_skill(sd, strict_quality=strict_quality) for sd in skill_dirs]
     tracking_info: dict[str, Any] | None = None
     tracking_errors: list[dict[str, str]] = []
     tracking_warnings: list[dict[str, str]] = []
+    wiring_info: dict[str, Any] | None = None
+    wiring_errors: list[dict[str, str]] = []
+    wiring_warnings: list[dict[str, str]] = []
     if args.repo_root:
         rr = Path(args.repo_root).resolve()
         if not rr.is_dir():
@@ -1462,17 +1705,29 @@ def cmd_check_skill(args: argparse.Namespace) -> int:
         tracking_errors, tracking_warnings, tracking_info = _check_repo_skill_tracking(
             rr, bool(args.strict_tracking)
         )
+        proj_candidates = [
+            s for s in (tracking_info.get("allowlisted", []) + tracking_info.get("untracked_project_skills", []))
+            if (rr / ".agents" / "skills" / s / "SKILL.md").is_file()
+        ]
+        wiring_errors, wiring_warnings, wiring_info = _check_repo_skill_wiring(
+            rr, proj_candidates, strict_wiring=strict_wiring
+        )
 
-    err_count = sum(len(r["errors"]) for r in reports) + len(tracking_errors)
-    warn_count = sum(len(r["warnings"]) for r in reports) + len(tracking_warnings)
+    err_count = sum(len(r["errors"]) for r in reports) + len(tracking_errors) + len(wiring_errors)
+    warn_count = sum(len(r["warnings"]) for r in reports) + len(tracking_warnings) + len(wiring_warnings)
     ok = err_count == 0
-    remedies = [e["detail"] for r in reports for e in r["errors"]] + [e["detail"] for e in tracking_errors]
+    remedies = (
+        [e["detail"] for r in reports for e in r["errors"]]
+        + [e["detail"] for e in tracking_errors]
+        + [e["detail"] for e in wiring_errors]
+    )
 
     lines = [f"[check-skill] skills={len(reports)} | ERROR={err_count} | WARN={warn_count}"]
     for r in reports:
         status = "OK" if not r["errors"] else "FAIL"
         openai_tag = " +openai.yaml" if r["has_openai_yaml"] else ""
-        lines.append(f"  - {r['name']} ({r['lines']} lines{openai_tag}) -> {status}")
+        kb_tag = f", {r['bytes'] / 1024:.1f}KB" if r.get("bytes") else ""
+        lines.append(f"  - {r['name']} ({r['lines']} lines{kb_tag}{openai_tag}) -> {status}")
         for e in r["errors"]:
             lines.append(f"    [ERROR] ({e['code']}) {e['detail']}")
         for w in r["warnings"]:
@@ -1485,6 +1740,14 @@ def cmd_check_skill(args: argparse.Namespace) -> int:
             lines.append(f"    [ERROR] ({e['code']}) {e['detail']}")
         for w in tracking_warnings:
             lines.append(f"    [WARN ] ({w['code']}) {w['detail']}")
+    if wiring_info is not None and wiring_info["project_skills"]:
+        lines.append(
+            f"  wiring: project_skills={len(wiring_info['project_skills'])} | wired={len(wiring_info['wired'])} | unwired={len(wiring_info['unwired'])}"
+        )
+        for e in wiring_errors:
+            lines.append(f"    [ERROR] ({e['code']}) {e['detail']}")
+        for w in wiring_warnings:
+            lines.append(f"    [WARN ] ({w['code']}) {w['detail']}")
 
     return _emit(
         {
@@ -1493,6 +1756,9 @@ def cmd_check_skill(args: argparse.Namespace) -> int:
             "tracking": tracking_info,
             "tracking_errors": tracking_errors,
             "tracking_warnings": tracking_warnings,
+            "wiring": wiring_info,
+            "wiring_errors": wiring_errors,
+            "wiring_warnings": wiring_warnings,
             "error_count": err_count,
             "warning_count": warn_count,
             "remedies": remedies,
@@ -2344,14 +2610,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tr = sub.add_parser(
         "triage-ledger",
-        help="Record, filter, list, or prune already-seen/skipped/rejected_rule sources in .agents/.video-triage-ledger.json",
+        help="Record, filter, list, or prune ingested/reviewed_no_delta/deferred/skipped/rejected_rule/retired sources in .agents/.video-triage-ledger.json",
     )
     p_tr.add_argument("--root", default=".", help="Repository root (default: .)")
     p_tr.add_argument("--action", required=True, choices=["record", "filter", "list", "prune"], help="Ledger action")
     p_tr.add_argument("--source-id", help="Video ID, Bilibili BV, or URL (required for record)")
-    p_tr.add_argument("--status", choices=["ingested", "skipped", "rejected_rule", "retired"], help="Entry status")
+    p_tr.add_argument("--status", choices=list(_VALID_LEDGER_STATUSES), help="Entry status")
     p_tr.add_argument("--title", default="", help="Optional video/source title")
-    p_tr.add_argument("--reason", default="", help="Short reason for skip, rejection, or retirement")
+    p_tr.add_argument("--topic", default="", help="Optional topic tag for cross-creator grouping/lookup (e.g. quoting, fraud, moq)")
+    p_tr.add_argument("--reason", default="", help="Short reason for skip, defer, fast-scan no-delta, rejection, or retirement")
+    p_tr.add_argument("--query", default="", help="Substring filter for list action (matches id/title/reason/topic)")
+    p_tr.add_argument("--include-deferred", action="store_true", help="In filter action, return deferred IDs inside unseen so they can be reconsidered")
     p_tr.add_argument("--ids", nargs="*", help="Candidate IDs or URLs to filter against the ledger")
     p_tr.add_argument("--older-than-days", type=int, default=365, help="Prune 'skipped' records older than N days")
     p_tr.add_argument("--limit", type=int, default=20, help="Max entries to show in list (default: 20)")
@@ -2401,10 +2670,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_fb.add_argument("--json", action="store_true", help="Emit JSON output")
     p_fb.set_defaults(func=cmd_check_feedback)
 
-    p_sk = sub.add_parser("check-skill", help="Audit SKILL.md compliance (naming, links, size, hygiene, .gitignore tracking)")
+    p_sk = sub.add_parser("check-skill", help="Audit SKILL.md compliance (naming, links, size/wall-of-text bloat, orphan references, hygiene, .gitignore tracking, live wiring)")
     p_sk.add_argument("--path", required=True, help="Skill directory (or folder of skills)")
-    p_sk.add_argument("--repo-root", help="Optional repo root to check .gitignore allowlist coverage for .agents/skills/")
+    p_sk.add_argument("--repo-root", help="Optional repo root to check .gitignore allowlist coverage and live wiring for project skills")
     p_sk.add_argument("--strict-tracking", action="store_true", help="Treat untracked project skills in .agents/skills/ as ERROR instead of WARN")
+    p_sk.add_argument("--strict-quality", action="store_true", help="Enforce strict byte/line bloat, orphan reference, and negative-boundary checks")
+    p_sk.add_argument("--strict-wiring", action="store_true", help="Treat project skills with 0 references across repo entry/runtime routes as ERROR")
     p_sk.add_argument("--json", action="store_true", help="Emit JSON output")
     p_sk.set_defaults(func=cmd_check_skill)
 

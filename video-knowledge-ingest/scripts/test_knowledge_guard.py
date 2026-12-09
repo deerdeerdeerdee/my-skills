@@ -979,6 +979,129 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn(kg.__version__, buf.getvalue())
 
+    def test_triage_ledger_deferred_and_reviewed_no_delta(self) -> None:
+        repo = self.tmp / "ledger_v2_repo"
+        repo.mkdir()
+        rc1, _ = self._run_json([
+            "triage-ledger", "--root", str(repo), "--action", "record",
+            "--source-id", "7673160345192457637", "--status", "deferred",
+            "--topic", "soho-entity", "--title", "8000本金做外贸", "--reason", "暂缓：后续与天天/文静横向对比",
+            "--today", "2026-12-09",
+        ])
+        self.assertEqual(rc1, 0)
+        rc2, _ = self._run_json([
+            "triage-ledger", "--root", str(repo), "--action", "record",
+            "--source-id", "7660900258867651173", "--status", "reviewed_no_delta",
+            "--topic", "selection", "--title", "第3期选品", "--reason", "已快读转写，无新视角",
+            "--today", "2026-12-09",
+        ])
+        self.assertEqual(rc2, 0)
+
+        # Default filter keeps deferred out of unseen but exposes deferred_ids
+        rc_f1, d_f1 = self._run_json([
+            "triage-ledger", "--root", str(repo), "--action", "filter",
+            "--ids", "7673160345192457637", "7660900258867651173", "7999999999999999999",
+        ])
+        self.assertEqual(rc_f1, 0)
+        self.assertEqual(d_f1["unseen"], ["7999999999999999999"])
+        self.assertEqual(d_f1["deferred_ids"], ["7673160345192457637"])
+
+        # --include-deferred surfaces deferred entries back into unseen
+        rc_f2, d_f2 = self._run_json([
+            "triage-ledger", "--root", str(repo), "--action", "filter", "--include-deferred",
+            "--ids", "7673160345192457637", "7660900258867651173",
+        ])
+        self.assertEqual(rc_f2, 0)
+        self.assertEqual(d_f2["unseen"], ["7673160345192457637"])
+
+        # list supports --topic and --query
+        rc_l, d_l = self._run_json([
+            "triage-ledger", "--root", str(repo), "--action", "list",
+            "--status", "deferred", "--topic", "soho", "--query", "8000",
+        ])
+        self.assertEqual(rc_l, 0)
+        self.assertEqual(d_l["total"], 1)
+        self.assertEqual(d_l["items"][0]["topic"], "soho-entity")
+
+        # strict-coverage does NOT force reviewed_no_delta or deferred to have L2 files
+        study_dir = repo / "视频学习"
+        study_dir.mkdir()
+        (study_dir / "README.md").write_text("# 索引\n", encoding="utf-8")
+        rc_an, d_an = self._run_json([
+            "check-anchors", "--path", str(study_dir),
+            "--ledger", str(repo / ".agents" / ".video-triage-ledger.json"),
+            "--strict-coverage",
+        ])
+        self.assertEqual(rc_an, 0)
+        self.assertEqual(len(d_an["errors"]), 0)
+
+    def test_check_skill_quality_bloat_orphan_and_wiring(self) -> None:
+        repo = self.tmp / "skill_quality_repo"
+        skills_dir = repo / ".agents" / "skills"
+        bloat_dir = skills_dir / "bloated-ops"
+        (bloat_dir / "references").mkdir(parents=True)
+        (bloat_dir / "references" / "used.md").write_text("# Used\n", encoding="utf-8")
+        (bloat_dir / "references" / "orphan.md").write_text("# Orphan\n", encoding="utf-8")
+        long_line = "Rule detail " * 120  # >1200 chars
+        filler = ("Short line filler for byte bloat.\n" * 700)
+        (bloat_dir / "SKILL.md").write_text(
+            "---\nname: bloated-ops\ndescription: Handles quoting and order execution across markets.\n---\n\n"
+            f"See [used](references/used.md).\n{long_line}\n{filler}",
+            encoding="utf-8",
+        )
+        # Note: Keep lines <= 300 so we isolate byte bloat + wall line + orphan ref
+        short_filler = "\n".join(f"- item {i}: " + ("a" * 240) for i in range(110))
+        (bloat_dir / "SKILL.md").write_text(
+            "---\nname: bloated-ops\ndescription: Handles quoting and order execution across markets.\n---\n\n"
+            f"See [used](references/used.md).\n{long_line}\n{short_filler}\n",
+            encoding="utf-8",
+        )
+        (repo / ".gitignore").write_text(
+            ".agents/*\n!.agents/skills/\n.agents/skills/*\n!.agents/skills/bloated-ops/\n",
+            encoding="utf-8",
+        )
+        (repo / "AGENTS.md").write_text("# Repo Guide\nNo skill routed here yet.\n", encoding="utf-8")
+
+        # Default mode warns on bloat, wall line, orphan reference, and unwired skill
+        rc_w, d_w = self._run_json(["check-skill", "--path", str(skills_dir), "--repo-root", str(repo)])
+        self.assertEqual(rc_w, 0)
+        skill_warns = {w["code"] for w in d_w["skills"][0]["warnings"]}
+        self.assertIn("SKILL_BYTE_BLOAT_HIGH", skill_warns)
+        self.assertIn("WALL_OF_TEXT_LINE", skill_warns)
+        self.assertIn("ORPHAN_REFERENCE", skill_warns)
+        self.assertEqual({w["code"] for w in d_w["wiring_warnings"]}, {"UNWIRED_PROJECT_SKILL"})
+
+        # Strict quality + strict wiring turn them into hard errors
+        rc_s, d_s = self._run_json([
+            "check-skill", "--path", str(skills_dir), "--repo-root", str(repo),
+            "--strict-quality", "--strict-wiring",
+        ])
+        self.assertEqual(rc_s, 1)
+        skill_errs = {e["code"] for e in d_s["skills"][0]["errors"]}
+        skill_swarns = {w["code"] for w in d_s["skills"][0]["warnings"]}
+        self.assertTrue({"SKILL_BYTE_BLOAT_HIGH", "WALL_OF_TEXT_LINE", "ORPHAN_REFERENCE"}.issubset(skill_errs))
+        self.assertIn("MISSING_NEGATIVE_BOUNDARY", skill_swarns)
+        self.assertEqual({e["code"] for e in d_s["wiring_errors"]}, {"UNWIRED_PROJECT_SKILL"})
+
+        # Fix quality + wire into AGENTS.md and prompt -> passes strictly with 0 errors and 0 warnings
+        (bloat_dir / "SKILL.md").write_text(
+            "---\nname: bloated-ops\n"
+            "description: Handles formal quoting. Do NOT use for cold outreach.\n---\n\n"
+            "See [used](references/used.md), [orphan](./references/orphan.md), and [guide](../../../AGENTS.md).\n",
+            encoding="utf-8",
+        )
+        (repo / "AGENTS.md").write_text("# Repo Guide\nUse `bloated-ops` for quotes.\n", encoding="utf-8")
+        (repo / "scripts" / "automations" / "prompts").mkdir(parents=True)
+        (repo / "scripts" / "automations" / "prompts" / "quote.md").write_text("Load `bloated-ops`.\n", encoding="utf-8")
+        rc_ok, d_ok = self._run_json([
+            "check-skill", "--path", str(skills_dir), "--repo-root", str(repo),
+            "--strict-tracking", "--strict-quality", "--strict-wiring",
+        ])
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(d_ok["error_count"], 0)
+        self.assertEqual(d_ok["warning_count"], 0)
+        self.assertEqual(d_ok["wiring"]["wired"], ["bloated-ops"])
+
 
 if __name__ == "__main__":
     unittest.main()
