@@ -21,7 +21,7 @@ Single source of truth for personal reusable AI agent capabilities across **Anti
 
 | Component | Kind | Description |
 |---|---|---|
-| [agent-web-gateway](./agent-web-gateway) | **MCP + CLI + Skill** | Cross-agent global `web-gateway` CLI and 4-tool stdio MCP server (`web_search` / `web_fetch` / `web_maps_search` / `web_quota_status`), zero-cost-first multi-provider routing, SQLite caching, budget circuit breaking, TUN/proxy diagnostics, and 4-host `install-mcp` (`agy`/`claude`/`codex`/`dsh`) |
+| [agent-web-gateway](./agent-web-gateway) | **MCP + CLI + Skill** | Cross-agent global `web-gateway` CLI and 5-tool stdio MCP server (`web_search` / `web_fetch` incl. `branding` / `web_map` / `web_maps_search` / `web_quota_status`), zero-cost-first multi-provider routing, SQLite caching, budget circuit breaking, TUN/proxy diagnostics, and 4-host `install-mcp` (`agy`/`claude`/`codex`/`dsh`) |
 | [multi-agent-scheduler](./multi-agent-scheduler) | **CLI + Web UI + Skill** | Repo-hosted deterministic scheduler (`UTC` + `CRON_TZ` DST) with async ticks, per-runner model/effort profiles (`agy`/`dsh`/`codex`/`claude`), dynamic `dsh` provider discovery, SQLite slot locks, clean retirement, and local Web console (`asched ui`) |
 | [video-knowledge-ingest](./video-knowledge-ingest) | **CLI + Skill** | Repo-aware video & primary-text learning pipeline with `knowledge-guard` (`kguard`) deterministic gates (`check-anchors`, `check-skill`, `check-handoff`, `setup-repo`) |
 | [deep-research](./deep-research) | Skill | Channel-agnostic, multi-perspective DeepResearch workflow with compressed worker synthesis, adaptive contradiction follow-up, and strict citation auditing |
@@ -47,7 +47,7 @@ uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirecto
 ```
 
 After installation:
-- **`web-gateway` (`wgate`)** — unified search/fetch gateway & 4-tool stdio MCP server across Antigravity, Claude Code, Codex, and DeepSeek Harness (`desktop` / `web` / `headless`):
+- **`web-gateway` (`wgate`)** — unified search/fetch/site-map/branding gateway & 5-tool stdio MCP server across Antigravity, Claude Code, Codex, and DeepSeek Harness (`desktop` / `web` / `headless`):
   ```bash
   web-gateway init --with-searxng
   web-gateway install-mcp --all --dry-run
@@ -68,10 +68,9 @@ The bundled PEP 723 script paths (`uv run video-knowledge-ingest/scripts/knowled
 
 ### 2. Recommended Cross-Agent MCP Baseline
 
-For consistent behavior across Antigravity, Codex, Claude Code, and DeepSeek Harness without tool conflicts or `npx` wrapper chains:
-- **`web-gateway`** (stdio): Sole default web search & fetch gateway (routes Python L1 / Jina / optional SearXNG / Tavily / Exa / Bright Data / DeepSeek / Firecrawl scrape with shared cache and budget caps). Do **not** mount duplicate standalone `exa`, `tavily`, or `brightdata` MCPs alongside it.
+For consistent behavior across Antigravity, Codex, Claude Code, and DeepSeek Harness without tool conflicts, schema bloat, or `npx` wrapper chains:
+- **`web-gateway`** (stdio, 5 tools / ~2.2 KB schema): Sole default web search, fetch, branding extraction, and site-map gateway (routes Python L1 / Jina / optional SearXNG / Tavily / Exa / Bright Data / DeepSeek / Firecrawl `scrape`+`map`+`branding` with shared cache and budget caps). Do **not** mount duplicate standalone `exa`, `tavily`, `brightdata`, or `firecrawl-mcp` servers alongside it.
 - **`cua-driver`** (stdio): Native Windows/macOS desktop GUI automation (`cua-driver update --apply` to upgrade).
-- **`firecrawl-mcp`** *(optional L4 fallback)*: Only if you need Firecrawl-exclusive `map` / `crawl` / `branding`; install globally (`npm install -g firecrawl-mcp`) and invoke directly via `node <global>/firecrawl-mcp/dist/index.js` instead of `npx -y`.
 - Keep host-specific built-ins untouched (e.g., Codex's `node_repl`).
 
 ### 3. Install Skill Instructions

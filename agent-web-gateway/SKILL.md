@@ -2,20 +2,20 @@
 name: agent-web-gateway
 description: >-
   Set up, operate, diagnose, or migrate the unified local web-gateway CLI and
-  4-tool stdio MCP server across projects, machines, and agent hosts (Antigravity,
+  5-tool stdio MCP server across projects, machines, and agent hosts (Antigravity,
   Claude Code, Codex, DeepSeek Harness) for zero-cost-first multi-provider web
-  search, HTML-to-Markdown fetching, proxy/TUN IPv4 handling, SQLite caching,
-  and budget circuit breaking. Use when installing or upgrading web-gateway,
-  mounting MCP configs across hosts, checking monthly search quotas/breakers,
-  troubleshooting proxy/Fake-IP fetch failures, or spinning up optional local
-  SearXNG. Do NOT use for full multi-perspective research synthesis reports (use
-  deep-research), logged-in interactive browser workflows (use ego-browser or
-  agent-browser), video transcription/OCR (use video2agent-cli), or scheduled
-  background cron jobs (use multi-agent-scheduler).
+  search, HTML-to-Markdown/branding fetching, site-map discovery, proxy/TUN IPv4
+  handling, SQLite caching, and budget circuit breaking. Use when installing or
+  upgrading web-gateway, mounting MCP configs across hosts, checking monthly
+  search quotas/breakers, troubleshooting proxy/Fake-IP fetch failures, or
+  spinning up optional local SearXNG. Do NOT use for full multi-perspective
+  research synthesis reports (use deep-research), logged-in interactive browser
+  workflows (use ego-browser or agent-browser), video transcription/OCR (use
+  video2agent-cli), or scheduled background cron jobs (use multi-agent-scheduler).
 license: Apache-2.0
 ---
 
-# Agent Web Gateway (Global CLI + 4-Tool MCP)
+# Agent Web Gateway (Global CLI + 5-Tool MCP)
 
 Provide one machine-wide search, HTML-to-Markdown fetch, SQLite cache, and budget guardrail gateway (`~/.web-gateway/`) shared cleanly across all repositories and agent hosts without leaking business keys into Git.
 
@@ -41,9 +41,9 @@ Provide one machine-wide search, HTML-to-Markdown fetch, SQLite cache, and budge
 
 ## 2. Tool Routing & Budget Guardrails
 
-Prefer `web-gateway` (`web_search`, `web_fetch`, `web_maps_search`, `web_quota_status`) over direct metered scrapers in every workflow:
-- **Zero-cost & recurring tiers first**: Search routes `searxng` (300ms probe on `127.0.0.1:8888`, skipped if offline) -> `exa` -> `tavily` -> `deepseek`; Fetch routes `python_l1` -> `jina_l2` -> `brightdata_fetch` -> `deepseek_fetch` -> `firecrawl_scrape`.
-- **Hard budget protection**: Firecrawl refuses calls once remaining monthly credits reach `<= 200`; DeepSeek blocks once monthly spend reaches `>= ¥20.00` (with 80% warning); `contacts` and `directory` fetch modes restrict strictly to `python_l1 -> jina_l2 -> brightdata_fetch`.
+Prefer `web-gateway` (`web_search`, `web_fetch`, `web_map`, `web_maps_search`, `web_quota_status`) over direct metered scrapers in every workflow:
+- **Zero-cost & recurring tiers first**: Search routes `searxng` (300ms probe on `127.0.0.1:8888`, skipped if offline) -> `exa` -> `tavily` -> `deepseek`; Fetch routes `python_l1` -> `jina_l2` -> `brightdata_fetch` -> `deepseek_fetch` -> `firecrawl_scrape` (with `mode="branding"` for design-system palette/font extraction); Site mapping (`web_map`) probes free `robots.txt`/`sitemap.xml` + homepage links first before falling back to Firecrawl `/v1/map`.
+- **Hard budget protection**: Firecrawl (`scrape` + `map` + `branding` combined) refuses calls once remaining monthly credits reach `<= 200`; DeepSeek blocks once monthly spend reaches `>= ¥20.00` (with 80% warning); `contacts` and `directory` fetch modes restrict strictly to `python_l1 -> jina_l2 -> brightdata_fetch`.
 - **Negative results never cached**: Challenge shells (`is_spa_shell`, `is_cf_challenge`), empty bodies, HTTP 403/429/5xx, and failed searches are rejected from cache and escalate cleanly (`needs_browser: true` -> hand off to an ephemeral read-only browser session rather than retrying blindly).
 - **Local Maps zero-cost rule**: Never burn paid Maps APIs; `web_maps_search` returns the target Google Maps URL for interactive browser extraction.
 

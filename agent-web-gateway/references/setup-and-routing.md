@@ -22,6 +22,8 @@ All state lives in a single machine-wide directory (`$WEB_GATEWAY_HOME`, `$SOHO_
 | `web_maps_search` | `browser_handoff` | Zero API cost; hands query URL to interactive browser |
 | `fetch` (`auto` / `markdown`) | `python_l1` -> `jina_l2` -> `brightdata_fetch` -> `deepseek_fetch` -> `firecrawl_scrape` | Firecrawl blocked at `<= 200` remaining credits; DeepSeek hard-stopped at `>= ¥20/mo` |
 | `fetch` (`contacts` / `directory`) | `python_l1` -> `jina_l2` -> `brightdata_fetch` | Strictly zero metered RMB / Firecrawl credit spend |
+| `fetch` (`branding`) | `firecrawl_branding` (`/v1/scrape` `branding`) | Extracts site colors/fonts/logo for site redesign; cached 14d, blocked at `<= 200` credits |
+| `web_map` | `python_map_l1` (robots/sitemap + links) -> `firecrawl_map` (`/v1/map`) | Free subpage discovery first; Firecrawl fallback cached 14d, blocked at `<= 200` credits |
 
 ## 3. Proxy-Agnostic Transport & TUN Fake-IP Handling
 
@@ -57,9 +59,9 @@ web-gateway cache-purge
 
 ## 5. Third-Party Providers, Free-Tier Onboarding & Machine Migration
 
-### Do Not Install Separate Search MCPs on a New Machine
+### Do Not Install Standalone `exa`, `tavily`, `brightdata`, or `firecrawl-mcp`
 
-`web-gateway` already embeds direct HTTP/JSON-RPC adapters for **Exa**, **Tavily**, **Bright Data (Rapid Mode)**, **DeepSeek**, **Firecrawl (`/v1/scrape`)**, **Jina Reader (`r.jina.ai`)**, and optional local **SearXNG**. On a new machine, mount **only `web-gateway`** (via `web-gateway install-mcp --all`). Do **not** install standalone `exa`, `tavily`, or `brightdata` MCP servers—redundant MCPs bloat agent context and bypass shared SQLite caching, circuit breakers, and monthly budget caps.
+`web-gateway` already embeds direct HTTP/JSON-RPC adapters for **Exa**, **Tavily**, **Bright Data (Rapid Mode)**, **DeepSeek**, **Firecrawl (`/v1/scrape`, `/v1/map`, `branding`)**, **Jina Reader (`r.jina.ai`)**, and optional local **SearXNG**. On a new machine, mount **only `web-gateway`** (via `web-gateway install-mcp --all`). Do **not** install standalone `exa`, `tavily`, `brightdata`, or `firecrawl-mcp` servers—redundant MCPs bloat agent context (`firecrawl-mcp` alone ships 34 tools / ~80 KB schema) and bypass shared SQLite caching, circuit breakers, and monthly budget caps.
 
 ### Provider Free-Tier & API Key Matrix
 
@@ -73,9 +75,9 @@ web-gateway cache-purge
 | `deepseek` | `DEEPSEEK_API_KEY` | Metered: `¥5 / 1,000` ok search/fetch calls (cap `¥20/mo`) | `https://platform.deepseek.com` | Optional (`zh_supply` & L4 text); also auto-reads `~/.dsh/.credentials.yaml` |
 | `firecrawl` | `FIRECRAWL_API_KEY` (+ optional `FIRECRAWL_CREDITS_REMAINING`) | Free starter pool; blocked automatically at `<= 200` reserve floor | `https://www.firecrawl.dev` | Optional L4 last-resort `scrape` only; skipped when unset or `<= 200` |
 
-### When Standalone `firecrawl-mcp` Is (and Isn't) Needed
+### Standalone `firecrawl-mcp` Is No Longer Needed
 
-`web-gateway`'s `web_fetch` tool already calls Firecrawl's `/v1/scrape` endpoint whenever `FIRECRAWL_API_KEY` is present and remaining credits exceed `200`. You **do not** need `firecrawl-mcp` for ordinary web search or Markdown page fetching. Install standalone `firecrawl-mcp` on a new machine **only** if you explicitly want Firecrawl-only features not exposed by `web-gateway` (`firecrawl_map`, `firecrawl_crawl`, or `branding` theme extraction)—and keep it configured as an L4 last-resort fallback.
+`web-gateway` now covers Firecrawl's high-value endpoints under one shared `200`-credit reserve floor and 14-day SQLite cache: `web_fetch(mode="auto")` (`/v1/scrape` L4 fallback), `web_fetch(mode="branding")` (design system colors/fonts/logo), and `web_map` (zero-cost sitemap/links -> `/v1/map` fallback). For multi-page extraction, combine `web_map` + targeted zero-cost `web_fetch` instead of running uncontrolled site-wide crawls.
 
 ### Two Seamless Cross-Machine Onboarding Paths
 

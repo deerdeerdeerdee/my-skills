@@ -1121,7 +1121,11 @@ class WebGateway:
     def _firecrawl_remaining(self, month_utc: str | None = None) -> float:
         budgets = self.config.get("budgets", {})
         allowance = float(budgets.get("firecrawl_monthly_allowance", 1000))
-        used = float(self._monthly_usage_map(month_utc).get("firecrawl_scrape", {}).get("credits_used", 0.0))
+        usage = self._monthly_usage_map(month_utc)
+        used = sum(
+            float(usage.get(k, {}).get("credits_used", 0.0))
+            for k in ("firecrawl_scrape", "firecrawl_map", "firecrawl_branding")
+        )
         baseline = self.creds.get("FIRECRAWL_CREDITS_REMAINING", "").strip()
         if baseline:
             try:
@@ -1448,7 +1452,197 @@ class WebGateway:
         title = str(((inner or {}).get("metadata") or {}).get("title") or "")
         return {"ok": bool(md.strip()), "status": 200, "raw_html": md, "title": title, "is_markdown": True, "credits": 1.0 if md.strip() else 0.0, "rmb": 0.0, "error": "" if md.strip() else "empty markdown"}
 
-    # ---- Public 4-Tool Contract ----
+    def _fetch_firecrawl_branding(self, url: str) -> dict[str, Any]:
+        budgets = self.config.get("budgets", {})
+        floor = float(budgets.get("firecrawl_reserve_floor_credits", 200))
+        remaining = self._firecrawl_remaining()
+        if remaining <= floor:
+            return {
+                "ok": False,
+                "blocked": "firecrawl_reserve_floor",
+                "status": 0,
+                "branding": {},
+                "raw_html": "",
+                "error": f"Firecrawl remaining ({remaining:.0f}) <= reserve floor ({floor:.0f})",
+            }
+        key = self.creds.get("FIRECRAWL_API_KEY", "").strip()
+        if not key:
+            return {"ok": False, "skipped": "missing_key", "status": 0, "branding": {}, "raw_html": "", "error": "FIRECRAWL_API_KEY missing"}
+        timeout = float(self.config.get("network", {}).get("fetch_l4_timeout_seconds", 30.0))
+        res = self._http_call(
+            "https://api.firecrawl.dev/v1/scrape",
+            method="POST",
+            headers={"Authorization": f"Bearer {key}"},
+            json_body={"url": url, "formats": ["branding", "markdown"]},
+            timeout=timeout,
+        )
+        if not res["ok"]:
+            return {"ok": False, "status": res["status"], "branding": {}, "raw_html": "", "error": res.get("error", "firecrawl branding error")}
+        data, jerr = _safe_json_loads(res["body"], "firecrawl_branding")
+        if data is None:
+            return {"ok": False, "status": res["status"], "branding": {}, "raw_html": "", "error": jerr}
+        inner = data.get("data") if isinstance(data.get("data"), dict) else data
+        branding = (inner or {}).get("branding")
+        if not isinstance(branding, dict):
+            branding = {}
+        md = str((inner or {}).get("markdown") or "")
+        title = str(((inner or {}).get("metadata") or {}).get("title") or "")
+        ok = bool(branding)
+        return {
+            "ok": ok,
+            "status": 200,
+            "branding": branding,
+            "raw_html": md,
+            "title": title,
+            "credits": 1.0 if ok else 0.0,
+            "rmb": 0.0,
+            "error": "" if ok else "empty branding payload",
+        }
+
+    def _map_local_zero_cost(self, url: str, *, search: str = "", limit: int = 50) -> dict[str, Any]:
+        parsed = urllib.parse.urlparse(url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        base_dom = extract_domain(url)
+        timeout = min(10.0, float(self.config.get("network", {}).get("default_timeout_seconds", 15.0)))
+        seen: set[str] = set()
+        found: list[str] = []
+        sources: list[str] = []
+        skip_exts = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".ico", ".css", ".js", ".woff", ".woff2", ".ttf", ".eot", ".mp4", ".mp3", ".zip")
+
+        def _add(candidate: str) -> None:
+            cand = candidate.strip()
+            if not cand or cand.startswith(("mailto:", "tel:", "javascript:", "#")):
+                return
+            full = urllib.parse.urljoin(url, cand).split("#", 1)[0]
+            p = urllib.parse.urlparse(full)
+            if p.scheme not in ("http", "https") or not p.netloc:
+                return
+            if extract_domain(full) != base_dom:
+                return
+            low_path = p.path.lower()
+            if any(low_path.endswith(ext) for ext in skip_exts) and not search:
+                return
+            norm = full.rstrip("/") or origin
+            if norm not in seen:
+                seen.add(norm)
+                found.append(norm)
+
+        # 1. robots.txt + sitemap.xml (free)
+        sitemap_urls: list[str] = []
+        rob = self._http_call(f"{origin}/robots.txt", method="GET", timeout=min(5.0, timeout))
+        if rob.get("ok") and rob.get("body"):
+            for m in re.finditer(r"(?im)^sitemap:\s*(\S+)", rob["body"]):
+                sm = m.group(1).strip()
+                if sm and sm not in sitemap_urls:
+                    sitemap_urls.append(sm)
+        default_sm = f"{origin}/sitemap.xml"
+        if default_sm not in sitemap_urls:
+            sitemap_urls.append(default_sm)
+
+        fetched_sitemaps = 0
+        queue = list(sitemap_urls[:3])
+        visited_sm: set[str] = set()
+        while queue and fetched_sitemaps < 4 and len(found) < max(limit * 4, 200):
+            sm_url = queue.pop(0)
+            if sm_url in visited_sm:
+                continue
+            visited_sm.add(sm_url)
+            fetched_sitemaps += 1
+            sm_res = self._http_call(sm_url, method="GET", timeout=min(8.0, timeout))
+            if not sm_res.get("ok") or not sm_res.get("body"):
+                continue
+            body = sm_res["body"]
+            locs = [m.group(1).strip() for m in re.finditer(r"<loc>\s*([^<]+?)\s*</loc>", body, re.I)]
+            if not locs:
+                continue
+            if "<sitemapindex" in body.lower():
+                for child in locs[:3]:
+                    if child not in visited_sm:
+                        queue.append(child)
+            else:
+                if "sitemap" not in sources:
+                    sources.append("sitemap")
+                for loc in locs:
+                    _add(loc)
+
+        # 2. Homepage internal links via python_l1 (free)
+        page = self._fetch_python_l1(url)
+        if page.get("ok") and page.get("raw_html"):
+            raw_html = str(page["raw_html"])
+            flags = detect_quality_flags(raw_html, raw_html, status=int(page.get("status", 200)), is_markdown=False)
+            if not any(f in ("is_cf_challenge", "is_blocked", "http_403", "http_429") for f in flags):
+                before = len(found)
+                for m in re.finditer(r'href=["\']([^"\']+)["\']', raw_html, re.I):
+                    _add(m.group(1))
+                if len(found) > before:
+                    sources.append("homepage_links")
+
+        terms = [t.lower() for t in re.split(r"\s+", search.strip()) if t]
+        if terms:
+            filtered = [u for u in found if all(t in u.lower() for t in terms)]
+        else:
+            filtered = found
+
+        return {
+            "ok": bool(filtered),
+            "urls": filtered[:limit],
+            "total_discovered": len(filtered),
+            "sources": sources,
+            "credits": 0.0,
+            "error": "" if filtered else "no matching urls from sitemap/homepage",
+        }
+
+    def _map_firecrawl(self, url: str, *, search: str = "", limit: int = 50) -> dict[str, Any]:
+        budgets = self.config.get("budgets", {})
+        floor = float(budgets.get("firecrawl_reserve_floor_credits", 200))
+        remaining = self._firecrawl_remaining()
+        if remaining <= floor:
+            return {
+                "ok": False,
+                "blocked": "firecrawl_reserve_floor",
+                "urls": [],
+                "error": f"Firecrawl remaining ({remaining:.0f}) <= reserve floor ({floor:.0f})",
+            }
+        key = self.creds.get("FIRECRAWL_API_KEY", "").strip()
+        if not key:
+            return {"ok": False, "skipped": "missing_key", "urls": [], "error": "FIRECRAWL_API_KEY missing"}
+        timeout = float(self.config.get("network", {}).get("fetch_l4_timeout_seconds", 30.0))
+        payload: dict[str, Any] = {"url": url, "limit": max(1, min(limit, 500))}
+        if search.strip():
+            payload["search"] = search.strip()
+        res = self._http_call(
+            "https://api.firecrawl.dev/v1/map",
+            method="POST",
+            headers={"Authorization": f"Bearer {key}"},
+            json_body=payload,
+            timeout=timeout,
+        )
+        if not res["ok"]:
+            return {"ok": False, "urls": [], "error": res.get("error", "firecrawl map error")}
+        data, jerr = _safe_json_loads(res["body"], "firecrawl_map")
+        if data is None:
+            return {"ok": False, "urls": [], "error": jerr}
+        raw_links = data.get("links")
+        if raw_links is None and isinstance(data.get("data"), dict):
+            raw_links = data["data"].get("links")
+        urls: list[str] = []
+        seen: set[str] = set()
+        for item in raw_links or []:
+            u = item.get("url") if isinstance(item, dict) else str(item)
+            u = str(u or "").strip()
+            if u and u not in seen:
+                seen.add(u)
+                urls.append(u)
+        ok = bool(urls)
+        return {
+            "ok": ok,
+            "urls": urls[:limit],
+            "total_discovered": len(urls),
+            "credits": 1.0 if ok else 0.0,
+            "error": "" if ok else "empty links from firecrawl map",
+        }
+
+    # ---- Public 5-Tool Contract ----
 
     def web_search(
         self,
@@ -1569,7 +1763,7 @@ class WebGateway:
         if not norm_url:
             return {"ok": False, "provider_used": "", "cache_hit": False, "markdown": "", "error": "invalid url"}
 
-        safe_mode = mode if mode in ("auto", "markdown", "contacts", "directory") else "auto"
+        safe_mode = mode if mode in ("auto", "markdown", "contacts", "directory", "branding") else "auto"
         routes_cfg = self.config.get("fetch_routes", {})
         route = list(routes_cfg.get(safe_mode) or routes_cfg.get("auto") or ["python_l1", "jina_l2", "brightdata_fetch"])
 
@@ -1581,7 +1775,7 @@ class WebGateway:
                 self._record_usage(provider, cache_hit=True)
                 full_md = str(cached.get("full_markdown") or "")
                 chunk, truncated, next_offset = slice_markdown(full_md, max_chars=max_chars, offset=offset)
-                return {
+                resp_cached: dict[str, Any] = {
                     "ok": True,
                     "provider_used": provider,
                     "cache_hit": True,
@@ -1599,6 +1793,82 @@ class WebGateway:
                     "items": cached.get("items", []),
                     "attempts": [{"provider": "sqlite_cache", "ok": True}],
                 }
+                if safe_mode == "branding":
+                    resp_cached["branding"] = cached.get("branding", {})
+                return resp_cached
+
+        if safe_mode == "branding":
+            ttl_days = int((self.config.get("cache_ttl_days") or {}).get("fetch", 14))
+            cooldown = self._get_breaker_cooldown("firecrawl_branding")
+            if cooldown:
+                return {
+                    "ok": False,
+                    "provider_used": "",
+                    "cache_hit": False,
+                    "branding": {},
+                    "markdown": "",
+                    "attempts": [{"provider": "firecrawl_branding", "skipped": "circuit_breaker", "cooldown_until_utc": cooldown}],
+                    "error": f"firecrawl_branding circuit breaker active until {cooldown}",
+                }
+            raw_out = self._fetch_firecrawl_branding(norm_url)
+            if raw_out.get("blocked") or raw_out.get("skipped"):
+                return {
+                    "ok": False,
+                    "provider_used": "",
+                    "cache_hit": False,
+                    "branding": {},
+                    "markdown": "",
+                    "blocked": raw_out.get("blocked", ""),
+                    "attempts": [{k: v for k, v in raw_out.items() if k in ("skipped", "blocked", "error")} | {"provider": "firecrawl_branding"}],
+                    "error": str(raw_out.get("error") or "branding skipped/blocked"),
+                }
+            if not raw_out.get("ok"):
+                err_msg = str(raw_out.get("error") or "branding fetch failed")
+                self._record_health("firecrawl_branding", ok=False, error=err_msg)
+                self._record_usage("firecrawl_branding", fail=True)
+                return {
+                    "ok": False,
+                    "provider_used": "",
+                    "cache_hit": False,
+                    "branding": {},
+                    "markdown": "",
+                    "attempts": [{"provider": "firecrawl_branding", "ok": False, "error": err_msg}],
+                    "error": err_msg,
+                }
+            credits = float(raw_out.get("credits", 1.0))
+            full_md = str(raw_out.get("raw_html") or "")
+            title = str(raw_out.get("title") or "")
+            branding = raw_out.get("branding") or {}
+            self._record_health("firecrawl_branding", ok=True)
+            self._record_usage("firecrawl_branding", ok=True, credits=credits, rmb=0.0)
+            self._cache_put(
+                cache_key,
+                "fetch",
+                norm_url,
+                "firecrawl_branding",
+                {"title": title, "full_markdown": full_md, "branding": branding, "contacts": {}, "items": [], "quality_flags": []},
+                ttl_days,
+            )
+            chunk, truncated, next_offset = slice_markdown(full_md, max_chars=max_chars, offset=offset)
+            return {
+                "ok": True,
+                "provider_used": "firecrawl_branding",
+                "cache_hit": False,
+                "status_code": 200,
+                "dead_site": False,
+                "cost_estimate": {"credits": credits, "rmb": 0.0},
+                "quality_flags": [],
+                "needs_browser": False,
+                "truncated": truncated,
+                "next_offset": next_offset,
+                "total_chars": len(full_md),
+                "title": title,
+                "branding": branding,
+                "markdown": chunk,
+                "contacts": {},
+                "items": [],
+                "attempts": [{"provider": "firecrawl_branding", "ok": True}],
+            }
 
         attempts: list[dict[str, Any]] = []
         ttl_key = "directory" if safe_mode == "directory" else "fetch"
@@ -1754,6 +2024,115 @@ class WebGateway:
             "error": "all fetch layers failed or returned challenge/empty shell; escalate to ephemeral read-only browser TaskSpace",
         }
 
+    def web_map(
+        self,
+        url: str,
+        *,
+        search: str = "",
+        limit: int = 50,
+        use_firecrawl: bool = False,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        norm_url = normalize_url(url)
+        if not norm_url:
+            return {"ok": False, "provider_used": "", "cache_hit": False, "urls": [], "error": "invalid url"}
+
+        safe_limit = max(1, min(int(limit or 50), 200))
+        search_clean = str(search or "").strip()
+        cache_key = self._make_cache_key(
+            "map",
+            {"url": norm_url, "search": search_clean.lower(), "limit": safe_limit, "use_firecrawl": bool(use_firecrawl)},
+        )
+        ttl_days = int((self.config.get("cache_ttl_days") or {}).get("fetch", 14))
+
+        if not force_refresh:
+            hit = self._cache_get(cache_key)
+            if hit is not None:
+                cached, provider = hit
+                self._record_usage(provider, cache_hit=True)
+                return {
+                    "ok": True,
+                    "provider_used": provider,
+                    "cache_hit": True,
+                    "cost_estimate": {"credits": 0.0, "rmb": 0.0},
+                    "urls": cached.get("urls", [])[:safe_limit],
+                    "total_discovered": int(cached.get("total_discovered", len(cached.get("urls", [])))),
+                    "sources": cached.get("sources", []),
+                    "attempts": [{"provider": "sqlite_cache", "ok": True}],
+                }
+
+        attempts: list[dict[str, Any]] = []
+        route = ["firecrawl_map"] if use_firecrawl else ["python_map_l1", "firecrawl_map"]
+
+        for provider in route:
+            if provider == "python_map_l1":
+                out = self._map_local_zero_cost(norm_url, search=search_clean, limit=safe_limit)
+                if out.get("ok") and out.get("urls"):
+                    self._record_usage(provider, ok=True, credits=0.0, rmb=0.0)
+                    payload = {
+                        "urls": out["urls"],
+                        "total_discovered": out.get("total_discovered", len(out["urls"])),
+                        "sources": out.get("sources", []),
+                    }
+                    self._cache_put(cache_key, "map", norm_url, provider, payload, ttl_days)
+                    return {
+                        "ok": True,
+                        "provider_used": provider,
+                        "cache_hit": False,
+                        "cost_estimate": {"credits": 0.0, "rmb": 0.0},
+                        "urls": out["urls"],
+                        "total_discovered": payload["total_discovered"],
+                        "sources": payload["sources"],
+                        "attempts": attempts + [{"provider": provider, "ok": True, "count": len(out["urls"])}],
+                    }
+                self._record_usage(provider, fail=True)
+                attempts.append({"provider": provider, "ok": False, "error": out.get("error", "no urls found")})
+            elif provider == "firecrawl_map":
+                cooldown = self._get_breaker_cooldown(provider)
+                if cooldown:
+                    attempts.append({"provider": provider, "skipped": "circuit_breaker", "cooldown_until_utc": cooldown})
+                    continue
+                out = self._map_firecrawl(norm_url, search=search_clean, limit=safe_limit)
+                if out.get("blocked") or out.get("skipped"):
+                    attempts.append({k: v for k, v in out.items() if k in ("skipped", "blocked", "error")} | {"provider": provider})
+                    continue
+                if out.get("ok") and out.get("urls"):
+                    credits = float(out.get("credits", 1.0))
+                    self._record_health(provider, ok=True)
+                    self._record_usage(provider, ok=True, credits=credits, rmb=0.0)
+                    payload = {
+                        "urls": out["urls"],
+                        "total_discovered": out.get("total_discovered", len(out["urls"])),
+                        "sources": ["firecrawl_map"],
+                    }
+                    self._cache_put(cache_key, "map", norm_url, provider, payload, ttl_days)
+                    return {
+                        "ok": True,
+                        "provider_used": provider,
+                        "cache_hit": False,
+                        "cost_estimate": {"credits": credits, "rmb": 0.0},
+                        "urls": out["urls"],
+                        "total_discovered": payload["total_discovered"],
+                        "sources": ["firecrawl_map"],
+                        "attempts": attempts + [{"provider": provider, "ok": True, "count": len(out["urls"])}],
+                    }
+                err_msg = str(out.get("error") or "firecrawl map failed")
+                self._record_health(provider, ok=False, error=err_msg)
+                self._record_usage(provider, fail=True)
+                attempts.append({"provider": provider, "ok": False, "error": err_msg})
+
+        return {
+            "ok": False,
+            "provider_used": "",
+            "cache_hit": False,
+            "cost_estimate": {"credits": 0.0, "rmb": 0.0},
+            "urls": [],
+            "total_discovered": 0,
+            "sources": [],
+            "attempts": attempts,
+            "error": "all site-map layers failed or blocked; inspect target URL directly",
+        }
+
     def web_quota_status(self, *, month_utc: str | None = None) -> dict[str, Any]:
         target_m = month_utc or month_key_utc(self._now_fn())
         usage = self._monthly_usage_map(target_m)
@@ -1894,14 +2273,29 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "web_fetch",
-        "description": "Fetch a URL through L1 Python -> L2 Jina -> L4 Bright Data/Firecrawl fallback, normalize to Markdown + B2B contacts/directory items, reject SPA/CF shells.",
+        "description": "Fetch a URL through L1 Python -> L2 Jina -> L4 Bright Data/Firecrawl fallback, normalize to Markdown + B2B contacts/directory items, or extract design branding (colors/fonts/logo) with mode='branding'.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "url": {"type": "string"},
-                "mode": {"type": "string", "enum": ["auto", "markdown", "contacts", "directory"], "default": "auto"},
+                "mode": {"type": "string", "enum": ["auto", "markdown", "contacts", "directory", "branding"], "default": "auto"},
                 "max_chars": {"type": "integer", "default": 12000},
                 "offset": {"type": "integer", "default": 0},
+                "force_refresh": {"type": "boolean", "default": False},
+            },
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "web_map",
+        "description": "Discover internal URLs on a website: zero-cost robots.txt/sitemap.xml + homepage links first, with quota-guarded Firecrawl /v1/map fallback.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "search": {"type": "string", "description": "Optional keyword filter for subpage URLs (e.g. wholesale, contact)"},
+                "limit": {"type": "integer", "default": 50},
+                "use_firecrawl": {"type": "boolean", "default": False, "description": "Skip local probe and query Firecrawl /v1/map directly (respects 200-credit reserve floor)"},
                 "force_refresh": {"type": "boolean", "default": False},
             },
             "required": ["url"],
@@ -1967,6 +2361,14 @@ def handle_mcp_request(gateway: WebGateway, msg: dict[str, Any]) -> dict[str, An
                     mode=str(args.get("mode") or "auto"),
                     max_chars=int(args.get("max_chars") or 12000),
                     offset=int(args.get("offset") or 0),
+                    force_refresh=bool(args.get("force_refresh", False)),
+                )
+            elif tool_name == "web_map":
+                out = gateway.web_map(
+                    str(args.get("url") or ""),
+                    search=str(args.get("search") or ""),
+                    limit=int(args.get("limit") or 50),
+                    use_firecrawl=bool(args.get("use_firecrawl", False)),
                     force_refresh=bool(args.get("force_refresh", False)),
                 )
             elif tool_name == "web_quota_status":
@@ -2555,12 +2957,19 @@ def main() -> int:
     p_maps.add_argument("--market", default="UK")
     p_maps.add_argument("--limit", type=int, default=20)
 
-    p_fetch = sub.add_parser("fetch", help="Fetch and normalize URL to Markdown + contacts")
+    p_fetch = sub.add_parser("fetch", help="Fetch and normalize URL to Markdown, contacts, directory, or branding")
     p_fetch.add_argument("--url", required=True)
-    p_fetch.add_argument("--mode", default="auto", choices=["auto", "markdown", "contacts", "directory"])
+    p_fetch.add_argument("--mode", default="auto", choices=["auto", "markdown", "contacts", "directory", "branding"])
     p_fetch.add_argument("--max-chars", type=int, default=12000)
     p_fetch.add_argument("--offset", type=int, default=0)
     p_fetch.add_argument("--force-refresh", action="store_true")
+
+    p_map = sub.add_parser("map", help="Discover internal URLs on a website (zero-cost sitemap/links first, Firecrawl /v1/map fallback)")
+    p_map.add_argument("--url", required=True)
+    p_map.add_argument("--search", default="")
+    p_map.add_argument("--limit", type=int, default=50)
+    p_map.add_argument("--use-firecrawl", action="store_true")
+    p_map.add_argument("--force-refresh", action="store_true")
 
     p_quota = sub.add_parser("quota", help="Show monthly quota, cache hit rate, and breaker status")
     p_quota.add_argument("--month", default=None)
@@ -2586,7 +2995,7 @@ def main() -> int:
 
     sub.add_parser("doctor", help="Diagnose gateway home, routing, transport, SearXNG, DB quota, and MCP configs")
 
-    sub.add_parser("mcp", help="Run 4-tool JSON-RPC 2.0 MCP server on stdin/stdout")
+    sub.add_parser("mcp", help="Run 5-tool JSON-RPC 2.0 MCP server on stdin/stdout")
 
     args = parser.parse_args()
     if args.cmd == "init":
@@ -2631,6 +3040,16 @@ def main() -> int:
         return 0 if res.get("ok") else 1
     if args.cmd == "fetch":
         res = gw.web_fetch(args.url, mode=args.mode, max_chars=args.max_chars, offset=args.offset, force_refresh=args.force_refresh)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "map":
+        res = gw.web_map(
+            args.url,
+            search=args.search,
+            limit=args.limit,
+            use_firecrawl=bool(args.use_firecrawl),
+            force_refresh=bool(args.force_refresh),
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
     if args.cmd == "quota":

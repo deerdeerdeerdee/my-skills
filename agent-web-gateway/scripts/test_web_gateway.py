@@ -305,7 +305,7 @@ class WebGatewayL1Tests(unittest.TestCase):
 
             list_resp = wg.handle_mcp_request(gw, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             tool_names = [t["name"] for t in list_resp["result"]["tools"]]
-            self.assertEqual(tool_names, ["web_search", "web_maps_search", "web_fetch", "web_quota_status"])
+            self.assertEqual(tool_names, ["web_search", "web_maps_search", "web_fetch", "web_map", "web_quota_status"])
 
             call_search = wg.handle_mcp_request(
                 gw,
@@ -662,6 +662,115 @@ class PackagingBootstrapTests(unittest.TestCase):
             self.assertTrue(doc["mcp_targets"]["dsh"]["configured"])
             for prof in ("desktop", "web", "headless"):
                 self.assertTrue(doc["mcp_targets"]["dsh"]["profiles"][prof]["configured"])
+
+    def test_15_web_map_zero_cost_and_firecrawl_fallback_with_reserve_floor(self) -> None:
+        fc_calls = 0
+
+        def mock_http(url, **kwargs):
+            nonlocal fc_calls
+            if url.endswith("/robots.txt"):
+                return {"ok": True, "status": 200, "body": "Sitemap: https://shop.co.uk/sitemap.xml\n", "headers": {}}
+            if url.endswith("/sitemap.xml"):
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "body": "<urlset><url><loc>https://shop.co.uk/wholesale</loc></url><url><loc>https://shop.co.uk/about</loc></url></urlset>",
+                    "headers": {},
+                }
+            if url == "https://shop.co.uk/":
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "body": '<a href="/contact">Contact</a><a href="https://external.example/x">Ext</a>',
+                    "headers": {},
+                }
+            if "api.firecrawl.dev/v1/map" in url:
+                fc_calls += 1
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "body": json.dumps({"links": ["https://spa.co.uk/wholesale", "https://spa.co.uk/trade"]}),
+                    "headers": {},
+                }
+            return {"ok": False, "status": 403, "body": "", "error": "403", "headers": {}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = make_gateway(tmp, http_fn=mock_http)
+            # Zero-cost sitemap + homepage discovery with keyword filter
+            r1 = gw.web_map("https://shop.co.uk/", search="wholesale")
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["provider_used"], "python_map_l1")
+            self.assertEqual(r1["urls"], ["https://shop.co.uk/wholesale"])
+            self.assertEqual(fc_calls, 0)
+
+            # Cached second call
+            r1_cached = gw.web_map("https://shop.co.uk/", search="wholesale")
+            self.assertTrue(r1_cached["cache_hit"])
+
+            # Blocked SPA falls back to Firecrawl /v1/map and deducts 1 credit from shared Firecrawl ledger
+            r2 = gw.web_map("https://spa.co.uk/")
+            self.assertTrue(r2["ok"])
+            self.assertEqual(r2["provider_used"], "firecrawl_map")
+            self.assertEqual(r2["cost_estimate"]["credits"], 1.0)
+            self.assertEqual(fc_calls, 1)
+            self.assertEqual(gw.web_quota_status()["firecrawl_remaining"], 999.0)
+
+            # Reserve floor <= 200 blocks Firecrawl /v1/map
+            gw_low = make_gateway(tmp + "_low", http_fn=mock_http, creds={"FIRECRAWL_API_KEY": "fc-test", "FIRECRAWL_CREDITS_REMAINING": "200"})
+            r_blk = gw_low.web_map("https://spa.co.uk/", use_firecrawl=True)
+            self.assertFalse(r_blk["ok"])
+            self.assertEqual(r_blk["attempts"][0]["blocked"], "firecrawl_reserve_floor")
+
+    def test_16_web_fetch_branding_mode_cache_and_reserve_floor(self) -> None:
+        calls = 0
+
+        def mock_http(url, **kwargs):
+            nonlocal calls
+            if "api.firecrawl.dev/v1/scrape" in url:
+                calls += 1
+                self.assertEqual(kwargs.get("json_body", {}).get("formats"), ["branding", "markdown"])
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "body": json.dumps(
+                        {
+                            "data": {
+                                "branding": {"colors": {"primary": "#1A365D"}, "fonts": [{"family": "Inter"}]},
+                                "markdown": "# Brand Reference",
+                                "metadata": {"title": "Ref Site"},
+                            }
+                        }
+                    ),
+                    "headers": {},
+                }
+            return {"ok": False, "status": 404, "body": "", "error": "not found", "headers": {}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = make_gateway(tmp, http_fn=mock_http)
+            r1 = gw.web_fetch("https://ref-brand.example/", mode="branding")
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["provider_used"], "firecrawl_branding")
+            self.assertEqual(r1["branding"]["colors"]["primary"], "#1A365D")
+            self.assertEqual(gw.web_quota_status()["firecrawl_remaining"], 999.0)
+
+            # Second branding call hits SQLite cache (0 extra Firecrawl credits)
+            r2 = gw.web_fetch("https://ref-brand.example/", mode="branding")
+            self.assertTrue(r2["cache_hit"])
+            self.assertEqual(r2["branding"]["colors"]["primary"], "#1A365D")
+            self.assertEqual(calls, 1)
+
+            # MCP tools/call routes web_map cleanly
+            mcp_map = wg.handle_mcp_request(
+                gw,
+                {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "web_map", "arguments": {"url": "https://ref-brand.example/"}}},
+            )
+            self.assertFalse(mcp_map["result"]["isError"])
+
+            # Reserve floor blocks branding mode at <= 200
+            gw_low = make_gateway(tmp + "_low", http_fn=mock_http, creds={"FIRECRAWL_API_KEY": "fc-test", "FIRECRAWL_CREDITS_REMAINING": "180"})
+            r_blk = gw_low.web_fetch("https://ref-brand.example/", mode="branding")
+            self.assertFalse(r_blk["ok"])
+            self.assertEqual(r_blk["blocked"], "firecrawl_reserve_floor")
 
 
 if __name__ == "__main__":
