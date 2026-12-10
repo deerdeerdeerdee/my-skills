@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "knowledge-guard"
-version = "0.2.0"
-description = "Deterministic guardrails CLI and cross-agent web search/extraction MCP gateway."
+version = "0.2.1"
+description = "Deterministic guardrails CLI for video & text knowledge engineering and skill quality gates."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
@@ -19,22 +19,16 @@ Repository = "https://github.com/deerdeerdeerdee/my-skills"
 [project.scripts]
 knowledge-guard = "knowledge_guard:main"
 kguard = "knowledge_guard:main"
-web-gateway = "web_gateway:main"
-wgate = "web_gateway:main"
 
 [tool.hatch.build.targets.wheel]
 only-include = [
   "video-knowledge-ingest/scripts/knowledge_guard.py",
   "knowledge-kit-bootstrap/commands",
-  "agent-web-gateway/scripts/web_gateway.py",
-  "agent-web-gateway/templates",
 ]
 
 [tool.hatch.build.targets.wheel.sources]
 "video-knowledge-ingest/scripts" = ""
 "knowledge-kit-bootstrap/commands" = "knowledge_guard_data/commands"
-"agent-web-gateway/scripts" = ""
-"agent-web-gateway/templates" = "web_gateway_data/templates"
 
 [tool.hatch.build.targets.sdist]
 only-include = [
@@ -43,7 +37,4 @@ only-include = [
   "video-knowledge-ingest/scripts/knowledge_guard.py",
   "video-knowledge-ingest/scripts/test_knowledge_guard.py",
   "knowledge-kit-bootstrap/commands",
-  "agent-web-gateway/scripts/web_gateway.py",
-  "agent-web-gateway/scripts/test_web_gateway.py",
-  "agent-web-gateway/templates",
 ]

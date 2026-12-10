@@ -21,15 +21,15 @@ Provide one machine-wide search, HTML-to-Markdown fetch, SQLite cache, and budge
 
 ## 1. Quick Bootstrap on a New Machine
 
-1. **Install globally with `uv tool`** (bundles `web-gateway` / `wgate` alongside `knowledge-guard`):
+1. **Install globally with `uv tool`** (runs in its own isolated `agent-web-gateway` venv so `knowledge-guard` upgrades never collide with a running MCP server):
    ```bash
-   uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"
+   uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirectory=agent-web-gateway"
    ```
 2. **Initialize `~/.web-gateway/`** (writes `.env.example`, default `search-routing.json`, and optional SearXNG templates; pass `--from-env` / `--from-db` when migrating to copy ONLY the 6 gateway keys and cache DB):
    ```bash
    web-gateway init --with-searxng
    ```
-3. **Mount stdio MCP across Antigravity, Claude Code, and Codex** (always preview with `--dry-run` first; backs up existing host configs and validates Codex TOML syntax before writing):
+3. **Mount stdio MCP across Antigravity, Claude Code, Codex, and DeepSeek Harness (`desktop`/`web`/`headless`)** (always preview with `--dry-run` first; backs up existing host configs and validates Codex TOML & DSH YAML syntax before writing):
    ```bash
    web-gateway install-mcp --all --dry-run
    web-gateway install-mcp --all

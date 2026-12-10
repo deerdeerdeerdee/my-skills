@@ -2207,9 +2207,104 @@ def _upsert_codex_mcp_toml(raw_text: str, cmd: str, mcp_args: list[str]) -> str:
     return result
 
 
+def _format_dsh_mcp_item(cmd: str, mcp_args: list[str], indent: str = "    ") -> list[str]:
+    cmd_norm = cmd.replace("\\", "/")
+    lines = [
+        f"{indent}- id: mcp-web-gateway",
+        f'{indent}  name: "@deepseek-ai/dsh-mcp-client"',
+        f"{indent}  config:",
+        f"{indent}    transport: stdio",
+        f"{indent}    serverName: web-gateway",
+        f"{indent}    command: {json.dumps(cmd_norm, ensure_ascii=False)}",
+    ]
+    if mcp_args:
+        lines.append(f"{indent}    args:")
+        for arg in mcp_args:
+            lines.append(f"{indent}      - {json.dumps(str(arg).replace(chr(92), '/'), ensure_ascii=False)}")
+    else:
+        lines.append(f"{indent}    args: []")
+    lines.append(f"{indent}    failOnStartupError: false")
+    return lines
+
+
+def _upsert_dsh_cordis_patch(raw_text: str, cmd: str, mcp_args: list[str]) -> str:
+    """Surgically upsert mcp-web-gateway into a DSH cordis.patch.yml without mangling comments or quoted keys."""
+    lines = raw_text.splitlines()
+    item_re = re.compile(r"^([ \t]*)- id:\s*mcp-web-gateway\s*(?:#.*)?$")
+    out: list[str] = []
+    i = 0
+    replaced = False
+
+    while i < len(lines):
+        m = item_re.match(lines[i])
+        if m:
+            indent = m.group(1)
+            indent_len = len(indent)
+            if not replaced:
+                out.extend(_format_dsh_mcp_item(cmd, mcp_args, indent=indent))
+                replaced = True
+            i += 1
+            while i < len(lines):
+                ln = lines[i]
+                stripped = ln.lstrip(" \t")
+                cur_indent = len(ln) - len(stripped)
+                if stripped and (cur_indent < indent_len or (cur_indent == indent_len and stripped.startswith("-"))):
+                    break
+                i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+
+    if not replaced:
+        # Try inserting into an existing `- insert:` block that already hosts `@deepseek-ai/dsh-mcp-client`
+        insert_idx: int | None = None
+        insert_indent = "    "
+        j = 0
+        while j < len(out):
+            if re.match(r"^- insert:\s*(?:#.*)?$", out[j]):
+                block_start = j + 1
+                k = block_start
+                has_mcp = False
+                detected_indent: str | None = None
+                while k < len(out):
+                    ln = out[k]
+                    if ln and not ln[0].isspace():
+                        break
+                    if "@deepseek-ai/dsh-mcp-client" in ln:
+                        has_mcp = True
+                    m_sub = re.match(r"^([ \t]+)- id:", ln)
+                    if m_sub and detected_indent is None:
+                        detected_indent = m_sub.group(1)
+                    k += 1
+                if has_mcp:
+                    insert_idx = k
+                    if detected_indent:
+                        insert_indent = detected_indent
+                    break
+                j = k
+                continue
+            j += 1
+
+        if insert_idx is not None:
+            new_item = _format_dsh_mcp_item(cmd, mcp_args, indent=insert_indent)
+            out = out[:insert_idx] + new_item + out[insert_idx:]
+        else:
+            if out and out[-1].strip():
+                pass
+            out.append("- insert:")
+            out.extend(_format_dsh_mcp_item(cmd, mcp_args, indent="    "))
+
+    result = "\n".join(out).rstrip() + "\n"
+    if yaml is not None:
+        parsed = yaml.safe_load(result)
+        if not isinstance(parsed, list):
+            raise ValueError("Expected YAML list root in DSH cordis.patch.yml")
+    return result
+
+
 def install_mcp_configs(
     *,
-    targets: list[str] | tuple[str, ...] = ("agy", "claude", "codex"),
+    targets: list[str] | tuple[str, ...] = ("agy", "claude", "codex", "dsh"),
     command: str | None = None,
     command_args: list[str] | None = None,
     state_dir: str | Path | None = None,
@@ -2218,9 +2313,11 @@ def install_mcp_configs(
     agy_config: str | Path | None = None,
     claude_config: str | Path | None = None,
     codex_config: str | Path | None = None,
+    dsh_dir: str | Path | None = None,
+    dsh_profiles: list[str] | tuple[str, ...] = ("desktop", "web", "headless"),
     home_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Install or update web-gateway stdio MCP entry across Antigravity, Claude Code, and Codex with backups."""
+    """Install or update web-gateway stdio MCP entry across Antigravity, Claude Code, Codex, and DeepSeek Harness with backups."""
     home = home_dir or Path.home()
     sdir = get_state_dir(state_dir, home_dir=home)
     cmd, base_args = _resolve_gateway_command(command=command, command_args=command_args)
@@ -2234,11 +2331,57 @@ def install_mcp_configs(
         "claude": Path(claude_config) if claude_config else (home / ".claude.json"),
         "codex": Path(codex_config) if codex_config else (home / ".codex" / "config.toml"),
     }
+    dsh_root = Path(dsh_dir) if dsh_dir else (home / ".dsh")
     stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
     backup_dir = sdir / "backups"
     results: dict[str, Any] = {}
 
     for tgt in targets:
+        if tgt == "dsh":
+            profiles_root = dsh_root / "profiles"
+            if not profiles_root.is_dir():
+                results["dsh"] = {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "dsh profiles directory not found",
+                    "path": str(profiles_root),
+                    "profiles": {},
+                }
+                continue
+            prof_results: dict[str, Any] = {}
+            for prof in dsh_profiles:
+                pdir = profiles_root / prof
+                cfg_path = pdir / "cordis.patch.yml"
+                if not pdir.is_dir() and not cfg_path.is_file():
+                    prof_results[prof] = {"ok": True, "skipped": True, "path": str(cfg_path)}
+                    continue
+                backup_path = ""
+                was_existing = cfg_path.is_file()
+                raw = cfg_path.read_text(encoding="utf-8") if was_existing else ""
+                new_raw = _upsert_dsh_cordis_patch(raw, cmd, mcp_args)
+                if not dry_run:
+                    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                    if was_existing:
+                        backup_dir.mkdir(parents=True, exist_ok=True)
+                        bkp = backup_dir / f"dsh-{prof}-{cfg_path.name}.{stamp}.bak"
+                        shutil.copy2(cfg_path, bkp)
+                        backup_path = str(bkp)
+                    cfg_path.write_text(new_raw, encoding="utf-8")
+                prof_results[prof] = {
+                    "ok": True,
+                    "path": str(cfg_path),
+                    "existed": was_existing,
+                    "backup": backup_path,
+                    "dry_run": dry_run,
+                    "entry": {"command": cmd.replace("\\", "/"), "args": mcp_args},
+                }
+            results["dsh"] = {
+                "ok": all(v.get("ok") for v in prof_results.values()),
+                "dry_run": dry_run,
+                "profiles": prof_results,
+            }
+            continue
+
         if tgt not in target_paths:
             results[tgt] = {"ok": False, "error": f"Unknown target: {tgt}"}
             continue
@@ -2292,6 +2435,8 @@ def _inspect_mcp_targets(
     agy_config: str | Path | None = None,
     claude_config: str | Path | None = None,
     codex_config: str | Path | None = None,
+    dsh_dir: str | Path | None = None,
+    dsh_profiles: list[str] | tuple[str, ...] = ("desktop", "web", "headless"),
     home_dir: Path | None = None,
 ) -> dict[str, Any]:
     home = home_dir or Path.home()
@@ -2321,6 +2466,25 @@ def _inspect_mcp_targets(
             }
         except Exception as exc:
             out[name] = {"exists": True, "configured": False, "path": str(p), "error": str(exc)}
+
+    dsh_root = Path(dsh_dir) if dsh_dir else (home / ".dsh")
+    dsh_info: dict[str, Any] = {}
+    for prof in dsh_profiles:
+        p = dsh_root / "profiles" / prof / "cordis.patch.yml"
+        if not p.is_file():
+            dsh_info[prof] = {"exists": False, "configured": False, "path": str(p)}
+            continue
+        try:
+            raw = p.read_text(encoding="utf-8")
+            configured = bool(re.search(r"(?m)^[ \t]*- id:\s*mcp-web-gateway\b", raw))
+            dsh_info[prof] = {"exists": True, "configured": configured, "path": str(p)}
+        except Exception as exc:
+            dsh_info[prof] = {"exists": True, "configured": False, "path": str(p), "error": str(exc)}
+    out["dsh"] = {
+        "exists": any(v.get("exists") for v in dsh_info.values()),
+        "configured": all(v.get("configured") for v in dsh_info.values() if v.get("exists")) and any(v.get("exists") for v in dsh_info.values()),
+        "profiles": dsh_info,
+    }
     return out
 
 
@@ -2330,6 +2494,7 @@ def run_doctor(
     agy_config: str | Path | None = None,
     claude_config: str | Path | None = None,
     codex_config: str | Path | None = None,
+    dsh_dir: str | Path | None = None,
     tcp_probe_fn: Callable[[str, int, float], tuple[bool, float, str]] | None = None,
     home_dir: Path | None = None,
     include_home: bool = True,
@@ -2350,7 +2515,13 @@ def run_doctor(
     sx_ok, sx_lat, sx_err = probe_fn(sx_host, sx_port, probe_ms)
 
     health = summarize_gateway_health(target_dir, config=config)
-    mcp = _inspect_mcp_targets(agy_config=agy_config, claude_config=claude_config, codex_config=codex_config, home_dir=home_dir)
+    mcp = _inspect_mcp_targets(
+        agy_config=agy_config,
+        claude_config=claude_config,
+        codex_config=codex_config,
+        dsh_dir=dsh_dir,
+        home_dir=home_dir,
+    )
     return {
         "ok": True,
         "python": sys.version.split()[0],
@@ -2405,9 +2576,10 @@ def main() -> int:
     p_init.add_argument("--with-searxng", action="store_true")
     p_init.add_argument("--force", action="store_true")
 
-    p_inst = sub.add_parser("install-mcp", help="Mount web-gateway stdio MCP into Antigravity, Claude Code, and/or Codex")
-    p_inst.add_argument("--targets", default="agy,claude,codex", help="Comma-separated: agy,claude,codex")
-    p_inst.add_argument("--all", action="store_true", help="Install into all 3 supported hosts (agy,claude,codex)")
+    p_inst = sub.add_parser("install-mcp", help="Mount web-gateway stdio MCP into Antigravity, Claude Code, Codex, and/or DeepSeek Harness")
+    p_inst.add_argument("--targets", default="agy,claude,codex,dsh", help="Comma-separated: agy,claude,codex,dsh")
+    p_inst.add_argument("--all", action="store_true", help="Install into all 4 supported hosts (agy,claude,codex,dsh)")
+    p_inst.add_argument("--dsh-profiles", default="desktop,web,headless", help="Comma-separated DSH profiles: desktop,web,headless")
     p_inst.add_argument("--command", default="")
     p_inst.add_argument("--mcp-state-dir", default="", help="Optional fixed --state-dir arg embedded into MCP args")
     p_inst.add_argument("--dry-run", action="store_true")
@@ -2428,13 +2600,15 @@ def main() -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
     if args.cmd == "install-mcp":
-        tgts = ("agy", "claude", "codex") if args.all else [t.strip().lower() for t in str(args.targets).split(",") if t.strip()]
+        tgts = ("agy", "claude", "codex", "dsh") if args.all else [t.strip().lower() for t in str(args.targets).split(",") if t.strip()]
+        dsh_profs = [p.strip() for p in str(args.dsh_profiles).split(",") if p.strip()] or ["desktop", "web", "headless"]
         res = install_mcp_configs(
             targets=tgts,
             command=args.command or None,
             state_dir=args.state_dir,
             custom_state_dir_arg=args.mcp_state_dir or None,
             dry_run=bool(args.dry_run),
+            dsh_profiles=dsh_profs,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1

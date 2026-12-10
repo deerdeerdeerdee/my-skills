@@ -591,6 +591,78 @@ class PackagingBootstrapTests(unittest.TestCase):
             self.assertTrue(doc["mcp_targets"]["claude"]["configured"])
             self.assertTrue(doc["mcp_targets"]["codex"]["configured"])
 
+    def test_14_install_mcp_dsh_profiles_preserves_comments_and_off_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            sdir = home / ".web-gateway"
+            dsh_dir = home / ".dsh"
+            for prof in ("desktop", "web", "headless"):
+                pdir = dsh_dir / "profiles" / prof
+                pdir.mkdir(parents=True)
+                sample = (
+                    "- id: agent-default-model # magpie\n"
+                    "  config:\n"
+                    '    reasoningEfforts:\n'
+                    '      "off": none\n'
+                    "      high: high\n"
+                )
+                if prof == "desktop":
+                    sample += (
+                        "- insert:\n"
+                        "    - id: mcp-cua-driver\n"
+                        '      name: "@deepseek-ai/dsh-mcp-client"\n'
+                        "      config:\n"
+                        "        transport: stdio\n"
+                        "        serverName: cua-driver\n"
+                        '        command: "C:/cua/cua-driver.exe"\n'
+                        "        args:\n"
+                        "          - mcp\n"
+                    )
+                (pdir / "cordis.patch.yml").write_text(sample, encoding="utf-8")
+
+            res = wg.install_mcp_configs(
+                targets=("dsh",),
+                command=r"C:\Users\demo\.local\bin\web-gateway.EXE",
+                state_dir=sdir,
+                dsh_dir=dsh_dir,
+                dry_run=False,
+                home_dir=home,
+            )
+            self.assertTrue(res["ok"])
+            for prof in ("desktop", "web", "headless"):
+                txt = (dsh_dir / "profiles" / prof / "cordis.patch.yml").read_text(encoding="utf-8")
+                self.assertIn("# magpie", txt)
+                self.assertIn('"off": none', txt)
+                self.assertIn("- id: mcp-web-gateway", txt)
+                self.assertIn('command: "C:/Users/demo/.local/bin/web-gateway.EXE"', txt)
+                if prof == "desktop":
+                    self.assertIn("- id: mcp-cua-driver", txt)
+
+            # Idempotent re-run updates in place without duplicating mcp-web-gateway
+            res2 = wg.install_mcp_configs(
+                targets=("dsh",),
+                command=r"C:\Users\demo\.local\bin\web-gateway-v2.EXE",
+                state_dir=sdir,
+                dsh_dir=dsh_dir,
+                dry_run=False,
+                home_dir=home,
+            )
+            self.assertTrue(res2["ok"])
+            desk_txt = (dsh_dir / "profiles" / "desktop" / "cordis.patch.yml").read_text(encoding="utf-8")
+            self.assertEqual(desk_txt.count("- id: mcp-web-gateway"), 1)
+            self.assertIn("web-gateway-v2.EXE", desk_txt)
+
+            doc = wg.run_doctor(
+                state_dir=sdir,
+                dsh_dir=dsh_dir,
+                tcp_probe_fn=lambda h, p, t: (False, 5.0, "offline"),
+                home_dir=home,
+                include_home=False,
+            )
+            self.assertTrue(doc["mcp_targets"]["dsh"]["configured"])
+            for prof in ("desktop", "web", "headless"):
+                self.assertTrue(doc["mcp_targets"]["dsh"]["profiles"][prof]["configured"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

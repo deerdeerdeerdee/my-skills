@@ -1,62 +1,92 @@
-# My Skills
+# My Skills — Personal Cross-Agent Toolkit (Skills · CLIs · MCP Servers)
 
-Reusable personal skills for Codex, Claude Code, Cursor and other agents that support `SKILL.md`.
+Single source of truth for personal reusable AI agent capabilities across **Antigravity (`agy` Desktop & CLI)**, **Codex (Desktop & CLI)**, **Claude Code**, and **DeepSeek Harness (`dsh` desktop / web / headless)**.
 
-## Available Skills
+> **Why the repo keeps the `my-skills` name and flat top-level skill directories**: `npx skills add deerdeerdeerdee/my-skills` and global `.skill-lock.json` discovery expect `<repo>/<skill-name>/SKILL.md` at the root. Keeping the repository name and flat top-level layout preserves 100% compatibility while letting each runtime tool live cleanly in its own isolated sub-package (`pyproject.toml`).
 
-| Skill | Description |
-|-------|-------------|
-| [agent-browser-local](./agent-browser-local) | Fixed local login profile and mode-selection conventions for the native agent-browser CLI |
-| [soho-opportunity-discovery](./soho-opportunity-discovery) | Sourcing opportunity research, including specified product-to-market validation, buyer/SKU evidence and outreach drafts, with on-demand search/browser routing |
-| [layered-documentation-governance](./layered-documentation-governance) | Converge repository docs with implementation in the same change and retire superseded content |
-| [video2agent-cli](./video2agent-cli) | Operate the local `video2agent` CLI (`--json`) for zero-download creator triage, transcription, on-demand OCR, and keyframes |
-| [video-knowledge-ingest](./video-knowledge-ingest) | Repo-aware video & primary-text learning pipeline with PEP 723 `uv run` guardrails (`knowledge_guard.py`) |
-| [skill-creator](./skill-creator) | Cross-OS, cross-Agent, autonomous-first skill creation, refactoring, A/B behavioral benchmarking, routing eval, and quality gating |
-| [knowledge-kit-bootstrap](./knowledge-kit-bootstrap) | Cross-OS bootstrap and distribution guide (`uv` + Python >=3.12 + `npx skills add`) without preset domain directories |
-| [multi-agent-scheduler](./multi-agent-scheduler) | Repo-hosted deterministic scheduler (`UTC` + `CRON_TZ` DST) with async ticks, per-runner model/effort profiles (`agy`/`dsh`/`codex`/`claude`), dynamic `dsh` provider discovery (`max` thinking overlay + `deepseek-official` switch), SQLite slot locks, clean retirement, and plugin export |
-| [deep-research](./deep-research) | Channel-agnostic, multi-perspective DeepResearch workflow with compressed worker synthesis, adaptive contradiction follow-up, and strict citation auditing |
-| [agent-web-gateway](./agent-web-gateway) | Cross-agent global `web-gateway` CLI and 4-tool stdio MCP setup, zero-cost-first multi-provider routing, TUN/proxy diagnostics, and SearXNG/quota management |
+---
 
-## Installation
+## Architecture Map (What Lives in Git vs. Local Machine)
 
-### Install `knowledge-guard`, `web-gateway` & `agent-scheduler` CLIs globally (recommended across multiple repos)
+| Layer | Assets | Distribution / Storage |
+|---|---|---|
+| **1. MCP Servers + Companion Skill** | [`agent-web-gateway`](./agent-web-gateway) (`web-gateway` / `wgate`) | Isolated `uv tool` sub-package (`#subdirectory=agent-web-gateway`) + `SKILL.md` |
+| **2. Global CLIs + Companion Skill** | [`video-knowledge-ingest`](./video-knowledge-ingest) (`knowledge-guard` / `kguard`)<br>[`multi-agent-scheduler`](./multi-agent-scheduler) (`agent-scheduler` / `asched`) | Isolated `uv tool` packages (root `pyproject.toml` and `#subdirectory=multi-agent-scheduler`) + `SKILL.md` |
+| **3. Instruction-Only Skills** | [`agent-browser-local`](./agent-browser-local) · [`deep-research`](./deep-research) · [`knowledge-kit-bootstrap`](./knowledge-kit-bootstrap) · [`layered-documentation-governance`](./layered-documentation-governance) · [`skill-creator`](./skill-creator) · [`soho-opportunity-discovery`](./soho-opportunity-discovery) · [`video2agent-cli`](./video2agent-cli) | Installed via `npx skills add deerdeerdeerdee/my-skills` (`--copy`) |
+| **4. Machine-Local State *(Never in Git)*** | `~/.web-gateway/` (`.env`, `web_gateway.db`, `backups/`) · `~/.agent-scheduler/` (profiles, logs, locks) · Host IDE MCP configs (`~/.gemini/config/mcp_config.json`, `~/.claude.json`, `~/.codex/config.toml`, `~/.dsh/profiles/*/cordis.patch.yml`) | Bootstrapped per machine via `init` / `install-mcp`; secrets transferred out-of-band |
+
+---
+
+## Available Components
+
+| Component | Kind | Description |
+|---|---|---|
+| [agent-web-gateway](./agent-web-gateway) | **MCP + CLI + Skill** | Cross-agent global `web-gateway` CLI and 4-tool stdio MCP server (`web_search` / `web_fetch` / `web_maps_search` / `web_quota_status`), zero-cost-first multi-provider routing, SQLite caching, budget circuit breaking, TUN/proxy diagnostics, and 4-host `install-mcp` (`agy`/`claude`/`codex`/`dsh`) |
+| [multi-agent-scheduler](./multi-agent-scheduler) | **CLI + Web UI + Skill** | Repo-hosted deterministic scheduler (`UTC` + `CRON_TZ` DST) with async ticks, per-runner model/effort profiles (`agy`/`dsh`/`codex`/`claude`), dynamic `dsh` provider discovery, SQLite slot locks, clean retirement, and local Web console (`asched ui`) |
+| [video-knowledge-ingest](./video-knowledge-ingest) | **CLI + Skill** | Repo-aware video & primary-text learning pipeline with `knowledge-guard` (`kguard`) deterministic gates (`check-anchors`, `check-skill`, `check-handoff`, `setup-repo`) |
+| [deep-research](./deep-research) | Skill | Channel-agnostic, multi-perspective DeepResearch workflow with compressed worker synthesis, adaptive contradiction follow-up, and strict citation auditing |
+| [skill-creator](./skill-creator) | Skill | Cross-OS, cross-Agent, autonomous-first skill creation, refactoring, A/B behavioral benchmarking, routing eval, and quality gating |
+| [video2agent-cli](./video2agent-cli) | Skill | Operate the local `video2agent` CLI (`--json`) for zero-download creator triage, transcription, on-demand OCR, and keyframes |
+| [knowledge-kit-bootstrap](./knowledge-kit-bootstrap) | Skill | Cross-OS bootstrap and distribution guide (`uv` + Python >=3.12 + `npx skills add`) without preset domain directories |
+| [layered-documentation-governance](./layered-documentation-governance) | Skill | Converge repository docs with implementation in the same change and retire superseded content |
+| [agent-browser-local](./agent-browser-local) | Skill | Fixed local login profile and mode-selection conventions for the native agent-browser CLI |
+| [soho-opportunity-discovery](./soho-opportunity-discovery) | Skill | Sourcing opportunity research, including specified product-to-market validation, buyer/SKU evidence and outreach drafts, with on-demand search/browser routing |
+
+---
+
+## Installation & Machine Bootstrap
+
+### 1. Install Isolated Global CLIs & MCP Servers (`uv tool`)
+
+Each runtime tool installs into its **own isolated `uv tool` venv** so upgrading `knowledge-guard` or `agent-scheduler` never hits Windows file locks from a long-running `web-gateway` MCP server:
 
 ```bash
 uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"
+uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirectory=agent-web-gateway"
 uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirectory=multi-agent-scheduler"
 ```
 
 After installation:
-- `knowledge-guard` (alias `kguard`) works directly in any repo (`knowledge-guard doctor`, `knowledge-guard check-skill --path .agents/skills --repo-root .`, `knowledge-guard setup-repo --root . --with-commands --with-hooks`, `knowledge-guard check-handoff`).
-- `web-gateway` (alias `wgate`) provides one machine-wide `~/.web-gateway/` search/fetch cache, budget circuit-breaker ledger, and 4-tool stdio MCP server across Antigravity, Claude Code, Codex, and DeepSeek Harness:
+- **`web-gateway` (`wgate`)** — unified search/fetch gateway & 4-tool stdio MCP server across Antigravity, Claude Code, Codex, and DeepSeek Harness (`desktop` / `web` / `headless`):
   ```bash
   web-gateway init --with-searxng
   web-gateway install-mcp --all --dry-run
   web-gateway install-mcp --all
   web-gateway doctor
   ```
-- `agent-scheduler` (alias `asched`) runs in its own isolated tool venv (`agent-scheduler` / `asched`) to manage three-layer profiles (`~/.agent-scheduler/`), upstream `dsh` provider pools & concurrency semaphores, L1/L2/L3 quality gates, and the on-demand local Web console (`asched ui`) across registered repos.
-`uv tool upgrade knowledge-guard` and `uv tool upgrade agent-scheduler` update the CLIs independently across all repos. The bundled PEP 723 script paths (`uv run .agents/skills/video-knowledge-ingest/scripts/knowledge_guard.py`, `uv run agent-web-gateway/scripts/web_gateway.py`, and `uv run multi-agent-scheduler/scripts/scheduler_ctl.py`) remain 100% compatible as zero-install fallbacks.
+- **`knowledge-guard` (`kguard`)** — repo guardrails & skill QA (`knowledge-guard doctor`, `check-skill`, `setup-repo`, `check-handoff`).
+- **`agent-scheduler` (`asched`)** — three-layer profile router, headless multi-agent failover, and on-demand Web console (`asched ui`).
 
-### Install skill instructions
+Independent upgrades:
+```bash
+uv tool upgrade knowledge-guard
+uv tool upgrade agent-web-gateway
+uv tool upgrade agent-scheduler
+```
+
+The bundled PEP 723 script paths (`uv run video-knowledge-ingest/scripts/knowledge_guard.py`, `uv run agent-web-gateway/scripts/web_gateway.py`, and `uv run multi-agent-scheduler/scripts/scheduler_ctl.py`) remain 100% compatible as zero-install fallbacks.
+
+### 2. Recommended Cross-Agent MCP Baseline
+
+For consistent behavior across Antigravity, Codex, Claude Code, and DeepSeek Harness without tool conflicts or `npx` wrapper chains:
+- **`web-gateway`** (stdio): Sole default web search & fetch gateway (routes Python L1 / Jina / optional SearXNG / Tavily / Exa / Bright Data / DeepSeek / Firecrawl scrape with shared cache and budget caps). Do **not** mount duplicate standalone `exa`, `tavily`, or `brightdata` MCPs alongside it.
+- **`cua-driver`** (stdio): Native Windows/macOS desktop GUI automation (`cua-driver update --apply` to upgrade).
+- **`firecrawl-mcp`** *(optional L4 fallback)*: Only if you need Firecrawl-exclusive `map` / `crawl` / `branding`; install globally (`npm install -g firecrawl-mcp`) and invoke directly via `node <global>/firecrawl-mcp/dist/index.js` instead of `npx -y`.
+- Keep host-specific built-ins untouched (e.g., Codex's `node_repl`).
+
+### 3. Install Skill Instructions
 
 ```bash
 npx skills add deerdeerdeerdee/my-skills@<skill-name>
 ```
 
-Example (install into current project):
+Install `skill-creator` or `agent-web-gateway` globally (`--copy` prevents Windows symlink issues):
 
 ```bash
-npx skills add deerdeerdeerdee/my-skills@layered-documentation-governance
+npx --yes skills add deerdeerdeerdee/my-skills --skill skill-creator agent-web-gateway -g -a antigravity claude-code --copy -y
 ```
 
-Install `skill-creator` globally so any workspace on the machine can create, refactor, and A/B-gate skills on demand:
-
-```bash
-npx --yes skills add deerdeerdeerdee/my-skills --skill skill-creator -g -a antigravity claude-code --copy -y
-```
-
-Install the Video & Text Knowledge Engineering toolkit into a target repo root (`--copy` prevents Windows symlink issues):
+Install the Video & Text Knowledge Engineering toolkit into a target repo root:
 
 ```bash
 cd <target-repo>
@@ -64,49 +94,46 @@ npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-kno
 knowledge-guard setup-repo --root . --with-commands --with-hooks
 ```
 
-### Zero-Pollution Scope Across Agents & Repos
+### 4. Zero-Pollution Scope Across Agents & Repos
 
-Keep the knowledge toolkit strictly opt-in per repository (`knowledge-guard setup-repo --root . --with-commands --with-hooks`) rather than installing a global IDE plugin: universal skills (`video-knowledge-ingest`, `knowledge-kit-bootstrap`) and the `knowledge-guard` CLI work identically across Antigravity, DeepSeek Harness (DSH), Claude Code, and Codex, while pure software repositories pay zero prompt-token or Stop-hook overhead.
+Keep the knowledge toolkit strictly opt-in per repository (`knowledge-guard setup-repo --root . --with-commands --with-hooks`) rather than installing a global IDE plugin: universal skills (`video-knowledge-ingest`, `knowledge-kit-bootstrap`) and `knowledge-guard` work identically across Antigravity, DeepSeek Harness, Claude Code, and Codex, while pure software repositories pay zero prompt-token or Stop-hook overhead.
 
-### Local browser setup
+### 5. Local Browser Setup & Manual Install
 
-Install the official agent-browser skill, CLI and browser through the upstream instructions. Then install `agent-browser-local` as ordinary skill instructions; no additional runtime or wrapper is required. See its [installation and migration guide](./agent-browser-local/README.md) for the fixed profile convention and user-level discovery rule. Installing skills does not grant operating-system permissions.
+- **Local browser (`agent-browser-local`)**: Install the official `agent-browser` skill, CLI, and browser through upstream instructions, then install `agent-browser-local` as ordinary skill instructions (see [agent-browser-local/README.md](./agent-browser-local/README.md)).
+- **Manual instruction-only install**:
+  ```bash
+  git clone https://github.com/deerdeerdeerdee/my-skills.git
+  cp -r my-skills/<skill-name> ~/.claude/skills/
+  ```
 
-### Manual instruction-only installation
-
-```bash
-git clone https://github.com/deerdeerdeerdee/my-skills.git
-cp -r my-skills/<skill-name> ~/.claude/skills/
-```
+---
 
 ## Iterating & Upgrading Installed Repositories
 
 Keep generic capabilities decoupled from business workspaces using a three-tier loop:
 
-1. **Prototype & verify** new workflows in your sandbox repo (`agent_daily_chat`), never inside a production business repo (`foreign-trade`, etc.).
-2. **Publish generic updates here** (`my-skills`), run `uv run video-knowledge-ingest/scripts/test_knowledge_guard.py -v`, `uv run --with pyyaml agent-web-gateway/scripts/test_web_gateway.py -v`, and `check-skill`, then push to GitHub.
-3. **Sync into target repositories** (from each target repo root):
-   - **Global guardrail CLI upgrade** (updates `knowledge-guard` / `kguard` across all repos in one step):
-     ```bash
-     uv tool upgrade knowledge-guard
-     ```
-   - **New repository (0 -> 1)**: Run the `npx skills add ... --copy -y` + `setup-repo --root . --with-commands` snippet above.
-   - **Already-onboarded repository — routine skill/prompt update** (refreshes both `.agents/skills/` and `.claude/skills/` with zero Git diff in the business repo; run `npx --yes skills update -g -y` to refresh global `skill-creator`):
+1. **Prototype & verify** new workflows in a sandbox repo, never inside a production business repo.
+2. **Publish generic updates here** (`my-skills`), run:
+   ```bash
+   uv run video-knowledge-ingest/scripts/test_knowledge_guard.py -v
+   uv run --with pyyaml agent-web-gateway/scripts/test_web_gateway.py -v
+   knowledge-guard check-skill --path .
+   ```
+   then commit and push to GitHub.
+3. **Sync into target machines & repositories**:
+   - **Global CLI / MCP upgrades**: `uv tool upgrade knowledge-guard` / `uv tool upgrade agent-web-gateway` / `uv tool upgrade agent-scheduler`.
+   - **Already-onboarded repository — routine skill update**:
      ```bash
      npx --yes skills add deerdeerdeerdee/my-skills --skill video2agent-cli video-knowledge-ingest knowledge-kit-bootstrap skill-creator -a antigravity claude-code --copy -y
      ```
-     *(Under `--copy` mode, `npx --yes skills update ... -p -y` only updates `.agents/skills/`; if you run that instead, follow up with `setup-repo --upgrade` below to refresh `.claude/skills/`.)*
    - **Already-onboarded repository — entry rules or `.claude/commands/` update**:
      ```bash
      knowledge-guard setup-repo --root . --with-commands --upgrade
      ```
    - **Global plugin note**: If `video2agent-cli/SKILL.md` changed, sync any machine-global IDE plugin copy (such as `~/.gemini/config/plugins/video2agent/`).
 
-Keep one directory per skill and update the index above when adding or renaming skills. Never commit profiles, credentials, machine configuration, logs, backups, or runtime state into Git.
-
-## Contributing
-
-These are personal skills. Feel free to fork and adapt for your own use.
+Keep one directory per skill and update the index above when adding or renaming components. Never commit profiles, credentials, machine configuration, logs, backups, or runtime state into Git.
 
 ## License
 

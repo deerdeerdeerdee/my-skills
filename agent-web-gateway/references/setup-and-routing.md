@@ -37,19 +37,19 @@ All state lives in a single machine-wide directory (`$WEB_GATEWAY_HOME`, `$SOHO_
 ## 4. CLI Quick Reference
 
 ```bash
-# Install or upgrade globally across repos
-uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"
-uv tool upgrade knowledge-guard
+# Install or upgrade globally in its own isolated uv tool venv (never blocks knowledge-guard upgrades)
+uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirectory=agent-web-gateway"
+uv tool upgrade agent-web-gateway
 
 # Bootstrap ~/.web-gateway/ cleanly (optionally importing search keys & existing cache DB)
 web-gateway init --with-searxng
 web-gateway init --from-env path/to/.env --from-db path/to/web_gateway.db
 
-# Mount stdio MCP into Antigravity, Claude Code, and Codex (with automatic backups + TOML check)
+# Mount stdio MCP into Antigravity, Claude Code, Codex, and DeepSeek Harness (desktop/web/headless)
 web-gateway install-mcp --all --dry-run
 web-gateway install-mcp --all
 
-# Check transport, credentials (masked), SearXNG probe, cache, breakers, and MCP entries
+# Check transport, credentials (masked), SearXNG probe, cache, breakers, and MCP entries across all 4 hosts
 web-gateway doctor
 web-gateway quota
 web-gateway cache-purge
@@ -80,10 +80,10 @@ web-gateway cache-purge
 ### Two Seamless Cross-Machine Onboarding Paths
 
 1. **Path A — Same Owner Migrating to a Second Machine (Reuse Existing Quotas & Cache)**:
-   - Install globally (`uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"`).
+   - Install globally (`uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirectory=agent-web-gateway"`).
    - Transfer `~/.web-gateway/.env` securely (1Password / encrypted AirDrop / USB—**never commit keys to Git**) and optionally copy `~/.web-gateway/web_gateway.db`.
    - Run `web-gateway init --with-searxng`, `web-gateway install-mcp --all --dry-run`, `web-gateway install-mcp --all`, and `web-gateway doctor`.
 2. **Path B — Brand-New Machine or Collaborator Starting Fresh**:
-   - Install globally via `uv tool install`, then run `web-gateway init --with-searxng`.
+   - Install globally via `uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirectory=agent-web-gateway"`, then run `web-gateway init --with-searxng`.
    - Register free keys from the matrix above (minimum recommended trio: **Tavily + Exa + Bright Data**, `$0` recurring without credit card; even with zero keys, `python_l1 + jina_l2` works immediately) and paste them into `~/.web-gateway/.env`.
    - Mount host MCPs (`web-gateway install-mcp --all`) and verify with `web-gateway doctor`.
