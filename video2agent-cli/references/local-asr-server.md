@@ -25,3 +25,4 @@ Inspect installed `<v2a-site-packages>/video2agent/cloud.py` before writing auto
   1. Logon server task (`-AtLogOn`, `-ExecutionTimeLimit ([TimeSpan]::Zero)`, `-RestartCount 3`, `-MultipleInstances IgnoreNew`).
   2. One-shot config switchover task (with `-StartWhenAvailable` so wake/boot catches up automatically if the machine was asleep at cutover time).
 - Expose a tiny control script (`manage.ps1`) supporting `status | start | stop | unload | switch-now` where `start` delegates to `Start-ScheduledTask` when the task exists.
+- **Safe `video2agent` upgrades on Windows**: Because the running sidecar locks `<v2a-tool-scripts>/pythonw.exe` and bundled DLLs, always run `manage.ps1 stop` -> `uv tool upgrade video2agent` -> `manage.ps1 start` -> `manage.ps1 status` + `video2agent doctor --json` (and verify `sherpa_onnx.OfflineRecognizer.from_qwen3_asr` + `av<17` remain intact).

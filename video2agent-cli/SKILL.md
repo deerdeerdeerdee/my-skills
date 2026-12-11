@@ -1,6 +1,6 @@
 ---
 name: video2agent-cli
-description: Operate the local `video2agent` CLI (`v2a`) via shell commands with `--json` to discover, preview, triage, ingest, transcribe, run on-demand OCR, extract keyframes, inspect UI motion, compare videos, and retrieve timestamped evidence from YouTube, Bilibili, Douyin, or local video files. Use in terminal/IDE agents without a native Video2Agent plugin or MCP server whenever the user shares a video URL/ID, creator profile, playlist/collection, local recording, or asks what happens or appears on screen. When the host already provides a native `video2agent` tool (e.g., DeepSeek Harness) or Video2Agent MCP tools, defer normal video workflows to those host tools and only use this CLI skill for CLI-only tasks such as `stats`, `gc`, exporting keyframes to a repo path via `frames --out`, `models` maintenance, or diagnosing plugin failures.
+description: Operate the local `video2agent` CLI (`v2a`, v0.6.0+) with `--json` to discover, preview, triage, ingest (including burned-in hardsub OCR), transcribe, run on-demand OCR, extract keyframes, inspect UI motion, compare videos, and retrieve timestamped evidence from YouTube, Bilibili, Douyin, or local video files. Use in terminal/IDE agents without a native Video2Agent plugin or MCP server whenever the user shares a video URL/ID, creator profile, playlist, or local recording. When the host already provides a native `video2agent` tool (e.g., DeepSeek Harness) or MCP tools, defer normal tasks there and use this skill only for CLI-only ops (`stats`, `gc`, `frames --out`, `models`, `doctor`). Do NOT use for full multi-video repo knowledge distillation into Markdown docs (use video-knowledge-ingest) or non-video web research (use deep-research).
 ---
 
 # Video2Agent CLI
@@ -19,10 +19,10 @@ Use this shell CLI skill only when:
 
 ## Cross-OS Setup & Pre-flight
 
-`video2agent` is an Apache-2.0 Python CLI (`Harm0ny-AI/Video2Agent`, `v0.5.0+`). Install or upgrade official releases on **Windows / macOS / Linux**:
+`video2agent` is an Apache-2.0 Python CLI (`Harm0ny-AI/Video2Agent`, `v0.6.0+`). Install or upgrade official releases on **Windows / macOS / Linux**:
 
-- **Install FFmpeg + CLI**: install FFmpeg (`winget install Gyan.FFmpeg` / `brew install ffmpeg` / `sudo apt install -y ffmpeg`), then `uv tool install --with "av<17" "video2agent[asr,fast-asr,ocr,browser]"` (`fast-asr` adds 4-tier `sherpa-onnx` local ASR with `sensevoice` ~229 MB default, `parakeet-v3`, `whisper-turbo`, `firered-asr`; `asr` + `av<17` preserves `faster-whisper` compatibility; Windows/macOS also include built-in OS OCR without `[ocr]`)
-- **Sync upstream updates**: `uv tool upgrade video2agent` (or `--force` reinstall if a previous receipt pinned a version; from `main`: `uv tool install --python 3.12 --with "av<17" "video2agent[asr,fast-asr,ocr,browser] @ https://github.com/Harm0ny-AI/Video2Agent/archive/refs/heads/main.zip" --force`)
+- **Install FFmpeg + CLI**: install FFmpeg (`winget install Gyan.FFmpeg` / `brew install ffmpeg` / `sudo apt install -y ffmpeg`), then `uv tool install --with "av<17" "video2agent[asr,fast-asr,ocr,browser]"` (`fast-asr` adds 4-tier `sherpa-onnx` local ASR with `sensevoice` ~229 MB default, `parakeet-v3`, `whisper-turbo`, `firered-asr`; `asr` + `av<17` preserves `faster-whisper` compatibility; `0.6.0+` also bundles built-in `lite_ocr` PP-OCRv4 + burned-in subtitle OCR `hardsub_ocr` via `onnxruntime`, and `yt-dlp[default]` with automatic Node JS challenge fallback)
+- **Sync upstream updates safely**: before running `uv tool upgrade video2agent` on Windows, stop any background local ASR sidecar holding `<v2a-tool-scripts>/pythonw.exe` to avoid file-lock errors, then restart it after `video2agent doctor --json` passes. If DeepSeek Harness is also installed, sync every DSH profile (`desktop`, `headless`, `web`) with `dsh plugin --profile <name> add dsh-video2agent@latest` instead of clicking DSH's pip engine-upgrade button (which bypasses `uv` and may drop `av<17`). For `main` builds: `uv tool install --python 3.12 --with "av<17" "video2agent[asr,fast-asr,ocr,browser] @ https://github.com/Harm0ny-AI/Video2Agent/archive/refs/heads/main.zip" --force`.
 - **Optional / Settings UI**: `video2agent models setup`, `video2agent ui --no-open`, `video2agent biliauth`, `video2agent douyin login` (persists session under `~/.video2agent/browser-profiles/douyin`)
 
 Check readiness anytime with `video2agent doctor --json`. If local ASR fallback fails with `E_ASR: Local speech recognition failed.` while PyAV `>=17` is installed, pin `av<17` in the tool venv (`uv pip install --python <v2a-python> "av<17"`).
@@ -42,7 +42,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 | | `video2agent resolve "<url>" --json` | `--community`, `--playlist` | Preview title/cover/duration, chapters, Bilibili parts/collections, YouTube playlists, and optional top comments/danmaku without downloading |
 | | `video2agent douyin videos --url "<url-or-sec_uid>" --json` | `--tab {works,likes,favorites}`, `--limit` | List creator's Douyin works for pre-ingest triage |
 | | `video2agent account <action> --json` | `status`, `folders`, `favorites`, `history`, `--folder`, `--limit` | Read Bilibili account library |
-| **Ingest (Serial Only)** | `video2agent ingest "<source>" --json` | `--profile {auto,fast,standard,deep,source_only}`, `--media {auto,lazy,full}`, `--cookies`, `--language`, `--collection`, `--detach`, `--wait` | Download/index one video at a time (**never run concurrent ingests**) |
+| **Ingest (Serial Only)** | `video2agent ingest "<source>" --json` | `--profile {auto,fast,standard,deep,source_only}`, `--media {auto,lazy,full}`, `--cookies`, `--language`, `--collection`, `--detach` / `--bg`, `--wait` | Download/index one video at a time (**never run concurrent ingests**; `0.6.0+` lets captioned clips finish without waiting behind long uncaptioned jobs and reads burned-in subtitles via `VIDEO2AGENT_HARDSUB_OCR=auto\|always\|off`) |
 | | `video2agent jobs --json` | `--id`, `--wait`, `--wait-for {ready,transcript}` | Check or wait for detached ingest jobs |
 | **Read & Search** | `video2agent list --json` | `--limit` | List already indexed videos in `~/.video2agent` |
 | | `video2agent overview <video_id> --json` | — | Metadata, chapters, segment/OCR counts, capabilities |
@@ -67,7 +67,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 2. **Short vs. long video reading**:
    - Clips under ~6 minutes: call `video2agent transcript <id> --compact --json` directly.
    - Longer videos: call `video2agent digest <id> --compact --json` first, then paginate `transcript` with `--start` / `--end` or search with `--queries`.
-3. **`ingest` does NOT run full-video frame OCR**: On-screen text is read on demand unless `ocr-index` / `ocr-window` is used. Whenever a video shows tables, slides, chat logs, or UI screens, explicitly inspect with `evidence --at <t> --json` or `ocr-window --start <s> --end <e> --json`.
+3. **`ingest` does NOT run full-video frame OCR**: On-screen text outside burned-in subtitle bands (`hardsub_ocr`) is read on demand unless `ocr-index` / `ocr-window` is used. Whenever a video shows tables, slides, chat logs, or UI screens, explicitly inspect with `evidence --at <t> --json` or `ocr-window --start <s> --end <e> --json`.
 4. **Read frames visually when needed**: Use `frames <id> --at <t> --out <scratch_path>` (or `--sheet`) and view the exported image with `read_file` if OCR confidence is low (`OCR_LOW_CONFIDENCE`).
 5. **Respect ASR noise**: Preserve raw ASR quotes in evidence notes and normalize proper nouns/brand names separately so speech errors and ASR mishearings stay distinguishable.
 6. **Never fabricate on error**: If any command outputs `{"ok": false, "error": ...}` or fails login/anti-bot checks, report the exact `code`, `message`, and `remedy` and stop. Never bypass login/CAPTCHA gates.
