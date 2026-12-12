@@ -2571,7 +2571,6 @@ def _upsert_codex_mcp_toml(raw_text: str, cmd: str, mcp_args: list[str]) -> str:
     section_block = "\n".join(
         [
             '[mcp_servers."web-gateway"]',
-            'type = "stdio"',
             f"command = {json.dumps(cmd)}",
             f"args = {json.dumps(mcp_args)}",
             "startup_timeout_sec = 20",

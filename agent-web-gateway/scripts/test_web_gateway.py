@@ -573,7 +573,11 @@ class PackagingBootstrapTests(unittest.TestCase):
             self.assertEqual(json.loads(agy.read_text(encoding="utf-8"))["mcpServers"]["web-gateway"]["args"], ["mcp"])
             self.assertEqual(json.loads(claude.read_text(encoding="utf-8"))["mcpServers"]["web-gateway"]["type"], "stdio")
             parsed_toml = tomllib.loads(codex.read_text(encoding="utf-8"))
-            self.assertEqual(parsed_toml["mcp_servers"]["web-gateway"]["command"], r"C:\Users\demo\.local\bin\web-gateway.exe")
+            codex_entry = parsed_toml["mcp_servers"]["web-gateway"]
+            self.assertNotIn("type", codex_entry)
+            self.assertEqual(codex_entry["command"], r"C:\Users\demo\.local\bin\web-gateway.exe")
+            self.assertEqual(codex_entry["args"], ["mcp"])
+            self.assertEqual(codex_entry["startup_timeout_sec"], 20)
             self.assertEqual(parsed_toml["mcp_servers"]["other"]["url"], "https://other.example/mcp")
             self.assertEqual(len(list((sdir / "backups").glob("*.bak"))), 3)
 
