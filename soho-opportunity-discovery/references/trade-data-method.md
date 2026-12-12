@@ -1,28 +1,21 @@
-# Trade Data Screening
+# 贸易数据筛选方法（大 C 小 B 正确用法）
 
-Use this reference when import/export statistics will affect product-market selection. The goal is a comparable market screen, not a buyer list, forecast, tariff ruling, or profit estimate.
+宏观贸易数据对个人外贸 SOHO 极有价值，但最容易踩中两个极端：**完全不看盲撞高关税死胡同**，或者**拿着大宗总代理的尺子误杀微观大 C 小 B 好生意**。
 
-## Define product codes
+---
 
-Describe material, function, form and intended use before selecting codes. Propose no more than three plausible HS6 candidates and document why each may fit. Verify heading text, section/chapter notes and exclusions in a current customs nomenclature source. National tariff lines can subdivide HS6 differently; retain ambiguity when the product cannot be classified confidently. Do not choose a code only because its trade value looks large.
+## 一、贸易数据只干三件事（不干第四件）
 
-## Query comparable data
+1. **验盘子存在**：用 UN Comtrade / ITC Trade Map / 中国海关统计平台看目标国近 3–5 年该 HS6 编码是否持续有真实进口规模（避免需求归零的伪品类）。
+2. **扫关税与政策雷区**：结合各国官方税则（USITC HTS / UK Trade Tariff / EU TARIC / ABF ChAFTA）查清 2026 实时综合关税、反倾销、保障税与双边自贸 0% 关税红利，优先绕开综合税率 >35% 且本地街价扛不住的市场。
+3. **辅助挑优胜国家**：同款产品在美/英/德/澳/中东/拉美税负和渠道垄断度差异极大（如某些品德国已被大连锁压成白菜价，反而是美国缺货高价；某些金属件美国 232 税 50%+，反而是英国 0%–2% 和澳洲 ChAFTA 0% 最肥）。
 
-Use an official or clearly documented source that exposes its query definition. Common starting points include [UN Comtrade](https://comtrade.un.org/) and [ITC Trade Map](https://www.trademap.org/Index.aspx); use the destination customs authority for current tariff lines and rates. For a given reporter and code, record:
+> **严禁干第四件事**：绝不能仅因“某国从中国进口该大类份额已超过 50%”或“近三年总进口额持平微缩”就直接枪毙一个大 C 小 B 细分机会。中国制造早就渗透全球，大盘多由大型进口商整柜贡献，微观小 B（门店/安装商/独立电商卖家）依然存在巨大的小单定制、组合打包与交期缝隙。
 
-- Import flow, reporter market and partner/origin, usually both World and China.
-- A consistent 3-5 year period, source release date, currency/value basis, net weight, supplementary quantity and unit.
-- Whether values are reporter or mirror data, reported or estimated, suppressed, revised, or missing.
-- HS revision and national-code differences, query parameters, retrieval date and source URL.
+---
 
-Compare value and quantity trends only when the year, code, reporter/partner and measurement unit are comparable. Do not calculate a trend across incompatible code revisions or mixed quantity units. Unit values are customs-value ratios, not retail prices, supplier quotes or attainable margins.
+## 二、20 分钟快查顺序
 
-## Separate market size from buying evidence
-
-Trade statistics can indicate imports, source-country composition and broad market movement. They do not identify the specific companies that buy, prove an individual lead imports, establish current demand, or show that Chinese supply is competitive. Use a separate discovery path such as local wholesale/retail directories, buyer RFQs, trade-show lists, project notices, importer records where lawful and sufficiently documented, or Google Maps plus business-source corroboration. Keep the discovery channel, validation sources and eventual contact route in separate fields.
-
-Check tariffs, preferential treatment, additional duties, product controls and importer-of-record responsibility in the destination's current official tariff/regulatory sources for the specific country, product description and origin. A trade database's HS classification or tariff estimate is a starting point, not a transaction-date compliance check.
-
-## Decision record
-
-For each candidate market, state the code and classification confidence, import value/quantity and time trend, China share when comparable, major data caveats, current official tariff source/date, local substitutes/channels, and the next evidence needed from actual companies. If classification, unit comparability, coverage or data provenance prevents ranking, report that the data cannot rank the markets. Never convert a macro import value into an estimated sales opportunity without explicit, defensible assumptions.
+1. 先定准确 6–8 位 HS 编码（多材质套装按组件分别查，警惕“纺织面 vs 塑料面”、“整机专件 vs 通用橡胶”差出 15–25 个点关税）。
+2. 查目标国官方关税与自贸协定原产地证减免（如中澳 ChAFTA、中智/中秘 FTA、GCC 统一 5%）。
+3. 迅速切回**微观验证**：查目标国本地竞品/批发商官网真实售价、缺货（backorder）与交期吐槽、海外大 C 小 B 独立站或平台差评，把宏观数据与微观痛点交叉印证后再做 Go/No-Go 裁决。

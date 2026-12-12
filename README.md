@@ -30,7 +30,7 @@ Single source of truth for personal reusable AI agent capabilities across **Anti
 | [knowledge-kit-bootstrap](./knowledge-kit-bootstrap) | Skill | Cross-OS bootstrap and distribution guide (`uv` + Python >=3.12 + `npx skills add`) without preset domain directories |
 | [layered-documentation-governance](./layered-documentation-governance) | Skill | Converge repository docs with implementation in the same change and retire superseded content |
 | [agent-browser-local](./agent-browser-local) | Skill | Fixed local login profile and mode-selection conventions for the native agent-browser CLI |
-| [soho-opportunity-discovery](./soho-opportunity-discovery) | Skill | Sourcing opportunity research, including specified product-to-market validation, buyer/SKU evidence and outreach drafts, with on-demand search/browser routing |
+| [soho-opportunity-discovery](./soho-opportunity-discovery) | Skill + CLI | Project-scoped foreign-trade SOHO product & market discovery (v2): MECE 16-belt China supply coverage, double-anchor anti-drift rules, 4-shard audit SOP, and zero-dependency `opportunity_ledger.py` CLI (`init`/`status`/`merge`/`audit-drift`/`export-csv`) |
 
 ---
 
