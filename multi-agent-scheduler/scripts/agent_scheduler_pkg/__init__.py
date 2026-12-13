@@ -13,6 +13,8 @@ from .config_store import (
     VALID_TARGET_MODES,
     add_profile_target,
     agy_model_supports_effort,
+    clean_stale_canary_tasks,
+    cleanup_task_global_refs,
     create_pool,
     create_profile,
     default_global_config,
@@ -84,10 +86,23 @@ from .quality_gate import (
     run_with_quality_gate,
     select_l3_audit_candidates,
 )
+from .oneshot_store import (
+    add_repo_oneshot_job,
+    cancel_repo_oneshot_job,
+    dispatch_repo_oneshot_now,
+    list_repo_oneshot_jobs,
+    parse_beijing_or_iso_to_utc,
+    parse_relative_delay,
+    process_due_standard_oneshot_jobs,
+    prune_repo_oneshot_jobs,
+    read_repo_oneshot_log_tail,
+)
 from .repo_adapter import (
     add_repo_task,
+    bulk_toggle_repo_tasks,
     edit_repo_task,
     inspect_repo,
+    restore_repo_task,
     retire_repo_task,
     set_repo_paused,
     toggle_repo_task,

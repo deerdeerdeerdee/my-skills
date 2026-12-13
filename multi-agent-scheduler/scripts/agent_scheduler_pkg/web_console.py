@@ -18,6 +18,8 @@ import webbrowser
 
 from .config_store import (
     agy_model_supports_effort,
+    clean_stale_canary_tasks,
+    cleanup_task_global_refs,
     create_pool,
     create_profile,
     delete_pool,
@@ -38,11 +40,21 @@ from .config_store import (
     set_task_route,
     unregister_repo,
 )
+from .oneshot_store import (
+    add_repo_oneshot_job,
+    cancel_repo_oneshot_job,
+    dispatch_repo_oneshot_now,
+    list_repo_oneshot_jobs,
+    prune_repo_oneshot_jobs,
+    read_repo_oneshot_log_tail,
+)
 from .quality_gate import build_profile_scorecard, count_audit_runs, list_audit_runs, prune_storage, record_l3_spot_audit
 from .repo_adapter import (
     add_repo_task,
+    bulk_toggle_repo_tasks,
     edit_repo_task,
     inspect_repo,
+    restore_repo_task,
     retire_repo_task,
     set_repo_paused,
     toggle_repo_task,
@@ -713,6 +725,21 @@ def _make_handler(ctx: ConsoleContext):
                         },
                     )
                     return
+                if parsed.path == "/api/oneshot/logs":
+                    slug = (query.get("repo") or [""])[0].strip()
+                    jid = (query.get("id") or [""])[0].strip()
+                    try:
+                        lines_n = int((query.get("lines") or ["80"])[0] or "80")
+                    except ValueError:
+                        lines_n = 80
+                    cfg = load_global_config(ctx.global_dir, create_if_missing=False)
+                    meta = (cfg.get("repos") or {}).get(slug)
+                    if not meta:
+                        self._send_json(404, {"ok": False, "error": f"Unknown repo: {slug}"})
+                        return
+                    res = read_repo_oneshot_log_tail(meta, jid, lines=lines_n)
+                    self._send_json(200 if res.get("ok") else 404, res)
+                    return
                 self._send_json(404, {"ok": False, "error": f"Unknown API endpoint: {parsed.path}"})
                 return
 
@@ -789,6 +816,14 @@ def _make_handler(ctx: ConsoleContext):
                 if path == "/api/task/toggle":
                     res = toggle_repo_task(meta, tid, bool(body.get("enabled")))
                     return (200 if res.get("ok") else 404), res
+                if path == "/api/task/bulk-toggle":
+                    tids = body.get("task_ids") if isinstance(body.get("task_ids"), list) else []
+                    res = bulk_toggle_repo_tasks(meta, [str(x) for x in tids], bool(body.get("enabled")))
+                    return (200 if res.get("ok") else 400), res
+                if path == "/api/task/clean-stale-canary":
+                    snap_now = inspect_repo(meta, cfg, gdir)
+                    enabled_ids = {t["id"] for t in (snap_now.get("tasks") or []) if t.get("enabled")}
+                    return 200, clean_stale_canary_tasks(gdir, slug, enabled_ids, actor="web-ui")
                 if path == "/api/task/route":
                     out: dict[str, Any] = {"ok": True}
                     if "profile" in body or "escalation_profile" in body:
@@ -827,16 +862,28 @@ def _make_handler(ctx: ConsoleContext):
                         )
                     return 200, res
                 if path == "/api/task/edit":
+                    grp = body.get("group") if "group" in body else None
                     res = edit_repo_task(
                         meta,
                         tid,
                         cron=str(body.get("cron") or ""),
                         display_name=str(body.get("display_name") or ""),
                         purpose=str(body.get("purpose") or ""),
+                        group=str(grp) if grp is not None else None,
                     )
                     return (200 if res.get("ok") else 404), res
                 if path == "/api/task/retire":
-                    res = retire_repo_task(meta, tid, reason=str(body.get("reason") or ""))
+                    res = retire_repo_task(
+                        meta,
+                        tid,
+                        reason=str(body.get("reason") or ""),
+                        global_dir=gdir,
+                        slug=slug,
+                        actor="web-ui",
+                    )
+                    return (200 if res.get("ok") else 404), res
+                if path == "/api/task/restore":
+                    res = restore_repo_task(meta, tid, enable=bool(body.get("enable", True)))
                     return (200 if res.get("ok") else 404), res
                 if path == "/api/task/run":
                     dry = bool(body.get("dry_run", True))
@@ -846,6 +893,35 @@ def _make_handler(ctx: ConsoleContext):
                     else:
                         res = trigger_repo_task(meta, tid, dry_run=dry, force_profile=fprof, global_dir=gdir)
                     return (200 if res.get("ok") else 400), res
+
+            if path.startswith("/api/oneshot/"):
+                cfg = load_global_config(gdir, create_if_missing=True)
+                slug = str(body.get("repo") or "")
+                meta = (cfg.get("repos") or {}).get(slug)
+                if not meta:
+                    return 404, {"ok": False, "error": f"Unknown repo: {slug}"}
+                if path == "/api/oneshot/add":
+                    res = add_repo_oneshot_job(
+                        meta,
+                        job_id=str(body.get("id") or ""),
+                        title=str(body.get("title") or ""),
+                        kind=str(body.get("kind") or "disable_task"),
+                        payload=body.get("payload") if isinstance(body.get("payload"), dict) else {},
+                        trigger_mode=str(body.get("trigger_mode") or "at"),
+                        run_at=str(body.get("run_at") or ""),
+                        run_in=str(body.get("run_in") or ""),
+                        notify_telegram=bool(body.get("notify_telegram", True)),
+                        overwrite=bool(body.get("overwrite", False)),
+                    )
+                    return 200, res
+                if path == "/api/oneshot/run":
+                    res = dispatch_repo_oneshot_now(meta, str(body.get("id") or ""))
+                    return (200 if res.get("ok") else 404), res
+                if path == "/api/oneshot/cancel":
+                    res = cancel_repo_oneshot_job(meta, str(body.get("id") or ""))
+                    return (200 if res.get("ok") else 404), res
+                if path == "/api/oneshot/prune":
+                    return 200, prune_repo_oneshot_jobs(meta)
 
             if path == "/api/profile/create":
                 return 200, create_profile(

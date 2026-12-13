@@ -1,12 +1,14 @@
 ---
 name: multi-agent-scheduler
 description: >-
-  Manage repo-hosted scheduled and recurring agent tasks with deterministic UTC
-  and IANA DST cron slots, Schema v3 N×M (Agent, Provider, Model, Effort)
-  routing, headless multi-agent failover (agy -> dsh -> codex -> claude),
-  dual-level endpoint health isolation, quality gates, clean task retirement,
-  and an optional local Web console. Use when decoupling scheduled prompts from
-  a single desktop IDE or letting AI agents configure and audit schedules via CLI.
+  Manage repo-hosted scheduled, recurring, and silent one-shot (`once`) agent
+  tasks with deterministic UTC and IANA DST cron slots, Schema v3 N×M (Agent,
+  Provider, Model, Effort) routing, headless multi-agent failover (agy -> dsh
+  -> codex -> claude), dual-level endpoint health isolation, quality gates,
+  safe task retirement with restore, and an optional local Web console. Use
+  when decoupling scheduled or one-off prompts from a single desktop IDE or
+  letting AI agents configure and audit schedules via CLI. Do NOT use for
+  one-turn inline answers, pure web research, or direct browser automation.
 ---
 
 # Multi-Agent Repo Scheduler
@@ -27,8 +29,8 @@ Keep scheduled and recurring tasks inside your repository, and let agents inspec
 3. **Three-tier quality gate, retention pruning & OS tick safety**:
    - Process-tree timeout termination (`taskkill /T /F` on Windows, `killpg` on POSIX), zero-token sandwich prechecks, deterministic L1 output verification + L2 read-only audit on anomalies, consecutive-failure circuit breakers back to `single_primary_profile`, periodic L3 spot checks, and daily automatic retention pruning (`audit prune`).
    - Compound `agy` Orchestrator models (`gemini-pro-orchestrator*`) expose `efforts: false` with synced `cli_settings`, so headless runners omit `--effort` automatically.
-4. **On-demand human review console (`agent-scheduler ui`)**:
-   - Optional localhost-only (`127.0.0.1:8787`) token-gated UI (`总览` / `任务控制` / `档位与渠道池` / `日志与质检`) featuring a searchable grouped `(agent, provider, model)` picker and two-tab right panel (`路由池` / `供应商总控`).
+4. **On-demand human review console (`agent-scheduler ui`, v2.3)**:
+   - Optional localhost-only (`127.0.0.1:8787`) token-gated UI (`总览` / `任务控制` / `档位与渠道池` / `日志与质检`) featuring a searchable grouped `(agent, provider, model)` picker, two-tab right panel (`路由池` / `供应商总控`), task status filters (`全部/运行中/已停用/已退役`) with disabled-row de-noising, bulk enable/pause, safe retire confirmation modal with ghost-ref cleanup & one-click restore, live running & scheduled-sunset badges, and a built-in **silent one-shot (`once`)** panel (`now` / `at` / `in` relative delay + live log viewer).
 
 See [architecture.md](references/architecture.md) for layout, Schema v3 details, quality-gate contracts, and Web UI APIs.
 
@@ -67,6 +69,15 @@ agent-scheduler task-route set daily-digest --repo my-repo --profile deep-work -
 agent-scheduler audit report --repo my-repo --days 7 --json
 agent-scheduler audit prune --audit-days 60 --run-days 30 --dry-run --json
 agent-scheduler audit rollback --json
+# 5. Silent one-shot tasks (immediate, Beijing absolute time, or relative delay --in) & safe restore
+agent-scheduler once add --repo my-repo --id sunset-job --disable-task old-task --run-at "2026-12-14 19:25" --json
+agent-scheduler once add --repo my-repo --id check-later --script scripts/check.py --in 2h --json
+agent-scheduler once add --repo my-repo --id run-bg --script scripts/batch.py --run-now --json
+agent-scheduler once list --repo my-repo --all --json
+agent-scheduler once logs --repo my-repo --id run-bg --lines 80 --json
+agent-scheduler once cancel --repo my-repo --id check-later --json
+agent-scheduler once prune --repo my-repo --json
+agent-scheduler task-restore --repo my-repo --id old-task --json
 agent-scheduler ui
 ```
 

@@ -3196,6 +3196,16 @@ def run_tick(
                 runner_fn=runner_fn,
             )
             triggered.append(res)
+    # Process due silent one-shot jobs in standard repo tick
+    try:
+        from agent_scheduler_pkg import oneshot_store
+
+        os_meta = {"path": str(repo_root), "adapter": "standard", "state_rel": str(state_dir)}
+        os_hits = oneshot_store.process_due_standard_oneshot_jobs(os_meta, now_utc=ref, dry_run=dry_run)
+        for item in os_hits:
+            triggered.append({"task_id": f"once:{item.get('id')}", **item})
+    except Exception:
+        pass
     if not dry_run and runner_fn is None and spawner_fn is None:
         try:
             gdir = config_store.resolve_global_dir(global_dir)
@@ -4466,6 +4476,54 @@ def main(argv: list[str] | None = None) -> int:
     p_ui.add_argument("--token", default="")
     p_ui.add_argument("--json", action="store_true")
 
+    p_once = sub.add_parser("once", help="Manage silent one-shot scheduled jobs (now / at / in)")
+    once_sub = p_once.add_subparsers(dest="once_cmd", required=True)
+    p_oa = once_sub.add_parser("add")
+    p_oa.add_argument("--repo", default="", help="Registered repo slug (optional; defaults to --root/cwd)")
+    p_oa.add_argument("--id", required=True)
+    p_oa.add_argument("--title", default="")
+    p_oa.add_argument("--run-now", action="store_true")
+    p_oa.add_argument("--run-at", default="", help="Beijing 'YYYY-MM-DD HH:MM' or ISO UTC")
+    p_oa.add_argument("--in", dest="run_in", default="", help="Relative delay like '30m', '2h', '1d2h'")
+    p_oa.add_argument("--disable-task", default="")
+    p_oa.add_argument("--script", default="")
+    p_oa.add_argument("--script-args", nargs="*", default=[])
+    p_oa.add_argument("--prompt-file", default="")
+    p_oa.add_argument("--runner", default="dsh")
+    p_oa.add_argument("--overwrite", action="store_true")
+    p_oa.add_argument("--json", action="store_true")
+
+    p_ol = once_sub.add_parser("list")
+    p_ol.add_argument("--repo", default="")
+    p_ol.add_argument("--all", action="store_true")
+    p_ol.add_argument("--json", action="store_true")
+
+    p_or = once_sub.add_parser("run")
+    p_or.add_argument("--repo", default="")
+    p_or.add_argument("--id", required=True)
+    p_or.add_argument("--json", action="store_true")
+
+    p_oc = once_sub.add_parser("cancel")
+    p_oc.add_argument("--repo", default="")
+    p_oc.add_argument("--id", required=True)
+    p_oc.add_argument("--json", action="store_true")
+
+    p_olog = once_sub.add_parser("logs")
+    p_olog.add_argument("--repo", default="")
+    p_olog.add_argument("--id", required=True)
+    p_olog.add_argument("--lines", type=int, default=80)
+    p_olog.add_argument("--json", action="store_true")
+
+    p_opr = once_sub.add_parser("prune")
+    p_opr.add_argument("--repo", default="")
+    p_opr.add_argument("--json", action="store_true")
+
+    p_tr = sub.add_parser("task-restore", help="Restore a retired task from tombstones")
+    p_tr.add_argument("--repo", default="")
+    p_tr.add_argument("--id", required=True)
+    p_tr.add_argument("--disabled", action="store_true")
+    p_tr.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     cmd = args.cmd or "doctor"
     repo_root = Path(args.root).resolve() if args.root else Path.cwd().resolve()
@@ -4693,6 +4751,66 @@ def main(argv: list[str] | None = None) -> int:
                 cwd=repo_root,
             )
         )
+    if cmd == "once":
+        from agent_scheduler_pkg import oneshot_store
+
+        gcfg = config_store.load_global_config(args.global_dir or None, create_if_missing=False)
+        repos = gcfg.get("repos") or {}
+        if args.repo and args.repo in repos:
+            meta = repos[args.repo]
+        elif (repo_root / "scripts" / "automations" / "registry.json").is_file():
+            meta = {"path": str(repo_root), "adapter": "pengbridge", "state_rel": ".soho-state"}
+        else:
+            meta = {"path": str(repo_root), "adapter": "standard", "state_rel": ".agent-scheduler"}
+        oc = args.once_cmd
+        if oc == "list":
+            jobs = oneshot_store.list_repo_oneshot_jobs(meta, include_finished=args.all, reap_dead=True)
+            return _emit({"ok": True, "count": len(jobs), "jobs": jobs})
+        if oc == "cancel":
+            return _emit(oneshot_store.cancel_repo_oneshot_job(meta, args.id))
+        if oc == "run":
+            return _emit(oneshot_store.dispatch_repo_oneshot_now(meta, args.id))
+        if oc == "logs":
+            return _emit(oneshot_store.read_repo_oneshot_log_tail(meta, args.id, lines=args.lines))
+        if oc == "prune":
+            return _emit(oneshot_store.prune_repo_oneshot_jobs(meta))
+        if oc == "add":
+            if args.disable_task:
+                kind, payload = "disable_task", {"task_id": args.disable_task}
+            elif args.script:
+                kind, payload = "python_script", {"script": args.script, "args": list(args.script_args or [])}
+            elif args.prompt_file:
+                kind, payload = "agent_task", {"prompt_file": args.prompt_file, "runner": args.runner}
+            else:
+                return _emit({"ok": False, "error": "Specify --disable-task, --script, or --prompt-file"})
+            tmode = "now" if args.run_now else ("in" if args.run_in else "at")
+            try:
+                res = oneshot_store.add_repo_oneshot_job(
+                    meta,
+                    job_id=args.id,
+                    title=args.title or args.id,
+                    kind=kind,
+                    payload=payload,
+                    trigger_mode=tmode,
+                    run_at=args.run_at,
+                    run_in=args.run_in,
+                    overwrite=args.overwrite,
+                )
+                return _emit(res)
+            except ValueError as exc:
+                return _emit({"ok": False, "error": str(exc)})
+    if cmd == "task-restore":
+        from agent_scheduler_pkg import repo_adapter
+
+        gcfg = config_store.load_global_config(args.global_dir or None, create_if_missing=False)
+        repos = gcfg.get("repos") or {}
+        if args.repo and args.repo in repos:
+            meta = repos[args.repo]
+        elif (repo_root / "scripts" / "automations" / "registry.json").is_file():
+            meta = {"path": str(repo_root), "adapter": "pengbridge", "state_rel": ".soho-state"}
+        else:
+            meta = {"path": str(repo_root), "adapter": "standard", "state_rel": ".agent-scheduler"}
+        return _emit(repo_adapter.restore_repo_task(meta, args.id, enable=not args.disabled))
     return 0
 
 

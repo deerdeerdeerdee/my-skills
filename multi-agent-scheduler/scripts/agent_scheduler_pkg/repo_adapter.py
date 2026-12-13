@@ -12,8 +12,16 @@ import subprocess
 import sys
 from typing import Any, Callable
 
-from .config_store import file_lock, read_json, resolve_effective_profile, utc_now, write_json_atomic
-from .runner_engine import get_task_breaker, run_subprocess_tree
+from .config_store import (
+    cleanup_task_global_refs,
+    file_lock,
+    read_json,
+    resolve_effective_profile,
+    utc_now,
+    write_json_atomic,
+)
+from .oneshot_store import list_repo_oneshot_jobs
+from .runner_engine import get_task_breaker, list_active_provider_slots, run_subprocess_tree
 
 
 def _parse_simple_cron(expr: str) -> None:
@@ -114,6 +122,27 @@ def inspect_repo(
     disabled = set(str(x) for x in (cfg.get("disabled_tasks") or []))
     canaries = set(str(x) for x in ((global_cfg.get("canary_tasks") or {}).get(slug) or []))
     latest_runs = _latest_runs_by_task(paths["db"], adapter)
+    oneshot_jobs = list_repo_oneshot_jobs(repo_meta, include_finished=True, reap_dead=False)
+    pending_sunsets: dict[str, dict[str, Any]] = {}
+    for oj in oneshot_jobs:
+        if oj.get("status") == "pending" and oj.get("kind") == "disable_task":
+            tgt = str((oj.get("payload") or {}).get("task_id") or "").strip()
+            if tgt and tgt not in pending_sunsets:
+                pending_sunsets[tgt] = {
+                    "job_id": oj.get("id"),
+                    "run_at_utc": oj.get("run_at_utc"),
+                    "run_at_beijing": oj.get("run_at_beijing"),
+                    "title": oj.get("title"),
+                }
+
+    active_slot_map: dict[str, dict[str, Any]] = {}
+    try:
+        for sl in list_active_provider_slots(global_dir):
+            owner = str(sl.get("owner") or "")
+            if owner.startswith(f"{slug}:"):
+                active_slot_map[owner.split(":", 1)[1]] = sl
+    except Exception:
+        pass
 
     tasks: list[dict[str, Any]] = []
     for entry in reg.get("automations") or []:
@@ -130,17 +159,21 @@ def inspect_repo(
             task_entry=entry,
             circuit_broken=bool(breaker.get("circuit_broken")),
         )
+        enabled = tid not in disabled
+        in_canary = tid in canaries
         tasks.append(
             {
                 "id": tid,
                 "display_name": str(entry.get("display_name") or tid),
                 "tier": str(entry.get("tier") or ""),
+                "group": str(entry.get("group") or ""),
                 "cron": str(entry.get("cron") or ""),
                 "schedule_zh": str(entry.get("schedule_zh") or ""),
                 "purpose": str(entry.get("purpose") or ""),
                 "prompt_file": str(entry.get("prompt_file") or ""),
-                "enabled": tid not in disabled,
-                "in_canary": tid in canaries,
+                "enabled": enabled,
+                "in_canary": in_canary,
+                "stale_canary": (not enabled) and in_canary,
                 "effective_profile": eff["profile_name"],
                 "configured_profile": eff["configured_profile"],
                 "escalation_profile": eff["escalation_profile"],
@@ -148,8 +181,14 @@ def inspect_repo(
                 "circuit_broken": bool(breaker.get("circuit_broken")),
                 "consecutive_failures": int(breaker.get("consecutive_failures") or 0),
                 "last_run": latest_runs.get(tid),
+                "active_slot": active_slot_map.get(tid),
+                "pending_sunset": pending_sunsets.get(tid),
             }
         )
+
+    stale_canary_ids = [t["id"] for t in tasks if t["stale_canary"]]
+    active_ids = {t["id"] for t in tasks}
+    orphan_canary_ids = [cid for cid in canaries if cid not in active_ids]
 
     return {
         "ok": True,
@@ -160,6 +199,8 @@ def inspect_repo(
         "paused_all": bool(cfg.get("paused_all", False)),
         "tasks": tasks,
         "retired": list(reg.get("retired_automations") or []),
+        "oneshot_jobs": oneshot_jobs,
+        "stale_canary_ids": sorted(set(stale_canary_ids + orphan_canary_ids)),
     }
 
 
@@ -190,6 +231,27 @@ def toggle_repo_task(repo_meta: dict[str, Any], task_id: str, enabled: bool) -> 
     return {"ok": True, "task_id": task_id, "enabled": bool(enabled), "disabled_tasks": disabled}
 
 
+def bulk_toggle_repo_tasks(repo_meta: dict[str, Any], task_ids: list[str], enabled: bool) -> dict[str, Any]:
+    _, _, paths = _repo_paths(repo_meta)
+    reg = read_json(paths["registry"], {"automations": []})
+    known = {str(a.get("id") or "") for a in (reg.get("automations") or []) if isinstance(a, dict)}
+    targets = [str(t).strip() for t in (task_ids or []) if str(t).strip() in known]
+    if not targets:
+        return {"ok": False, "error": "No valid task_ids provided"}
+    cfg_path = paths["config"]
+    with file_lock(cfg_path.with_suffix(".json.lock")):
+        cfg = read_json(cfg_path, {"paused_all": False, "disabled_tasks": []})
+        disabled = set(str(x) for x in (cfg.get("disabled_tasks") or []) if str(x))
+        for tid in targets:
+            if enabled:
+                disabled.discard(tid)
+            else:
+                disabled.add(tid)
+        cfg["disabled_tasks"] = sorted(disabled)
+        write_json_atomic(cfg_path, cfg)
+    return {"ok": True, "updated": targets, "enabled": bool(enabled), "disabled_tasks": cfg["disabled_tasks"]}
+
+
 def edit_repo_task(
     repo_meta: dict[str, Any],
     task_id: str,
@@ -197,6 +259,7 @@ def edit_repo_task(
     cron: str = "",
     display_name: str = "",
     purpose: str = "",
+    group: str | None = None,
 ) -> dict[str, Any]:
     _, _, paths = _repo_paths(repo_meta)
     reg_path = paths["registry"]
@@ -215,6 +278,12 @@ def edit_repo_task(
             target["display_name"] = display_name.strip()
         if purpose.strip():
             target["purpose"] = purpose.strip()
+        if group is not None:
+            gval = group.strip()
+            if gval:
+                target["group"] = gval
+            else:
+                target.pop("group", None)
         write_json_atomic(reg_path, reg)
     return {"ok": True, "task": copy.deepcopy(target)}
 
@@ -278,7 +347,15 @@ def add_repo_task(
     return {"ok": True, "task": entry, "prompt_path": str(prompt_file), "repo_root": str(repo_root)}
 
 
-def retire_repo_task(repo_meta: dict[str, Any], task_id: str, reason: str = "") -> dict[str, Any]:
+def retire_repo_task(
+    repo_meta: dict[str, Any],
+    task_id: str,
+    reason: str = "",
+    *,
+    global_dir: str | Path | None = None,
+    slug: str = "",
+    actor: str = "web-ui",
+) -> dict[str, Any]:
     _, _, paths = _repo_paths(repo_meta)
     reg_path = paths["registry"]
     if not reg_path.is_file():
@@ -297,7 +374,64 @@ def retire_repo_task(repo_meta: dict[str, Any], task_id: str, reason: str = "") 
         retired.append(tombstone)
         reg["retired_automations"] = retired
         write_json_atomic(reg_path, reg)
-    return {"ok": True, "retired": tombstone}
+
+    # Also clean stale disabled_tasks entry in local repo config
+    removed_disabled = False
+    cfg_path = paths["config"]
+    if cfg_path.is_file():
+        with file_lock(cfg_path.with_suffix(".json.lock")):
+            cfg = read_json(cfg_path, {"paused_all": False, "disabled_tasks": []})
+            old_dis = [str(x) for x in (cfg.get("disabled_tasks") or [])]
+            if task_id in old_dis:
+                cfg["disabled_tasks"] = [x for x in old_dis if x != task_id]
+                write_json_atomic(cfg_path, cfg)
+                removed_disabled = True
+
+    # Clean ghost global canary_tasks & task_routes if global context supplied
+    global_clean = {"removed_canary": False, "removed_route": False}
+    repo_slug = (slug or str(repo_meta.get("slug") or "")).strip()
+    if global_dir is not None and repo_slug:
+        global_clean = cleanup_task_global_refs(global_dir, repo_slug, task_id, actor=actor)
+
+    return {
+        "ok": True,
+        "retired": tombstone,
+        "cleaned": {
+            "disabled_tasks": removed_disabled,
+            "canary": bool(global_clean.get("removed_canary")),
+            "task_route": bool(global_clean.get("removed_route")),
+        },
+    }
+
+
+def restore_repo_task(repo_meta: dict[str, Any], task_id: str, *, enable: bool = True) -> dict[str, Any]:
+    """Restore a retired task tombstone back into active automations."""
+    _, _, paths = _repo_paths(repo_meta)
+    reg_path = paths["registry"]
+    if not reg_path.is_file():
+        return {"ok": False, "error": f"Registry missing: {reg_path}"}
+    with file_lock(reg_path.with_suffix(".json.lock")):
+        reg = read_json(reg_path, {"automations": [], "retired_automations": []})
+        retired = list(reg.get("retired_automations") or [])
+        tomb = next((r for r in retired if isinstance(r, dict) and r.get("id") == task_id), None)
+        if not tomb:
+            return {"ok": False, "error": f"Retired task not found: {task_id}"}
+        restored = {k: v for k, v in tomb.items() if k not in ("retired_at_utc", "retire_reason")}
+        automations = [a for a in (reg.get("automations") or []) if not (isinstance(a, dict) and a.get("id") == task_id)]
+        automations.append(restored)
+        reg["automations"] = automations
+        reg["retired_automations"] = [r for r in retired if not (isinstance(r, dict) and r.get("id") == task_id)]
+        write_json_atomic(reg_path, reg)
+
+    cfg_path = paths["config"]
+    with file_lock(cfg_path.with_suffix(".json.lock")):
+        cfg = read_json(cfg_path, {"paused_all": False, "disabled_tasks": []})
+        dis = [str(x) for x in (cfg.get("disabled_tasks") or []) if str(x) != task_id]
+        if not enable:
+            dis.append(task_id)
+        cfg["disabled_tasks"] = dis
+        write_json_atomic(cfg_path, cfg)
+    return {"ok": True, "task": restored, "enabled": bool(enable)}
 
 
 def trigger_repo_task(

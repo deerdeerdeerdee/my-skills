@@ -220,6 +220,41 @@
       padding: 8px 10px; border-radius: 8px; background: var(--warn-soft); border: 1px solid #fde68a;
       font-size: 12px; color: #92400e; margin-bottom: 10px;
     }
+    .row-disabled { opacity: .54; background: #fafaf8; }
+    .row-disabled:hover { opacity: .82; }
+    .bulk-bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 12px; margin-bottom: 10px; border-radius: 8px;
+      background: var(--accent-soft); border: 1px solid #a7f3d0; font-size: 12px;
+    }
+    .sunset-badge {
+      display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px;
+      font-size: 11px; font-weight: 600; background: var(--warn-soft); color: #92400e; border: 1px solid #fde68a;
+      margin-left: 6px; white-space: nowrap;
+    }
+    .live-badge {
+      display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 999px;
+      font-size: 11px; font-weight: 600; background: #ecfdf5; color: #065f46; border: 1px solid #6ee7b7;
+      margin-left: 6px; white-space: nowrap;
+    }
+    .live-dot {
+      width: 6px; height: 6px; border-radius: 50%; background: #10b981;
+      animation: pulse-dot 1.4s ease-in-out infinite;
+    }
+    @keyframes pulse-dot { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+    .group-chip {
+      display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 11px; font-weight: 600;
+      background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; margin-left: 6px;
+    }
+    .log-pre {
+      background: #18181b; color: #e4e4e7; padding: 12px; border-radius: 8px;
+      font-family: var(--mono); font-size: 11.5px; line-height: 1.5; max-height: 56vh;
+      overflow: auto; white-space: pre-wrap; word-break: break-word; margin: 8px 0 12px;
+    }
+    .notice-warn {
+      padding: 9px 12px; border-radius: 8px; background: var(--warn-soft); border: 1px solid #fde68a;
+      font-size: 12px; color: #92400e; margin-bottom: 12px; line-height: 1.55;
+    }
 
     .toast {
       position: fixed; right: 20px; bottom: 20px; z-index: 60; padding: 10px 14px; border-radius: 8px;
@@ -329,14 +364,38 @@
       <div class="card">
         <div class="card-hd">
           <div class="actions-row">
-            <h2 style="margin-right:8px;">定时任务清单</h2>
-            <input type="text" id="task-filter" placeholder="搜索任务 ID / 名称..." aria-label="搜索任务">
+            <h2 style="margin-right:6px;">定时任务清单</h2>
+            <div class="seg" id="task-status-filter" role="tablist" aria-label="按任务状态筛选">
+              <button type="button" data-tstatus="all" class="active">全部</button>
+              <button type="button" data-tstatus="enabled">运行中</button>
+              <button type="button" data-tstatus="disabled">已停用</button>
+              <button type="button" data-tstatus="retired">已退役</button>
+            </div>
+            <input type="text" id="task-filter" placeholder="搜索任务 ID / 名称 / 分组..." aria-label="搜索任务">
           </div>
           <div class="actions-row">
             <button class="btn btn-primary" id="btn-open-add-task" type="button">+ 新建任务</button>
           </div>
         </div>
+        <div id="stale-canary-bar"></div>
+        <div id="task-bulk-bar"></div>
         <div class="table-wrap" id="tasks-table-wrap"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <div class="actions-row">
+            <h2 style="margin-right:6px;">一次性静默任务（once）</h2>
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer;">
+              <input type="checkbox" id="oneshot-show-history"> 显示已完成历史
+            </label>
+          </div>
+          <div class="actions-row">
+            <button class="btn btn-sm" id="btn-prune-oneshot" type="button" title="仅清理已完成/已失败/已取消的历史记录，不影响待执行或运行中任务">清理已完成</button>
+            <button class="btn btn-sm btn-primary" id="btn-open-add-oneshot" type="button">+ 新建一次性任务</button>
+          </div>
+        </div>
+        <div class="table-wrap" id="oneshot-table-wrap"></div>
       </div>
     </section>
 
@@ -446,6 +505,9 @@
       activeTab: 'overview',
       selectedRepo: '',
       taskFilter: '',
+      taskStatusFilter: 'all',
+      selectedTasks: new Set(),
+      oneshotShowHistory: false,
       selectedPool: '',
       rightSubTab: 'pools',
       expandedProfiles: new Set(['all-agy', 'deep-work']),
@@ -897,17 +959,111 @@
       const d = STATE.data;
       const snap = d.repo_snapshot;
       const wrap = document.getElementById('tasks-table-wrap');
+      const staleBar = document.getElementById('stale-canary-bar');
+      const bulkBar = document.getElementById('task-bulk-bar');
       const btnAdd = document.getElementById('btn-open-add-task');
       if (!snap) {
         btnAdd.disabled = true;
+        if (staleBar) staleBar.innerHTML = '';
+        if (bulkBar) bulkBar.innerHTML = '';
         wrap.innerHTML = '<div class="muted">请先点击顶部「+ 注册」登记一个项目仓库。</div>';
+        renderOneshotJobs();
         return;
       }
       btnAdd.disabled = false;
       const cfg = d.global_config;
       const profNames = Object.keys(cfg.profiles || {});
+      const allTasks = snap.tasks || [];
+      const retiredList = snap.retired || [];
+      const enabledCount = allTasks.filter(t => t.enabled).length;
+      const disabledCount = allTasks.length - enabledCount;
+
+      // Update status filter counts & active state
+      const filterSeg = document.getElementById('task-status-filter');
+      if (filterSeg) {
+        const labels = {
+          all: `全部 (${allTasks.length})`,
+          enabled: `运行中 (${enabledCount})`,
+          disabled: `已停用 (${disabledCount})`,
+          retired: `已退役 (${retiredList.length})`,
+        };
+        filterSeg.querySelectorAll('button[data-tstatus]').forEach(b => {
+          const k = b.dataset.tstatus;
+          b.textContent = labels[k] || b.textContent;
+          b.classList.toggle('active', STATE.taskStatusFilter === k);
+        });
+      }
+
+      // Stale canary warning banner
+      const staleIds = snap.stale_canary_ids || [];
+      if (staleBar) {
+        staleBar.innerHTML = staleIds.length
+          ? `<div class="drift-bar">
+              <span><strong>灰度残留提醒：</strong>有 ${staleIds.length} 个已停用或已退役任务仍留在 <code>canary_tasks</code> 中（<code>${esc(staleIds.join(', '))}</code>）。</span>
+              <button type="button" class="btn btn-sm" id="btn-clean-stale-canary">一键清理失效灰度</button>
+            </div>`
+          : '';
+      }
+
       const q = STATE.taskFilter.trim().toLowerCase();
-      const tasks = (snap.tasks || []).filter(t => !q || t.id.toLowerCase().includes(q) || t.display_name.toLowerCase().includes(q));
+      const matchQ = (item) => !q
+        || (item.id || '').toLowerCase().includes(q)
+        || (item.display_name || '').toLowerCase().includes(q)
+        || (item.group || '').toLowerCase().includes(q);
+
+      // Retired tab view
+      if (STATE.taskStatusFilter === 'retired') {
+        if (bulkBar) bulkBar.innerHTML = '';
+        const rows = retiredList.filter(matchQ);
+        if (!rows.length) {
+          wrap.innerHTML = '<div class="muted">当前仓库暂无已退役任务。</div>';
+        } else {
+          wrap.innerHTML = `<table><thead><tr>
+            <th>已退役任务</th>
+            <th>原 Cron</th>
+            <th>退役时间 (UTC)</th>
+            <th>退役原因</th>
+            <th>操作</th>
+          </tr></thead><tbody>` + rows.map(r => `<tr>
+            <td><strong>${esc(r.display_name || r.id)}</strong><div class="muted mono" style="margin-top:2px;"><code>${esc(r.id)}</code></div></td>
+            <td class="mono"><code>${esc(r.cron || '')}</code></td>
+            <td class="mono muted">${esc(r.retired_at_utc || '—')}</td>
+            <td>${esc(r.retire_reason || '—')}</td>
+            <td>
+              <button type="button" class="btn btn-sm btn-primary" data-restore-task="${esc(r.id)}" title="恢复到活动定时任务并默认启用">一键恢复</button>
+            </td>
+          </tr>`).join('') + '</tbody></table>';
+        }
+        renderOneshotJobs();
+        return;
+      }
+
+      // Filter active/disabled tasks, sorting enabled first and disabled dimmed below
+      let tasks = allTasks.filter(matchQ);
+      if (STATE.taskStatusFilter === 'enabled') tasks = tasks.filter(t => t.enabled);
+      else if (STATE.taskStatusFilter === 'disabled') tasks = tasks.filter(t => !t.enabled);
+      tasks = [...tasks].sort((a, b) => Number(b.enabled) - Number(a.enabled));
+
+      // Prune stale selections not in current visible tasks
+      const visIds = new Set(tasks.map(t => t.id));
+      for (const sid of Array.from(STATE.selectedTasks)) {
+        if (!visIds.has(sid)) STATE.selectedTasks.delete(sid);
+      }
+
+      if (bulkBar) {
+        const cnt = STATE.selectedTasks.size;
+        bulkBar.innerHTML = cnt
+          ? `<div class="bulk-bar">
+              <span>已勾选 <strong>${cnt}</strong> 项任务（仅修改本地启停开关，不改动 Git）</span>
+              <div class="actions-row">
+                <button type="button" class="btn btn-sm btn-primary" id="btn-bulk-enable">批量启用</button>
+                <button type="button" class="btn btn-sm btn-warn" id="btn-bulk-disable">批量暂停</button>
+                <button type="button" class="btn btn-sm" id="btn-bulk-clear">清空选择</button>
+              </div>
+            </div>`
+          : '';
+      }
+
       const isCanaryMode = cfg.mode === 'canary_split';
       const routeTag = (reason) => ({
         'mode:single_primary': '主力',
@@ -920,16 +1076,19 @@
 
       if (!tasks.length) {
         wrap.innerHTML = '<div class="muted">没有匹配的任务。</div>';
+        renderOneshotJobs();
         return;
       }
 
+      const allChecked = tasks.length > 0 && tasks.every(t => STATE.selectedTasks.has(t.id));
       wrap.innerHTML = `<table><thead><tr>
+        <th style="width:28px;text-align:center;"><input type="checkbox" id="task-check-all" ${allChecked ? 'checked' : ''} aria-label="全选当前列表"></th>
         <th>任务</th>
-        <th>开关</th>
+        <th title="仅写本地运行配置，不改动 Git 仓库文件">开关</th>
         <th class="${isCanaryMode ? '' : 'col-dim'}" title="仅顶部「渐进灰度」模式下生效：勾选则走分流档位，未勾走主力">灰度</th>
         <th title="分流生效或全量分级时使用的档位">分流档位</th>
         <th title="质检未通过时自动升级复核的强档">质检兜底</th>
-        <th title="综合全局模式、灰度勾选与熔断后的最终执行档位">实际执行</th>
+        <th title="综合全局模式、灰度勾选、启停开关与熔断后的最终执行档位">实际执行</th>
         <th>最近运行</th>
         <th>操作</th>
       </tr></thead><tbody>` + tasks.map(t => {
@@ -944,9 +1103,20 @@
         const tag = routeTag(t.routing_reason);
         const schedText = t.schedule_zh || t.cron || '';
         const purposeText = (t.purpose || '').trim();
-        return `<tr data-task-row="${esc(t.id)}">
+        const grpBadge = t.group ? `<span class="group-chip">${esc(t.group)}</span>` : '';
+        const liveBadge = t.active_slot
+          ? `<span class="live-badge" title="正在占用 ${esc(t.active_slot.provider_key || '')} 执行中"><span class="live-dot"></span>运行中</span>`
+          : '';
+        const sunsetBadge = t.pending_sunset
+          ? `<span class="sunset-badge" title="一次性任务 ${esc(t.pending_sunset.job_id || '')} 到点自动暂停">日落：${esc((t.pending_sunset.run_at_beijing || '').replace(' 北京时间', ''))} 停用</span>`
+          : '';
+        const effCell = t.enabled
+          ? `<span class="pill ${t.circuit_broken ? 'pill-bad' : 'pill-ok'}">${esc(t.effective_profile)}</span>${tag ? `<span class="route-tag">${esc(tag)}</span>` : ''}`
+          : `<span class="pill pill-neutral">已暂停</span>`;
+        return `<tr data-task-row="${esc(t.id)}" class="${t.enabled ? '' : 'row-disabled'}">
+          <td style="text-align:center;"><input type="checkbox" data-task-select="${esc(t.id)}" ${STATE.selectedTasks.has(t.id) ? 'checked' : ''} aria-label="选择 ${esc(t.id)}"></td>
           <td>
-            <div><span style="font-weight:600;">${esc(t.display_name)}</span>${schedText ? `<span class="muted" style="margin-left:8px;">${esc(schedText)}</span>` : ''}</div>
+            <div><span style="font-weight:600;">${esc(t.display_name)}</span>${grpBadge}${liveBadge}${sunsetBadge}${schedText ? `<span class="muted" style="margin-left:8px;">${esc(schedText)}</span>` : ''}</div>
             <details class="task-details">
               <summary>${esc(purposeText || '查看技术标识与表达式')}</summary>
               <div class="task-detail-full mono">
@@ -955,25 +1125,79 @@
             </details>
           </td>
           <td>
-            <button type="button" class="btn btn-sm ${t.enabled ? 'btn-primary' : ''}" data-toggle-task="${esc(t.id)}" data-next-enabled="${!t.enabled}">
+            <button type="button" class="btn btn-sm ${t.enabled ? 'btn-primary' : ''}" data-toggle-task="${esc(t.id)}" data-next-enabled="${!t.enabled}" title="仅修改本地启停状态，不改动 Git">
               ${t.enabled ? '已启用' : '已停用'}
             </button>
           </td>
           <td class="${isCanaryMode ? '' : 'col-dim'}" style="text-align:center;">
             <input type="checkbox" data-canary-toggle="${esc(t.id)}" ${t.in_canary ? 'checked' : ''} ${isCanaryMode ? '' : 'disabled'} aria-label="纳入灰度">
           </td>
-          <td><select class="${usesConfigured ? '' : 'col-dim'}" data-route-profile="${esc(t.id)}">${profOpts}</select></td>
-          <td><select data-route-esc="${esc(t.id)}">${escOpts}</select></td>
-          <td>
-            <span class="pill ${t.circuit_broken ? 'pill-bad' : 'pill-ok'}">${esc(t.effective_profile)}</span>${tag ? `<span class="route-tag">${esc(tag)}</span>` : ''}
-          </td>
+          <td><select class="${usesConfigured && t.enabled ? '' : 'col-dim'}" data-route-profile="${esc(t.id)}">${profOpts}</select></td>
+          <td><select class="${t.enabled ? '' : 'col-dim'}" data-route-esc="${esc(t.id)}">${escOpts}</select></td>
+          <td>${effCell}</td>
           <td>${lastHtml}</td>
           <td>
             <div class="actions-row">
+              ${t.enabled ? `<button type="button" class="btn btn-sm" data-sunset-task="${esc(t.id)}" title="预约到点自动暂停（挂入一次性静默任务）">定时停用</button>` : ''}
               <button type="button" class="btn btn-sm" data-run-dry="${esc(t.id)}">Dry-Run</button>
               <button type="button" class="btn btn-sm" data-run-esc="${esc(t.id)}">强档重跑</button>
               <button type="button" class="btn btn-sm" data-edit-task="${esc(t.id)}">编辑</button>
               <button type="button" class="btn btn-sm btn-danger" data-retire-task="${esc(t.id)}">退役</button>
+            </div>
+          </td>
+        </tr>`;
+      }).join('') + '</tbody></table>';
+      renderOneshotJobs();
+    }
+
+    function renderOneshotJobs() {
+      const snap = STATE.data?.repo_snapshot;
+      const wrap = document.getElementById('oneshot-table-wrap');
+      const chk = document.getElementById('oneshot-show-history');
+      if (!wrap) return;
+      if (!snap) {
+        wrap.innerHTML = '<div class="muted">未选择仓库。</div>';
+        return;
+      }
+      const allJobs = snap.oneshot_jobs || [];
+      if (chk) chk.checked = STATE.oneshotShowHistory;
+      const jobs = STATE.oneshotShowHistory ? allJobs : allJobs.filter(j => j.status === 'running' || j.status === 'pending');
+      const kindMap = { disable_task: '定时停用', python_script: '静默脚本', agent_task: '一次性 Agent' };
+      const stPill = (st, pid) => {
+        if (st === 'running') return `<span class="live-badge" style="margin-left:0;"><span class="live-dot"></span>运行中${pid ? ` · pid=${pid}` : ''}</span>`;
+        if (st === 'pending') return '<span class="pill pill-warn">待触发</span>';
+        if (st === 'succeeded') return '<span class="pill pill-ok">已完成</span>';
+        if (st === 'cancelled') return '<span class="pill pill-neutral">已取消</span>';
+        return `<span class="pill pill-bad">${esc(st || 'failed')}</span>`;
+      };
+      if (!jobs.length) {
+        const histNote = allJobs.length ? `（另有 ${allJobs.length} 条历史记录，可勾选上方「显示已完成历史」查看）` : '';
+        wrap.innerHTML = `<div class="muted">暂无待执行或运行中的一次性静默任务${histNote}。</div>`;
+        return;
+      }
+      wrap.innerHTML = `<table><thead><tr>
+        <th>任务</th>
+        <th>类型</th>
+        <th>计划触发时间</th>
+        <th>状态</th>
+        <th>结果摘要</th>
+        <th>操作</th>
+      </tr></thead><tbody>` + jobs.map(j => {
+        const isLive = j.status === 'pending' || j.status === 'running';
+        return `<tr class="${isLive ? '' : 'row-disabled'}">
+          <td>
+            <div style="font-weight:600;">${esc(j.title || j.id)}</div>
+            <div class="muted mono" style="margin-top:2px;"><code>${esc(j.id)}</code></div>
+          </td>
+          <td><span class="pill pill-neutral">${esc(kindMap[j.kind] || j.kind)}</span></td>
+          <td class="mono">${esc(j.run_at_beijing || j.run_at_utc || '—')}</td>
+          <td>${stPill(j.status, j.pid)}</td>
+          <td class="muted">${esc((j.result_summary || '—').slice(0, 80))}</td>
+          <td>
+            <div class="actions-row">
+              <button type="button" class="btn btn-sm" data-oneshot-logs="${esc(j.id)}">看日志</button>
+              ${j.status === 'pending' ? `<button type="button" class="btn btn-sm btn-primary" data-oneshot-run="${esc(j.id)}">立即执行</button>` : ''}
+              ${isLive ? `<button type="button" class="btn btn-sm btn-danger" data-oneshot-cancel="${esc(j.id)}">取消</button>` : ''}
             </div>
           </td>
         </tr>`;
@@ -1356,6 +1580,164 @@
       STATE.taskFilter = e.target.value;
       renderTasks();
     });
+
+    document.getElementById('task-status-filter').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-tstatus]');
+      if (!btn) return;
+      STATE.taskStatusFilter = btn.dataset.tstatus;
+      STATE.selectedTasks.clear();
+      renderTasks();
+    });
+
+    document.getElementById('tasks-table-wrap').addEventListener('change', (e) => {
+      if (e.target.id === 'task-check-all') {
+        const checked = e.target.checked;
+        document.querySelectorAll('#tasks-table-wrap [data-task-select]').forEach(cb => {
+          const tid = cb.dataset.taskSelect;
+          if (checked) STATE.selectedTasks.add(tid);
+          else STATE.selectedTasks.delete(tid);
+        });
+        renderTasks();
+        return;
+      }
+      const sel = e.target.closest('[data-task-select]');
+      if (sel) {
+        const tid = sel.dataset.taskSelect;
+        if (sel.checked) STATE.selectedTasks.add(tid);
+        else STATE.selectedTasks.delete(tid);
+        renderTasks();
+      }
+    });
+
+    document.getElementById('oneshot-show-history').addEventListener('change', (e) => {
+      STATE.oneshotShowHistory = Boolean(e.target.checked);
+      renderOneshotJobs();
+    });
+
+    document.getElementById('btn-prune-oneshot').addEventListener('click', async () => {
+      if (!STATE.selectedRepo) return;
+      try {
+        const res = await apiPost('/api/oneshot/prune', { repo: STATE.selectedRepo });
+        showToast(`已清理 ${res.removed || 0} 条已完成一次性任务历史`);
+        await refreshState();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    function openOneshotModal(opts = {}) {
+      const snap = STATE.data?.repo_snapshot;
+      if (!snap) return;
+      const presetKind = opts.presetKind || 'disable_task';
+      const presetTaskId = opts.presetTaskId || '';
+      const taskOpts = (snap.tasks || []).map(t =>
+        `<option value="${esc(t.id)}" ${t.id === presetTaskId ? 'selected' : ''}>${esc(t.display_name)} (${esc(t.id)})</option>`
+      ).join('');
+      const pad2 = n => String(n).padStart(2, '0');
+      const defDate = new Date(Date.now() + 2 * 3600 * 1000);
+      const bj = new Date(defDate.getTime() + 8 * 3600 * 1000);
+      const defAt = `${bj.getUTCFullYear()}-${pad2(bj.getUTCMonth() + 1)}-${pad2(bj.getUTCDate())} ${pad2(bj.getUTCHours())}:${pad2(bj.getUTCMinutes())}`;
+      const defId = presetTaskId
+        ? `sunset-${presetTaskId.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 32)}-${bj.getUTCFullYear()}${pad2(bj.getUTCMonth() + 1)}${pad2(bj.getUTCDate())}`
+        : `once-${bj.getUTCFullYear()}${pad2(bj.getUTCMonth() + 1)}${pad2(bj.getUTCDate())}-${pad2(bj.getUTCHours())}${pad2(bj.getUTCMinutes())}`;
+      const defTitle = presetTaskId ? `到点自动暂停 ${presetTaskId}` : '';
+
+      openModal(`
+        <h3>${presetTaskId ? `预约定时停用：<code>${esc(presetTaskId)}</code>` : '新建一次性静默任务（无黑窗）'}</h3>
+        <div class="field"><label>任务 ID（英文/数字/短横线）</label><input id="os-id" value="${esc(defId)}"></div>
+        <div class="field"><label>任务标题</label><input id="os-title" value="${esc(defTitle)}" placeholder="简短说明本次执行目标"></div>
+        <div class="field">
+          <label>执行类型</label>
+          <select id="os-kind">
+            <option value="disable_task" ${presetKind === 'disable_task' ? 'selected' : ''}>定时停用某个周期任务（日落）</option>
+            <option value="python_script" ${presetKind === 'python_script' ? 'selected' : ''}>无黑窗静默运行 Python 脚本</option>
+            <option value="agent_task" ${presetKind === 'agent_task' ? 'selected' : ''}>一次性 Agent 提示词任务</option>
+          </select>
+        </div>
+        <div id="os-payload-disable" class="field">
+          <label>到期要暂停的目标周期任务</label>
+          <select id="os-target-task">${taskOpts}</select>
+        </div>
+        <div id="os-payload-script" style="display:none;">
+          <div class="field"><label>Python 脚本路径（相对仓库根或绝对路径）</label><input id="os-script" placeholder="例如 scripts/research_runner.py"></div>
+          <div class="field"><label>脚本参数（空格分隔，可选）</label><input id="os-script-args" placeholder="例如 status --json"></div>
+        </div>
+        <div id="os-payload-agent" style="display:none;">
+          <div class="field"><label>提示词文件路径</label><input id="os-prompt-file" placeholder="例如 .soho-state/tmp/once-prompt.md"></div>
+          <div class="field"><label>执行器</label><select id="os-runner"><option value="dsh">dsh</option><option value="codex">codex</option><option value="claude">claude</option><option value="agy">agy</option></select></div>
+        </div>
+        <div class="field">
+          <label>触发方式</label>
+          <select id="os-trigger-mode">
+            <option value="at" ${presetTaskId ? 'selected' : ''}>指定北京时间执行一次</option>
+            <option value="in">多久之后执行一次（相对延时）</option>
+            <option value="now" ${presetTaskId ? '' : 'selected'}>立即无黑窗后台执行一次</option>
+          </select>
+        </div>
+        <div id="os-time-at" class="field"><label>触发时间（北京时间 YYYY-MM-DD HH:MM）</label><input id="os-run-at" value="${esc(defAt)}"></div>
+        <div id="os-time-in" class="field" style="display:none;"><label>相对延时（如 30m、2h、1d、1d2h）</label><input id="os-run-in" value="2h" placeholder="30m / 2h / 1d"></div>
+        <div class="field">
+          <label style="display:inline-flex;align-items:center;gap:6px;font-weight:500;cursor:pointer;">
+            <input type="checkbox" id="os-overwrite" checked style="width:auto;"> 同名 ID 已存在时允许覆盖
+          </label>
+        </div>
+        <div class="actions-row" style="justify-content:flex-end;">
+          <button type="button" class="btn" onclick="closeModal()">取消</button>
+          <button type="button" class="btn btn-primary" id="btn-submit-oneshot">确认创建</button>
+        </div>
+      `);
+
+      const syncForm = () => {
+        const k = document.getElementById('os-kind').value;
+        document.getElementById('os-payload-disable').style.display = k === 'disable_task' ? '' : 'none';
+        document.getElementById('os-payload-script').style.display = k === 'python_script' ? '' : 'none';
+        document.getElementById('os-payload-agent').style.display = k === 'agent_task' ? '' : 'none';
+        const m = document.getElementById('os-trigger-mode').value;
+        document.getElementById('os-time-at').style.display = m === 'at' ? '' : 'none';
+        document.getElementById('os-time-in').style.display = m === 'in' ? '' : 'none';
+      };
+      document.getElementById('os-kind').onchange = syncForm;
+      document.getElementById('os-trigger-mode').onchange = syncForm;
+      syncForm();
+
+      document.getElementById('btn-submit-oneshot').onclick = async () => {
+        try {
+          const kind = document.getElementById('os-kind').value;
+          const mode = document.getElementById('os-trigger-mode').value;
+          let payload = {};
+          if (kind === 'disable_task') {
+            payload = { task_id: document.getElementById('os-target-task').value };
+          } else if (kind === 'python_script') {
+            const rawArgs = (document.getElementById('os-script-args').value || '').trim();
+            payload = {
+              script: document.getElementById('os-script').value.trim(),
+              args: rawArgs ? rawArgs.split(/\s+/) : [],
+            };
+          } else {
+            payload = {
+              prompt_file: document.getElementById('os-prompt-file').value.trim(),
+              runner: document.getElementById('os-runner').value,
+            };
+          }
+          const res = await apiPost('/api/oneshot/add', {
+            repo: STATE.selectedRepo,
+            id: document.getElementById('os-id').value.trim(),
+            title: document.getElementById('os-title').value.trim(),
+            kind,
+            payload,
+            trigger_mode: mode,
+            run_at: document.getElementById('os-run-at').value.trim(),
+            run_in: document.getElementById('os-run-in').value.trim(),
+            overwrite: document.getElementById('os-overwrite').checked,
+          });
+          closeModal();
+          showToast(mode === 'now'
+            ? `一次性任务 ${res.job.id} 已静默后台触发`
+            : `已登记一次性任务 ${res.job.id}（${res.job.run_at_beijing}）`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+      };
+    }
+
+    document.getElementById('btn-open-add-oneshot').addEventListener('click', () => openOneshotModal({}));
 
     document.getElementById('btn-open-add-task').addEventListener('click', () => {
       const profOpts = Object.keys(STATE.data?.global_config?.profiles || {}).map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
@@ -1770,6 +2152,7 @@
         openModal(`
           <h3>编辑任务：<code>${esc(tid)}</code></h3>
           <div class="field"><label>显示名称</label><input id="ed-name" value="${esc(t.display_name)}"></div>
+          <div class="field"><label>业务分组（可选，例如：基础底座 / 老品收尾 / 新赛道）</label><input id="ed-group" value="${esc(t.group || '')}" placeholder="留空表示不分组"></div>
           <div class="field"><label>Cron 表达式</label><input id="ed-cron" value="${esc(t.cron)}"></div>
           <div class="field"><label>任务说明</label><textarea id="ed-purpose" rows="2">${esc(t.purpose || '')}</textarea></div>
           <div class="actions-row" style="justify-content:flex-end;">
@@ -1783,6 +2166,7 @@
               repo: STATE.selectedRepo,
               task_id: tid,
               display_name: document.getElementById('ed-name').value,
+              group: document.getElementById('ed-group').value,
               cron: document.getElementById('ed-cron').value,
               purpose: document.getElementById('ed-purpose').value,
             });
@@ -1833,9 +2217,128 @@
       const retT = e.target.closest('[data-retire-task]');
       if (retT) {
         const tid = retT.dataset.retireTask;
+        const t = (STATE.data?.repo_snapshot?.tasks || []).find(x => x.id === tid);
+        openModal(`
+          <h3>确认退役任务：<code>${esc(tid)}</code></h3>
+          <div class="notice-warn">
+            <strong>与「暂停」的区别：</strong>「暂停」仅修改本地运行配置、不改动 Git；「退役」会直接改写仓库 <code>registry.json</code>，同步自动清理该任务在全局 <code>canary_tasks</code>、<code>task_routes</code> 与本地 <code>disabled_tasks</code> 中的残留引用，并完整保留历史日志。若日后需要，可随时在「已退役」标签页一键恢复。
+          </div>
+          <div class="field"><label>退役原因（选填，将写入退役墓碑留档）</label><input id="ret-reason" placeholder="例如：老品烘焙赛道结束，切换新赛道"></div>
+          <div class="actions-row" style="justify-content:flex-end;">
+            <button type="button" class="btn" onclick="closeModal()">取消</button>
+            <button type="button" class="btn btn-danger" id="btn-confirm-retire">确认退役</button>
+          </div>
+        `);
+        document.getElementById('btn-confirm-retire').onclick = async () => {
+          try {
+            const reason = (document.getElementById('ret-reason').value || '').trim() || 'retired_via_web_ui';
+            const res = await apiPost('/api/task/retire', { repo: STATE.selectedRepo, task_id: tid, reason });
+            closeModal();
+            const cl = res.cleaned || {};
+            const cleanedTags = [cl.canary && '灰度', cl.task_route && '路由', cl.disabled_tasks && '停用项'].filter(Boolean);
+            showToast(`已退役 ${t?.display_name || tid}${cleanedTags.length ? `（已顺手清理残留：${cleanedTags.join('/')}）` : ''}`);
+            await refreshState();
+          } catch (err) { showToast(err.message, true); }
+        };
+        return;
+      }
+
+      const restT = e.target.closest('[data-restore-task]');
+      if (restT) {
+        const tid = restT.dataset.restoreTask;
         try {
-          await apiPost('/api/task/retire', { repo: STATE.selectedRepo, task_id: tid, reason: 'retired_via_web_ui' });
-          showToast(`已退役任务 ${tid}`);
+          await apiPost('/api/task/restore', { repo: STATE.selectedRepo, task_id: tid, enable: true });
+          showToast(`已恢复任务 ${tid} 并启用`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+
+      const sunsetT = e.target.closest('[data-sunset-task]');
+      if (sunsetT) {
+        const tid = sunsetT.dataset.sunsetTask;
+        openOneshotModal({ presetKind: 'disable_task', presetTaskId: tid });
+        return;
+      }
+
+      const cleanStale = e.target.closest('#btn-clean-stale-canary');
+      if (cleanStale) {
+        try {
+          const res = await apiPost('/api/task/clean-stale-canary', { repo: STATE.selectedRepo });
+          showToast(`已清理 ${(res.removed || []).length} 条失效灰度残留`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+
+      const bulkEn = e.target.closest('#btn-bulk-enable');
+      if (bulkEn) {
+        try {
+          const ids = Array.from(STATE.selectedTasks);
+          await apiPost('/api/task/bulk-toggle', { repo: STATE.selectedRepo, task_ids: ids, enabled: true });
+          STATE.selectedTasks.clear();
+          showToast(`已批量启用 ${ids.length} 项任务`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+
+      const bulkDis = e.target.closest('#btn-bulk-disable');
+      if (bulkDis) {
+        try {
+          const ids = Array.from(STATE.selectedTasks);
+          await apiPost('/api/task/bulk-toggle', { repo: STATE.selectedRepo, task_ids: ids, enabled: false });
+          STATE.selectedTasks.clear();
+          showToast(`已批量暂停 ${ids.length} 项任务`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+
+      const bulkClr = e.target.closest('#btn-bulk-clear');
+      if (bulkClr) {
+        STATE.selectedTasks.clear();
+        renderTasks();
+        return;
+      }
+
+      const osLogs = e.target.closest('[data-oneshot-logs]');
+      if (osLogs) {
+        const jid = osLogs.dataset.oneshotLogs;
+        const loadLogs = async () => {
+          const res = await apiGet(`/api/oneshot/logs?repo=${encodeURIComponent(STATE.selectedRepo)}&id=${encodeURIComponent(jid)}&lines=120`);
+          openModal(`
+            <h3>一次性任务日志：<code>${esc(jid)}</code></h3>
+            <div class="muted mono" style="font-size:11px;">状态：${esc(res.status || '')} · 文件：${esc(res.log_path || '')}</div>
+            <pre class="log-pre">${esc(res.text || '（无日志）')}</pre>
+            <div class="actions-row" style="justify-content:flex-end;">
+              <button type="button" class="btn btn-sm" id="btn-reload-os-log">刷新日志</button>
+              <button type="button" class="btn btn-primary" onclick="closeModal()">关闭</button>
+            </div>
+          `);
+          document.getElementById('btn-reload-os-log').onclick = () => loadLogs().catch(err => showToast(err.message, true));
+        };
+        loadLogs().catch(err => showToast(err.message, true));
+        return;
+      }
+
+      const osRun = e.target.closest('[data-oneshot-run]');
+      if (osRun) {
+        const jid = osRun.dataset.oneshotRun;
+        try {
+          const res = await apiPost('/api/oneshot/run', { repo: STATE.selectedRepo, id: jid });
+          showToast(`已静默触发 ${jid}（${res.via || res.status}）`);
+          await refreshState();
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+
+      const osCancel = e.target.closest('[data-oneshot-cancel]');
+      if (osCancel) {
+        const jid = osCancel.dataset.oneshotCancel;
+        try {
+          await apiPost('/api/oneshot/cancel', { repo: STATE.selectedRepo, id: jid });
+          showToast(`已取消一次性任务 ${jid}`);
           await refreshState();
         } catch (err) { showToast(err.message, true); }
         return;

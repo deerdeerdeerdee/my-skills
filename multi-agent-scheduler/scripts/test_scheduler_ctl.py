@@ -2430,5 +2430,156 @@ class TestMultiAgentScheduler(unittest.TestCase):
                 config_store.delete_profile(gdir, "escalation-pro", actor="test")
 
 
+class TestV23LifecycleAndOneshot(unittest.TestCase):
+    def test_retire_cleans_ghost_refs_and_restore_roundtrip(self) -> None:
+        from agent_scheduler_pkg import config_store, repo_adapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            gdir = Path(tmp) / "global"
+            sdir = root / ".agent-scheduler"
+            sdir.mkdir(parents=True)
+            (sdir / "registry.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "operator_timezone": "Asia/Shanghai",
+                        "automations": [
+                            {"id": "task-a", "display_name": "Task A", "cron": "0 9 * * *"},
+                            {"id": "task-b", "display_name": "Task B", "cron": "0 10 * * *"},
+                        ],
+                        "retired_automations": [],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (sdir / "config.json").write_text(
+                json.dumps({"paused_all": False, "disabled_tasks": ["task-a"]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            config_store.register_repo(gdir, root, slug="demo", adapter="standard")
+            config_store.set_canary_task(gdir, "demo", "task-a", in_canary=True, actor="test")
+            config_store.set_task_route(gdir, "demo", "task-a", profile="deep-work", actor="test")
+
+            meta = {"slug": "demo", "path": str(root), "adapter": "standard", "state_rel": ".agent-scheduler"}
+            # Stale canary detected before retire
+            snap_before = repo_adapter.inspect_repo(meta, config_store.load_global_config(gdir), gdir)
+            self.assertIn("task-a", snap_before["stale_canary_ids"])
+
+            # Retire cleans disabled_tasks, canary_tasks, and task_routes
+            ret = repo_adapter.retire_repo_task(meta, "task-a", reason="pivot", global_dir=gdir, slug="demo")
+            self.assertTrue(ret["ok"])
+            self.assertTrue(ret["cleaned"]["disabled_tasks"])
+            self.assertTrue(ret["cleaned"]["canary"])
+            self.assertTrue(ret["cleaned"]["task_route"])
+
+            gcfg = config_store.load_global_config(gdir)
+            self.assertNotIn("task-a", (gcfg.get("canary_tasks") or {}).get("demo") or [])
+            self.assertNotIn("task-a", (gcfg.get("task_routes") or {}).get("demo") or {})
+
+            # Restore brings task-a back and enables it cleanly
+            rest = repo_adapter.restore_repo_task(meta, "task-a", enable=True)
+            self.assertTrue(rest["ok"])
+            snap_after = repo_adapter.inspect_repo(meta, gcfg, gdir)
+            t_a = next(t for t in snap_after["tasks"] if t["id"] == "task-a")
+            self.assertTrue(t_a["enabled"])
+            self.assertEqual(snap_after["retired"], [])
+
+            # Bulk toggle disables both tasks atomically
+            bt = repo_adapter.bulk_toggle_repo_tasks(meta, ["task-a", "task-b"], enabled=False)
+            self.assertTrue(bt["ok"])
+            self.assertEqual(set(bt["disabled_tasks"]), {"task-a", "task-b"})
+
+    def test_oneshot_three_modes_and_web_api(self) -> None:
+        import urllib.request
+        from agent_scheduler_pkg import config_store, oneshot_store, web_console
+
+        self.assertEqual(oneshot_store.parse_relative_delay("45m"), dt.timedelta(minutes=45))
+        self.assertEqual(oneshot_store.parse_relative_delay("1d2h"), dt.timedelta(days=1, hours=2))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            gdir = Path(tmp) / "global"
+            sdir = root / ".agent-scheduler"
+            sdir.mkdir(parents=True)
+            (sdir / "registry.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "operator_timezone": "Asia/Shanghai",
+                        "automations": [{"id": "old-job", "display_name": "Old Job", "cron": "0 9 * * *"}],
+                        "retired_automations": [],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (sdir / "config.json").write_text(json.dumps({"paused_all": False, "disabled_tasks": []}), encoding="utf-8")
+            config_store.register_repo(gdir, root, slug="demo", adapter="standard")
+            meta = {"slug": "demo", "path": str(root), "adapter": "standard", "state_rel": ".agent-scheduler"}
+
+            srv, ctx, url = web_console.create_console_server(
+                global_dir=gdir,
+                port=0,
+                discover_dsh_fn=lambda: {},
+            )
+            token = ctx.token
+            url = url.split("?", 1)[0].rstrip("/")
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                def _post(ep: str, body: dict) -> dict:
+                    req = urllib.request.Request(
+                        f"{url}{ep}",
+                        data=json.dumps(body).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Scheduler-Token": token},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                def _get(ep: str) -> dict:
+                    req = urllib.request.Request(f"{url}{ep}", headers={"X-Scheduler-Token": token})
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                # Schedule sunset via relative --in mode
+                added = _post(
+                    "/api/oneshot/add",
+                    {
+                        "repo": "demo",
+                        "id": "sunset-old-job",
+                        "title": "Sunset old job",
+                        "kind": "disable_task",
+                        "payload": {"task_id": "old-job"},
+                        "trigger_mode": "in",
+                        "run_in": "30m",
+                    },
+                )
+                self.assertTrue(added["ok"])
+
+                # Verify /api/state surfaces pending_sunset directly on task row and oneshot_jobs
+                st = _get("/api/state?repo=demo")
+                t_old = st["repo_snapshot"]["tasks"][0]
+                self.assertIsNotNone(t_old["pending_sunset"])
+                self.assertEqual(t_old["pending_sunset"]["job_id"], "sunset-old-job")
+
+                # Execute due one-shot via tick helper -> disables old-job
+                future_utc = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)
+                ran = oneshot_store.process_due_standard_oneshot_jobs(meta, now_utc=future_utc)
+                self.assertEqual(len(ran), 1)
+                self.assertTrue(ran[0]["ok"])
+
+                # Log endpoint & prune endpoint work cleanly
+                log_res = _get("/api/oneshot/logs?repo=demo&id=sunset-old-job")
+                self.assertTrue(log_res["ok"])
+                pr = _post("/api/oneshot/prune", {"repo": "demo"})
+                self.assertEqual(pr["removed"], 1)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1041,6 +1041,76 @@ def set_canary_task(
     return {"ok": True, "repo_slug": repo_slug, "canary_tasks": lst, "snapshot_id": save_res["snapshot_id"]}
 
 
+def cleanup_task_global_refs(
+    global_dir: str | Path | None,
+    repo_slug: str,
+    task_id: str,
+    *,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    """Remove retired/deleted task references from canary_tasks and task_routes cleanly."""
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    removed_canary = False
+    removed_route = False
+
+    canaries = cfg.setdefault("canary_tasks", {})
+    cur_c = [str(x) for x in (canaries.get(repo_slug) or []) if str(x)]
+    if task_id in cur_c:
+        canaries[repo_slug] = [x for x in cur_c if x != task_id]
+        removed_canary = True
+
+    routes = cfg.setdefault("task_routes", {}).get(repo_slug)
+    if isinstance(routes, dict) and task_id in routes:
+        routes.pop(task_id, None)
+        removed_route = True
+
+    snapshot_id = ""
+    if removed_canary or removed_route:
+        save_res = save_global_config(
+            gdir,
+            cfg,
+            actor=actor,
+            reason=f"cleanup_retired:{repo_slug}/{task_id}",
+        )
+        snapshot_id = save_res["snapshot_id"]
+    return {
+        "ok": True,
+        "repo_slug": repo_slug,
+        "task_id": task_id,
+        "removed_canary": removed_canary,
+        "removed_route": removed_route,
+        "snapshot_id": snapshot_id,
+    }
+
+
+def clean_stale_canary_tasks(
+    global_dir: str | Path | None,
+    repo_slug: str,
+    active_enabled_task_ids: set[str],
+    *,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    """Strip disabled or retired task IDs from canary_tasks[repo_slug]."""
+    gdir = resolve_global_dir(global_dir)
+    cfg = load_global_config(gdir, create_if_missing=True)
+    canaries = cfg.setdefault("canary_tasks", {})
+    cur = [str(x) for x in (canaries.get(repo_slug) or []) if str(x)]
+    kept = [x for x in cur if x in active_enabled_task_ids]
+    removed = [x for x in cur if x not in active_enabled_task_ids]
+    snapshot_id = ""
+    if removed:
+        canaries[repo_slug] = kept
+        save_res = save_global_config(
+            gdir,
+            cfg,
+            actor=actor,
+            reason=f"clean_stale_canary:{repo_slug}({len(removed)})",
+        )
+        snapshot_id = save_res["snapshot_id"]
+    return {"ok": True, "repo_slug": repo_slug, "removed": removed, "kept": kept, "snapshot_id": snapshot_id}
+
+
 def resolve_effective_profile(
     global_cfg: dict[str, Any],
     *,
