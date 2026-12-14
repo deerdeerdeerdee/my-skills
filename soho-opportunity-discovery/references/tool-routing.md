@@ -22,9 +22,9 @@ Use the least powerful sufficient source. Do not open a logged-in browser merely
 
 When the environment exposes these skills, route by task:
 
-- Search for unknown public sources: the available web/search tool, or `firecrawl-search` when useful and available; Firecrawl is optional, never the sole route.
-- Extract a known public URL: web page reading or `firecrawl-scrape`; use a suitable interaction skill when the page requires clicks, pagination or scrolling.
-- Build a lead list from public directories: available search/extraction tools or `firecrawl-lead-gen`, then independently validate each candidate from primary company sources.
+- Search for unknown public sources: prefer unified local `web-gateway` (`web_search` / `web_maps_search`) or host-native `search_web` first; never use `firecrawl` for routine search.
+- Extract a known public URL: `web-gateway` (`web_fetch`), direct HTTP reader, or an ephemeral read-only browser TaskSpace when JS rendering/pagination is needed; keep `firecrawl-scrape` / `firecrawl-map` strictly as a last-resort fallback when lighter tiers fail and monthly reserve rules allow.
+- Build a lead list from public directories: lightweight HTTP/Python directory harvesters, `web-gateway`, or read-only browser TaskSpaces, then independently validate each candidate and KP channel (direct email, verified business WhatsApp/Telegram, LinkedIn, or web form) from primary company sources.
 - Inspect a user-selected logged-in Ego Lite page: `ego-browser`; follow its current runtime instructions and preserve user tabs.
 - Use the native persistent browser CLI: `agent-browser` with `agent-browser-local`; inspect ownership/profile rules before launch.
 - Local website QA is a separate scope: follow the repository's existing test framework and user tool choice rather than adding it to a buyer-research batch.
