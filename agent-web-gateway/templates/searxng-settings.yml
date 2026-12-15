@@ -1,5 +1,7 @@
 use_default_settings: true
 server:
+  bind_address: "127.0.0.1"
+  port: 8888
   secret_key: "REPLACE_WITH_RANDOM_HEX"
   limiter: false
   image_proxy: false
@@ -9,5 +11,80 @@ search:
     - html
     - json
 outgoing:
-  request_timeout: 8.0
-  max_request_timeout: 12.0
+  request_timeout: 4.5
+  max_request_timeout: 8.0
+# __DYNAMIC_PROXY_BLOCK__
+
+engines:
+  # Disable ad-heavy / noisy / high-latency engines
+  - name: baidu
+    disabled: true
+  - name: sogou
+    disabled: true
+  - name: 360search
+    disabled: true
+  - name: quark
+    disabled: true
+  - name: yahoo
+    disabled: true
+  - name: startpage
+    disabled: true
+  - name: qwant
+    disabled: true
+  - name: mojeek
+    disabled: true
+  - name: wikipedia
+    disabled: true
+
+  # Core 4 high-signal general engines (overseas via local dynamic proxy; Bing direct fallback)
+  - name: google
+    engine: google
+    categories: [general]
+    weight: 1.5
+    disabled: false
+  - name: brave
+    engine: brave
+    categories: [general]
+    weight: 1.3
+    disabled: false
+  - name: duckduckgo
+    engine: duckduckgo
+    categories: [general]
+    weight: 1.0
+    disabled: false
+  - name: bing
+    engine: bing
+    categories: [general]
+    weight: 1.0
+    disabled: false
+    proxies: {}
+
+  # Dedicated news engines (not queried on general)
+  - name: google news
+    engine: google_news
+    categories: [news]
+    weight: 1.3
+    disabled: false
+  - name: bing news
+    engine: bing_news
+    categories: [news]
+    weight: 1.0
+    disabled: false
+    proxies: {}
+
+  # Dedicated developer / IT docs engines (not queried on general)
+  - name: github
+    engine: github
+    categories: [it]
+    weight: 1.3
+    disabled: false
+  - name: stackoverflow
+    engine: stackexchange
+    categories: [it]
+    weight: 1.2
+    disabled: false
+  - name: pypi
+    engine: pypi
+    categories: [it]
+    weight: 1.0
+    disabled: false

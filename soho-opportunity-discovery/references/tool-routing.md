@@ -22,8 +22,8 @@ Use the least powerful sufficient source. Do not open a logged-in browser merely
 
 When the environment exposes these skills, route by task:
 
-- Search for unknown public sources: prefer unified local `web-gateway` (`web_search` / `web_maps_search`) or host-native `search_web` first; never use `firecrawl` for routine search.
-- Extract a known public URL: `web-gateway` (`web_fetch`), direct HTTP reader, or an ephemeral read-only browser TaskSpace when JS rendering/pagination is needed; keep `firecrawl-scrape` / `firecrawl-map` strictly as a last-resort fallback when lighter tiers fail and monthly reserve rules allow.
+- Search for unknown public sources: try working host-native search once first when available and cost-covered (`Try-Native-Once`); use unified local `web-gateway` (`gw_search` with `intent="general"|"zh_supply"|"lookalike"|"company_verify"`, `gw_maps_search`) when native search is unavailable/thin or when batch cache reuse, Chinese supply verification, or semantic lookalikes are needed.
+- Extract a known public URL or PDF: use `gw_fetch` (zero-cost `python_l1` + `pypdf` -> `jina_l2` -> Bright Data -> DeepSeek / Firecrawl v2 fallback under shared monthly caps) or an ephemeral read-only browser session when JS rendering/pagination is needed; for scanned or chart-heavy PDFs (`is_likely_scanned: true`), save the PDF (`save_pdf=true`) and delegate to an isolated read-only multimodal subagent. Keep `gw_map` / Firecrawl v2 strictly within the 200-credit reserve floor.
 - Build a lead list from public directories: lightweight HTTP/Python directory harvesters, `web-gateway`, or read-only browser TaskSpaces, then independently validate each candidate and KP channel (direct email, verified business WhatsApp/Telegram, LinkedIn, or web form) from primary company sources.
 - Inspect a user-selected logged-in Ego Lite page: `ego-browser`; follow its current runtime instructions and preserve user tabs.
 - Use the native persistent browser CLI: `agent-browser` with `agent-browser-local`; inspect ownership/profile rules before launch.

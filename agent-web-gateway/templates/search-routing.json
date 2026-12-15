@@ -1,6 +1,6 @@
 {
-  "version": "1.0",
-  "calibrated_from": "multi-provider-benchmark-v1",
+  "version": "2.0",
+  "calibrated_from": "cross-host-audit-2026-12-15",
   "budgets": {
     "deepseek_monthly_rmb_cap": 20.0,
     "deepseek_warn_ratio": 0.8,
@@ -8,9 +8,19 @@
     "deepseek_fetch_cost_rmb": 0.005,
     "firecrawl_monthly_allowance": 1000,
     "firecrawl_reserve_floor_credits": 200,
+    "firecrawl_search_cost_credits": 2.0,
+    "firecrawl_scrape_cost_credits": 1.0,
+    "firecrawl_map_cost_credits": 1.0,
     "tavily_monthly_allowance": 1000,
     "brightdata_monthly_allowance": 5000,
-    "exa_starting_usd": 20.0
+    "exa_monthly_allowance": 500,
+    "exa_starting_usd": 20.0,
+    "allow_paid_overage": {
+      "tavily": false,
+      "firecrawl": false,
+      "brightdata": false,
+      "exa": false
+    }
   },
   "cache_ttl_days": {
     "search": 7,
@@ -25,15 +35,22 @@
   "network": {
     "default_timeout_seconds": 15.0,
     "fetch_l4_timeout_seconds": 30.0,
+    "max_text_bytes": 4194304,
+    "max_pdf_bytes": 10485760,
+    "max_pdf_pages": 40,
+    "max_cache_chars": 250000,
     "searxng_url": "http://127.0.0.1:8888",
-    "searxng_probe_timeout_ms": 300
+    "searxng_probe_timeout_ms": 300,
+    "searxng_min_results": 3
   },
   "search_routes": {
-    "google_serp": ["searxng", "exa", "tavily", "deepseek"],
+    "general": ["searxng", "tavily", "firecrawl_search", "deepseek"],
+    "google_serp": ["searxng", "tavily", "firecrawl_search", "deepseek"],
     "lookalike": ["exa_similar", "tavily", "deepseek"],
     "company_verify": ["searxng", "deepseek", "tavily"],
-    "general": ["tavily", "searxng", "exa", "deepseek"],
-    "zh_supply": ["deepseek", "tavily"]
+    "zh_supply": ["deepseek", "searxng", "tavily"],
+    "it_docs": ["searxng", "tavily", "deepseek"],
+    "news": ["searxng", "tavily", "deepseek"]
   },
   "maps_routes": {
     "default": ["browser_handoff"]
