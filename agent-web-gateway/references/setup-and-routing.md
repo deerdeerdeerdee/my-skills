@@ -34,6 +34,9 @@ All state lives in a single machine-wide directory (`$WEB_GATEWAY_HOME`, `$SOHO_
   - `bing` (1.0) sets `proxies: {}` (forced direct) so even when the proxy client is off, overseas engines fail fast (`< 1ms` refused) and direct Bing still responds cleanly without Baidu ad spam.
   - Developer (`github`, `stackoverflow`, `pypi`) and news (`google news`, `bing news`) engines stay isolated in `it` and `news` categories so they never slow down `general`.
 - **Windows silent WSL2 keep-alive**: `web-gateway searxng up --autostart` registers a current-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry (no admin elevation required, zero console window) using the real base `pythonw.exe` to hold `wsl.exe -d Ubuntu -- /bin/sleep infinity`, preventing WSL2 `vmIdleTimeout` from shutting down `systemd` and `agent-web-gateway-searxng`.
+- **Loopback bind & engine notes**: Under `network_mode: host`, SearXNG's Granian server requires `GRANIAN_HOST=127.0.0.1` + `GRANIAN_PORT=8888` (not only `SEARXNG_BIND_ADDRESS`) to prevent `*:8888` wildcard binding. Avoid non-existent `mdn` engine entries in `searxng-settings.yml` (`github`/`stackoverflow`/`pypi` are built-in for `it`).
+- **Charset & SSRF edge cases**: `transport.py` decodes `GBK`/`GB2312`/`GB18030` via `Content-Type` and HTML `<meta charset>` before garbled-text checks, and exempts `198.18.0.0/15` (Windows TUN Fake-IP) from private-IP SSRF blocking.
+- **DSH cross-profile alignment**: To disable paid per-call native `web_search` on third-party relays across all DSH profiles (`desktop`/`web`/`headless`) and presets without touching `cordis.patch.yml`, set `web-deepseek-api.searchApiKeyEnv: DSH_NATIVE_SEARCH_DISABLED` in `~/.dsh/settings.yaml` (survives DSH upgrades; keeps free local `web_fetch` for localhost/LAN).
 
 ## 4. Proxy-Agnostic Transport, Error Attribution & PDF Strategy
 
