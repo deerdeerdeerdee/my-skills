@@ -20,8 +20,9 @@ def main() -> int:
     parser.add_argument("--state-dir", help="Optional state directory override")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_search = sub.add_parser("search", help="Run routed web search")
-    p_search.add_argument("--query", required=True)
+    p_search = sub.add_parser("search", help="Run routed web search (single --query or multi --queries)")
+    p_search.add_argument("--query", default="")
+    p_search.add_argument("--queries", nargs="+", default=None, help="Optional 1-5 concurrent queries merged round-robin")
     p_search.add_argument(
         "--intent",
         default="general",
@@ -150,6 +151,7 @@ def main() -> int:
     if args.cmd == "search":
         res = gw.web_search(
             args.query,
+            queries=args.queries,
             intent=args.intent,
             market=args.market,
             limit=args.limit,

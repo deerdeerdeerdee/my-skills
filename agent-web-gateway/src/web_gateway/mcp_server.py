@@ -21,7 +21,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Search query (supports site:/after:/lang: operators) or seed URL for lookalike."},
+                "query": {"type": "string", "description": "Single search query (supports site:/after:/lang: operators) or seed URL for lookalike."},
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional batch of 1-5 queries executed concurrently and merged via round-robin URL deduplication.",
+                },
                 "intent": {
                     "type": "string",
                     "enum": ["general", "zh_supply", "lookalike", "company_verify", "it_docs", "news", "google_serp"],
@@ -58,7 +63,6 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "bypass_cache": {"type": "boolean", "default": False, "description": "Skip SQLite cache and hit upstream live."},
                 "fresh": {"type": "boolean", "default": False, "description": "Deprecated alias for bypass_cache."},
             },
-            "required": ["query"],
         },
     },
     {
@@ -151,7 +155,7 @@ def handle_mcp_request(gateway: WebGateway, msg: dict[str, Any]) -> dict[str, An
             "result": {
                 "protocolVersion": str(params.get("protocolVersion") or MCP_PROTOCOL_VERSION),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "agent-web-gateway", "version": "0.4.0"},
+                "serverInfo": {"name": "agent-web-gateway", "version": "0.4.1"},
             },
         }
     if method == "ping":
@@ -164,8 +168,11 @@ def handle_mcp_request(gateway: WebGateway, msg: dict[str, Any]) -> dict[str, An
         args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         try:
             if tool_name == "gw_search":
+                raw_queries = args.get("queries")
+                q_list = [str(x) for x in raw_queries] if isinstance(raw_queries, list) else None
                 out = gateway.web_search(
                     str(args.get("query") or ""),
+                    queries=q_list,
                     intent=str(args.get("intent") or "general"),
                     market=str(args.get("market") or ""),
                     limit=int(args.get("limit") or 10),

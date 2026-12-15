@@ -2,10 +2,39 @@
 from __future__ import annotations
 
 import datetime as dt
+import threading
+import time
 from typing import Any, Callable
 import urllib.parse
 
 from ..extractors import extract_domain, safe_json_loads
+
+
+class SlidingWindowLimiter:
+    """Thread-safe monotonic sliding-window QPS limiter (e.g. DeepSeek 5 QPS account cap)."""
+
+    def __init__(self, max_per_second: int = 5) -> None:
+        self.max_per_second = max(0, int(max_per_second))
+        self._lock = threading.Lock()
+        self._starts: list[float] = []
+
+    def acquire(self) -> None:
+        if self.max_per_second <= 0:
+            return
+        while True:
+            wait_s = 0.0
+            with self._lock:
+                now = time.monotonic()
+                while self._starts and (now - self._starts[0]) >= 1.0:
+                    self._starts.pop(0)
+                if len(self._starts) < self.max_per_second:
+                    self._starts.append(now)
+                    return
+                wait_s = max(0.01, 1.005 - (now - self._starts[0]))
+            time.sleep(wait_s)
+
+
+_DEEPSEEK_SEARCH_LIMITER = SlidingWindowLimiter(max_per_second=5)
 
 _RECENCY_DAYS = {"day": 1, "week": 7, "month": 30, "year": 365}
 _FIRECRAWL_TBS = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}
@@ -113,7 +142,7 @@ def search_tavily(
         payload["time_range"] = recency
         if intent == "news":
             payload["days"] = _RECENCY_DAYS[recency]
-    res = http_call("https://api.tavily.com/search", method="POST", json_body=payload, timeout=timeout)
+    res = http_call("https://api.tavily.com/search", method="POST", json_body=payload, timeout=timeout, follow_redirects=False)
     if not res.get("ok"):
         return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": res.get("error", "tavily error")}
     data, jerr = safe_json_loads(res.get("body", ""), "tavily")
@@ -161,6 +190,7 @@ def search_firecrawl_v2(
         headers={"Authorization": f"Bearer {key}"},
         json_body=payload,
         timeout=timeout,
+        follow_redirects=False,
     )
     if not res.get("ok"):
         return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": res.get("error", "firecrawl v2 search error")}
@@ -224,7 +254,7 @@ def search_exa(
         payload = {"query": query, "numResults": min(limit, 20)}
     if cutoff:
         payload["startPublishedDate"] = f"{cutoff}T00:00:00.000Z"
-    res = http_call(endpoint, method="POST", headers={"x-api-key": key}, json_body=payload, timeout=timeout)
+    res = http_call(endpoint, method="POST", headers={"x-api-key": key}, json_body=payload, timeout=timeout, follow_redirects=False)
     if not res.get("ok"):
         return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": res.get("error", "exa error")}
     data, jerr = safe_json_loads(res.get("body", ""), "exa")
@@ -279,7 +309,12 @@ def search_deepseek(
     }
     effective_ori = (ori_question or (query.strip() if len(query.strip()) > 128 else "")).strip()
     if effective_ori:
-        body["ori_question"] = effective_ori[:500]
+        body["ori_question"] = effective_ori[:128]
+
+    qps = int((config.get("network") or {}).get("deepseek_search_qps", 5))
+    if qps > 0:
+        _DEEPSEEK_SEARCH_LIMITER.max_per_second = qps
+        _DEEPSEEK_SEARCH_LIMITER.acquire()
 
     res = http_call(
         "https://api.deepseek.com/v1/tools/search",
@@ -287,6 +322,7 @@ def search_deepseek(
         headers={"Authorization": f"Bearer {key}"},
         json_body=body,
         timeout=timeout,
+        follow_redirects=False,
     )
     if not res.get("ok"):
         return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": res.get("error", "deepseek search error")}

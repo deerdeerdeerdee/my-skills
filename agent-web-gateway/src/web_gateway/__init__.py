@@ -33,12 +33,13 @@ from .extractors import (
     normalize_url,
     slice_markdown,
 )
-from .gateway import WebGateway, format_health_line, format_summary_line, summarize_gateway_health
+from .gateway import UNTRUSTED_WEB_NOTICE, WebGateway, format_health_line, format_summary_line, summarize_gateway_health
 from .host_installer import init_gateway_home, install_mcp_configs, run_doctor
 from .mcp_server import MCP_TOOLS, handle_mcp_request, run_mcp_stdio
 from .searxng_ops import install_wsl_keepalive_task, query_wsl_keepalive_status, start_searxng, sync_searxng_config
 from .storage import GatewayStorage, decode_payload, encode_payload
 from .transport import (
+    decode_response_bytes,
     detect_system_proxy,
     http_request,
     install_ipv4_first_dns,
@@ -51,6 +52,7 @@ __all__ = [
     "GATEWAY_CRED_KEYS",
     "MCP_PROTOCOL_VERSION",
     "MCP_TOOLS",
+    "UNTRUSTED_WEB_NOTICE",
     "GatewayStorage",
     "WebGateway",
     "check_budget_before_call",
@@ -58,6 +60,7 @@ __all__ = [
     "compute_family_remaining",
     "configure_utf8_stdio",
     "decode_payload",
+    "decode_response_bytes",
     "detect_caller_host",
     "detect_quality_flags",
     "detect_system_proxy",

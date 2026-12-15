@@ -165,6 +165,66 @@ class CoreRoutingAndTransportTests(unittest.TestCase):
             q = gw.web_quota_status()
             self.assertFalse((q["breakers"].get("searxng") or {}).get("active", False))
 
+    def test_v041_batch_queries_round_robin_merge_security_notice_and_gbk_charset(self) -> None:
+        # 1. GBK / GB2312 charset decoding (Chinese gov/supply pages)
+        gbk_html = '<html><head><meta charset="gb2312"><title>海关出口规范</title></head><body><p>中国食品接触包装出口合规说明</p></body></html>'.encode("gb18030")
+        decoded_hdr, cs_hdr = wg.decode_response_bytes(gbk_html, "text/html; charset=gbk")
+        self.assertEqual(cs_hdr, "gb18030")
+        self.assertIn("海关出口规范", decoded_hdr)
+        self.assertFalse(wg.is_garbled_text(decoded_hdr))
+
+        decoded_meta, cs_meta = wg.decode_response_bytes(gbk_html, "text/html")
+        self.assertEqual(cs_meta, "gb18030")
+        self.assertIn("中国食品接触包装出口合规说明", decoded_meta)
+
+        # 2. Deep HTML nesting guard (no stall or crash at >512 unclosed tags)
+        deep_html = "<div>" * 700 + "<p>Hidden deep text</p>" + "</div>" * 700
+        _, md_deep = wg.normalize_html_to_markdown(deep_html)
+        self.assertIsInstance(md_deep, str)
+
+        # 3. Multi-query concurrent round-robin deduplicated merge + security_notice
+        def mock_http(url, **kwargs):
+            q = (kwargs.get("json_body") or {}).get("query", "")
+            if "alpha" in q:
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "headers": {},
+                    "body": json.dumps(
+                        {
+                            "results": [
+                                {"title": "A1", "url": "https://a1.example"},
+                                {"title": "Shared", "url": "https://shared.example"},
+                                {"title": "A3", "url": "https://a3.example"},
+                            ]
+                        }
+                    ),
+                }
+            return {
+                "ok": True,
+                "status": 200,
+                "headers": {},
+                "body": json.dumps(
+                    {
+                        "results": [
+                            {"title": "B1", "url": "https://b1.example"},
+                            {"title": "Shared Dup", "url": "https://shared.example/"},
+                            {"title": "B3", "url": "https://b3.example"},
+                        ]
+                    }
+                ),
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = make_gw(tmp, http_fn=mock_http)
+            res = gw.web_search(queries=["alpha query", "beta query", "alpha query"], intent="general", limit=4)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["security_notice"], wg.UNTRUSTED_WEB_NOTICE)
+            self.assertEqual(len(res["queries"]), 2)
+            urls = [it["url"] for it in res["items"]]
+            # Round-robin: A1, B1, Shared (deduped), A3
+            self.assertEqual(urls, ["https://a1.example", "https://b1.example", "https://shared.example", "https://a3.example"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -528,7 +528,7 @@ def run_doctor(
     keepalive = query_wsl_keepalive_status() if include_home else {"supported": False, "installed": False}
     return {
         "ok": True,
-        "version": "0.4.0",
+        "version": "0.4.1",
         "python": sys.version.split()[0],
         "executable": sys.executable,
         "state_dir": str(target_dir),

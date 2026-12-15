@@ -161,6 +161,7 @@ class BrightDataSessionClient:
                 },
             },
             timeout=min(timeout, 15.0),
+            follow_redirects=False,
         )
         if not init_res.get("ok"):
             return False, int(init_res.get("status") or 0), str(init_res.get("error") or "brightdata init error")
@@ -195,6 +196,7 @@ class BrightDataSessionClient:
                     "params": {"name": "web_fetch", "arguments": {"url": url}},
                 },
                 timeout=timeout,
+                follow_redirects=False,
             )
             if not call_res.get("ok"):
                 st = int(call_res.get("status") or 0)
@@ -243,6 +245,7 @@ def fetch_deepseek(url: str, *, creds: dict[str, str], config: dict[str, Any], h
         headers={"Authorization": f"Bearer {key}"},
         json_body={"url": url},
         timeout=timeout,
+        follow_redirects=False,
     )
     if not res.get("ok"):
         return {"ok": False, "status": int(res.get("status") or 0), "raw_html": "", "is_markdown": True, "credits": 0.0, "rmb": 0.0, "error": res.get("error", "deepseek fetch error")}
@@ -275,6 +278,7 @@ def fetch_firecrawl_scrape_v2(url: str, *, creds: dict[str, str], config: dict[s
         headers={"Authorization": f"Bearer {key}"},
         json_body={"url": url, "formats": ["markdown"]},
         timeout=timeout,
+        follow_redirects=False,
     )
     if not res.get("ok"):
         return {"ok": False, "status": int(res.get("status") or 0), "raw_html": "", "is_markdown": True, "error": res.get("error", "firecrawl v2 scrape error")}
@@ -299,6 +303,7 @@ def fetch_firecrawl_branding_v2(url: str, *, creds: dict[str, str], config: dict
         headers={"Authorization": f"Bearer {key}"},
         json_body={"url": url, "formats": ["branding", "markdown"]},
         timeout=timeout,
+        follow_redirects=False,
     )
     if not res.get("ok"):
         return {"ok": False, "status": int(res.get("status") or 0), "branding": {}, "raw_html": "", "error": res.get("error", "firecrawl v2 branding error")}
@@ -427,6 +432,7 @@ def map_firecrawl_v2(url: str, *, search: str, limit: int, creds: dict[str, str]
         headers={"Authorization": f"Bearer {key}"},
         json_body=payload,
         timeout=timeout,
+        follow_redirects=False,
     )
     if not res.get("ok"):
         return {"ok": False, "status": int(res.get("status") or 0), "urls": [], "error": res.get("error", "firecrawl v2 map error")}

@@ -4,6 +4,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import socket
 import time
 from typing import Any, Callable, Mapping
@@ -161,15 +162,23 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.URLError(f"redirect_blocked_for_api_call (HTTP {code}): {newurl}")
+
+
 def resolve_transport(
     url: str,
     *,
     registry_proxies_fn: Callable[[], dict[str, str]] | None = None,
     env: Mapping[str, str] | None = None,
     allow_local: bool = False,
+    follow_redirects: bool = True,
 ) -> tuple[urllib.request.OpenerDirector, str]:
     """4-level proxy-agnostic transport resolver (never hardcodes any proxy vendor or port)."""
-    redir = _SafeRedirectHandler(allow_local=allow_local)
+    redir: urllib.request.HTTPRedirectHandler = (
+        _SafeRedirectHandler(allow_local=allow_local) if follow_redirects else _NoRedirectHandler()
+    )
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     if host in ("127.0.0.1", "localhost", "::1"):
         return urllib.request.build_opener(urllib.request.ProxyHandler({}), redir), "local_direct"
@@ -256,6 +265,33 @@ def _read_bounded(resp: Any, *, max_bytes: int, chunk_size: int = 65536) -> tupl
     return b"".join(chunks), truncated
 
 
+def _detect_charset(content_type: str, head_bytes: bytes) -> str:
+    """Resolve response charset from Content-Type header or HTML <meta charset>, defaulting to utf-8."""
+    m = re.search(r";\s*charset\s*=\s*\"?([^\s;\"]+)", content_type or "", re.I)
+    if m:
+        declared = m.group(1).strip().lower()
+        if declared in ("gb2312", "gbk", "gb_2312-80"):
+            return "gb18030"
+        return declared
+    ascii_head = head_bytes[:2048].decode("ascii", "ignore")
+    m_meta = re.search(r"<meta[^>]+charset\s*=\s*[\"']?\s*([a-zA-Z0-9._-]+)", ascii_head, re.I)
+    if m_meta:
+        declared = m_meta.group(1).strip().lower()
+        if declared in ("gb2312", "gbk", "gb_2312-80"):
+            return "gb18030"
+        return declared
+    return "utf-8"
+
+
+def decode_response_bytes(raw_bytes: bytes, content_type: str = "") -> tuple[str, str]:
+    """Decode bytes using declared/meta charset (GB18030/UTF-8/etc.), falling back safely to UTF-8."""
+    charset = _detect_charset(content_type, raw_bytes[:2048])
+    try:
+        return raw_bytes.decode(charset, "replace"), charset
+    except LookupError:
+        return raw_bytes.decode("utf-8", "replace"), "utf-8"
+
+
 def http_request(
     url: str,
     *,
@@ -270,6 +306,7 @@ def http_request(
     max_pdf_bytes: int = 10 * 1024 * 1024,
     allow_local: bool = False,
     allow_pdf: bool = False,
+    follow_redirects: bool = True,
 ) -> dict[str, Any]:
     blocked, block_reason = is_disallowed_target_url(url, allow_local=allow_local)
     if blocked:
@@ -293,6 +330,7 @@ def http_request(
         registry_proxies_fn=registry_proxies_fn,
         env=env,
         allow_local=allow_local,
+        follow_redirects=follow_redirects,
     )
     req_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AgentWebGateway/2.0"}
     if headers:
@@ -369,7 +407,7 @@ def http_request(
             cap = max(len(head), int(max_bytes))
             rest, trunc = _read_bounded(resp, max_bytes=cap - len(head))
             raw_bytes = head + rest
-            raw_text = raw_bytes.decode("utf-8", "replace")
+            raw_text, detected_charset = decode_response_bytes(raw_bytes, ct)
             elapsed = round((time.perf_counter() - t0) * 1000, 1)
             return {
                 "ok": True,
@@ -377,6 +415,7 @@ def http_request(
                 "latency_ms": elapsed,
                 "headers": resp_headers,
                 "content_type": ct,
+                "charset": detected_charset,
                 "final_url": final_url,
                 "body": raw_text,
                 "raw_bytes": b"",

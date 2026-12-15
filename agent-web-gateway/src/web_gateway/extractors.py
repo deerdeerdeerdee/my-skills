@@ -231,8 +231,11 @@ def _is_cookie_or_noise_attr(attrs_map: dict[str, str]) -> bool:
     return any(tok in ident for tok in noise_tokens)
 
 
+MAX_HTML_NESTING_DEPTH = 512
+
+
 class _MarkdownHTMLParser(HTMLParser):
-    """Pure-stdlib HTML-to-Markdown converter preserving headings, lists, links, and tables."""
+    """Pure-stdlib HTML-to-Markdown converter preserving headings, lists, links, and tables with depth guard."""
 
     def __init__(self, base_url: str = "") -> None:
         super().__init__(convert_charrefs=True)
@@ -242,6 +245,7 @@ class _MarkdownHTMLParser(HTMLParser):
         self._chunks: list[str] = []
         self._tag_stack: list[str] = []
         self._skip_stack: list[tuple[int, str]] = []
+        self._depth_exceeded = False
         self._link_href: str | None = None
         self._link_text: list[str] = []
         self._in_table = False
@@ -262,10 +266,15 @@ class _MarkdownHTMLParser(HTMLParser):
         self._chunks.append(text)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._depth_exceeded:
+            return
         t = tag.lower()
         attrs_map = {k.lower(): (v or "") for k, v in attrs}
         if t not in VOID_HTML_TAGS:
             self._tag_stack.append(t)
+            if len(self._tag_stack) > MAX_HTML_NESTING_DEPTH:
+                self._depth_exceeded = True
+                return
 
         if self._skip_stack:
             return
@@ -365,6 +374,8 @@ class _MarkdownHTMLParser(HTMLParser):
             self._emit("\n")
 
     def handle_data(self, data: str) -> None:
+        if self._depth_exceeded:
+            return
         if self._in_title:
             self.title += data
             return
