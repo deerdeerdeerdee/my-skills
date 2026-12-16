@@ -10,10 +10,10 @@ Single source of truth for personal reusable AI agent capabilities across **Anti
 
 | Layer | Assets | Distribution / Storage |
 |---|---|---|
-| **1. MCP Servers + Companion Skill** | [`agent-web-gateway`](./agent-web-gateway) (`web-gateway` / `wgate`) | Isolated `uv tool` sub-package (`#subdirectory=agent-web-gateway`) + `SKILL.md` |
+| **1. MCP Servers + Companion Skill** | [`agent-web-gateway`](./agent-web-gateway) (`web-gateway` / `wgate`)<br>[`agent-contact-gateway`](./agent-contact-gateway) (`contact-gateway` / `cgate`) | Isolated `uv tool` sub-packages (`#subdirectory=agent-web-gateway`, `#subdirectory=agent-contact-gateway`) + `SKILL.md` |
 | **2. Global CLIs + Companion Skill** | [`video-knowledge-ingest`](./video-knowledge-ingest) (`knowledge-guard` / `kguard`)<br>[`multi-agent-scheduler`](./multi-agent-scheduler) (`agent-scheduler` / `asched`) | Isolated `uv tool` packages (root `pyproject.toml` and `#subdirectory=multi-agent-scheduler`) + `SKILL.md` |
 | **3. Instruction-Only Skills** | [`agent-browser-local`](./agent-browser-local) · [`deep-research`](./deep-research) · [`knowledge-kit-bootstrap`](./knowledge-kit-bootstrap) · [`layered-documentation-governance`](./layered-documentation-governance) · [`skill-creator`](./skill-creator) · [`soho-opportunity-discovery`](./soho-opportunity-discovery) · [`video2agent-cli`](./video2agent-cli) | Installed via `npx skills add deerdeerdeerdee/my-skills` (`--copy`) |
-| **4. Machine-Local State *(Never in Git)*** | `~/.web-gateway/` (`.env`, `web_gateway.db`, `backups/`) · `~/.agent-scheduler/` (profiles, logs, locks) · Host IDE MCP configs (`~/.gemini/config/mcp_config.json`, `~/.claude.json`, `~/.codex/config.toml`, `~/.dsh/profiles/*/cordis.patch.yml`) | Bootstrapped per machine via `init` / `install-mcp`; secrets transferred out-of-band |
+| **4. Machine-Local State *(Never in Git)*** | `~/.web-gateway/` (`.env`, `web_gateway.db`, `backups/`) · `~/.contact-gateway/` (`.env`, `limits.json`, `contact_gateway.db`, `backups/`) · `~/.agent-scheduler/` (profiles, logs, locks) · Host IDE MCP configs (`~/.gemini/config/mcp_config.json`, `~/.claude.json`, `~/.codex/config.toml`, `~/.dsh/profiles/*/cordis.patch.yml`) | Bootstrapped per machine via `init` / `install-mcp`; secrets transferred out-of-band |
 
 ---
 
@@ -22,6 +22,7 @@ Single source of truth for personal reusable AI agent capabilities across **Anti
 | Component | Kind | Description |
 |---|---|---|
 | [agent-web-gateway](./agent-web-gateway) | **MCP + CLI + Skill** | Cross-agent global `web-gateway` CLI and 5-tool stdio MCP server (`web_search` / `web_fetch` incl. `branding` / `web_map` / `web_maps_search` / `web_quota_status`), zero-cost-first multi-provider routing, SQLite caching, budget circuit breaking, TUN/proxy diagnostics, and 4-host `install-mcp` (`agy`/`claude`/`codex`/`dsh`) |
+| [agent-contact-gateway](./agent-contact-gateway) | **MCP + CLI + Skill** | Cross-agent global `contact-gateway` (`cgate`) CLI and 4-tool stdio MCP server (`cg_people_search` / `cg_email_enrich` / `cg_social_intel` / `cg_quota_status`) uniting Monid, official Apollo.io telemetry, and Hunter.io with strict endpoint allowlists, `maxCost=0` zero-cost defaults, 30-day SQLite caching, and 4-host `install-mcp` |
 | [multi-agent-scheduler](./multi-agent-scheduler) | **CLI + Web UI + Skill** | Repo-hosted deterministic scheduler (`UTC` + `CRON_TZ` DST) with async ticks, per-runner model/effort profiles (`agy`/`dsh`/`codex`/`claude`), dynamic `dsh` provider discovery, SQLite slot locks, clean retirement, and local Web console (`asched ui`) |
 | [video-knowledge-ingest](./video-knowledge-ingest) | **CLI + Skill** | Repo-aware video & primary-text learning pipeline with `knowledge-guard` (`kguard`) deterministic gates (`check-anchors`, `check-skill`, `check-handoff`, `setup-repo`) |
 | [deep-research](./deep-research) | Skill | Channel-agnostic, multi-perspective DeepResearch workflow with compressed worker synthesis, adaptive contradiction follow-up, and strict citation auditing |
@@ -43,6 +44,7 @@ Each runtime tool installs into its **own isolated `uv tool` venv** so upgrading
 ```bash
 uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"
 uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirectory=agent-web-gateway"
+uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirectory=agent-contact-gateway"
 uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirectory=multi-agent-scheduler"
 ```
 

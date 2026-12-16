@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-contact-gateway"
+version = "0.1.0"
+description = "Cross-agent unified B2B decision-maker contact discovery, email enrichment waterfall, and free social intelligence CLI + 4-tool stdio MCP server (Monid, Apollo, Hunter) with SQLite cache and hard cost guardrails."
+readme = "SKILL.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+  "pyyaml>=6.0.2",
+]
+
+[project.urls]
+Repository = "https://github.com/deerdeerdeerdee/my-skills"
+
+[project.scripts]
+contact-gateway = "contact_gateway.cli:main"
+cgate = "contact_gateway.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/contact_gateway"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "pyproject.toml",
+  "SKILL.md",
+  "references",
+  "src",
+  "scripts",
+  "tests",
+]
