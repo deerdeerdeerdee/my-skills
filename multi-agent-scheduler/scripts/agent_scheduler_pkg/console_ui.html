@@ -127,6 +127,15 @@
     }
     .profile-box { border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; margin-bottom: 10px; background: var(--surface-alt); }
     .prof-summary-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+    .prof-meta-brief { margin-top: 6px; font-size: 12px; color: var(--muted); line-height: 1.45; }
+    .prof-meta-brief strong { color: var(--ink); font-weight: 600; }
+    .prof-meta-grid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0 10px;
+      padding: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    }
+    .prof-meta-field label { display: block; font-size: 11px; color: var(--muted); font-weight: 600; margin-bottom: 3px; }
+    .prof-meta-field input { width: 100%; padding: 4px 7px; font-size: 12px; }
+    .prof-meta-field.full { grid-column: 1 / -1; }
     .prof-fold-btn {
       border: 0; background: transparent; padding: 2px 4px; font-size: 13px; font-weight: 600;
       display: inline-flex; align-items: center; gap: 6px; color: var(--ink);
@@ -841,9 +850,14 @@
       document.getElementById('btn-unregister-repo').disabled = !slugs.length;
 
       // Primary profile select & mode seg
-      const profNames = Object.keys(cfg.profiles || {});
+      const profsObj = cfg.profiles || {};
+      const profNames = Object.keys(profsObj);
+      const profOptLabel = (p) => {
+        const dn = (profsObj[p]?.display_name || '').trim();
+        return dn && dn !== p ? `${p} · ${dn}` : p;
+      };
       const primSel = document.getElementById('primary-profile-select');
-      primSel.innerHTML = profNames.map(p => `<option value="${esc(p)}" ${p === cfg.single_primary_profile ? 'selected' : ''}>${esc(p)}</option>`).join('');
+      primSel.innerHTML = profNames.map(p => `<option value="${esc(p)}" ${p === cfg.single_primary_profile ? 'selected' : ''}>${esc(profOptLabel(p))}</option>`).join('');
       document.querySelectorAll('#mode-seg button').forEach(b => {
         b.classList.toggle('active', b.dataset.mode === cfg.mode);
       });
@@ -1097,13 +1111,27 @@
           ? `<span class="pill ${last.status === 'succeeded' ? 'pill-ok' : (last.status.includes('fail') ? 'pill-bad' : 'pill-neutral')}">${esc(last.status)}</span>
              <div class="muted" style="margin-top:2px;"><code>${esc(last.runner || 'python')}</code> · ${esc((last.summary || '').slice(0, 42))}</div>`
           : '<span class="muted">暂无</span>';
-        const profOpts = profNames.map(p => `<option value="${esc(p)}" ${p === t.configured_profile ? 'selected' : ''}>${esc(p)}</option>`).join('');
-        const escOpts = profNames.map(p => `<option value="${esc(p)}" ${p === t.escalation_profile ? 'selected' : ''}>${esc(p)}</option>`).join('');
+        const profsObj = cfg.profiles || {};
+        const profOptLabel = (p) => {
+          const dn = (profsObj[p]?.display_name || '').trim();
+          return dn && dn !== p ? `${p} · ${dn}` : p;
+        };
+        const profTip = (p) => {
+          const po = profsObj[p] || {};
+          const parts = [po.display_name, po.description, po.best_for ? `适用: ${po.best_for}` : '', po.avoid_for ? `禁区: ${po.avoid_for}` : ''].filter(Boolean);
+          return parts.join(' | ');
+        };
+        const profOpts = profNames.map(p => `<option value="${esc(p)}" ${p === t.configured_profile ? 'selected' : ''}>${esc(profOptLabel(p))}</option>`).join('');
+        const escOpts = profNames.map(p => `<option value="${esc(p)}" ${p === t.escalation_profile ? 'selected' : ''}>${esc(profOptLabel(p))}</option>`).join('');
         const usesConfigured = t.effective_profile === t.configured_profile;
         const tag = routeTag(t.routing_reason);
         const schedText = t.schedule_zh || t.cron || '';
         const purposeText = (t.purpose || '').trim();
         const grpBadge = t.group ? `<span class="group-chip">${esc(t.group)}</span>` : '';
+        const hInfo = t.harness && typeof t.harness === 'object' ? t.harness : null;
+        const harnessLine = hInfo
+          ? `<div style="margin-top:4px;color:var(--ink);">Harness：角色 <code>${esc(hInfo.role_tier || '-')}</code>${hInfo.batch_cap ? ` · 批限 <code>${esc(hInfo.batch_cap)}</code>` : ''}${hInfo.prompt_style ? ` · Prompt <code>${esc(hInfo.prompt_style)}</code>` : ''}${(hInfo.prefetches || []).length ? ` · 预抓 <code>${esc((hInfo.prefetches || []).join(','))}</code>` : ''}</div>`
+          : '';
         const liveBadge = t.active_slot
           ? `<span class="live-badge" title="正在占用 ${esc(t.active_slot.provider_key || '')} 执行中"><span class="live-dot"></span>运行中</span>`
           : '';
@@ -1111,7 +1139,7 @@
           ? `<span class="sunset-badge" title="一次性任务 ${esc(t.pending_sunset.job_id || '')} 到点自动暂停">日落：${esc((t.pending_sunset.run_at_beijing || '').replace(' 北京时间', ''))} 停用</span>`
           : '';
         const effCell = t.enabled
-          ? `<span class="pill ${t.circuit_broken ? 'pill-bad' : 'pill-ok'}">${esc(t.effective_profile)}</span>${tag ? `<span class="route-tag">${esc(tag)}</span>` : ''}`
+          ? `<span class="pill ${t.circuit_broken ? 'pill-bad' : 'pill-ok'}" title="${esc(profTip(t.effective_profile))}">${esc(t.effective_profile)}</span>${tag ? `<span class="route-tag">${esc(tag)}</span>` : ''}`
           : `<span class="pill pill-neutral">已暂停</span>`;
         return `<tr data-task-row="${esc(t.id)}" class="${t.enabled ? '' : 'row-disabled'}">
           <td style="text-align:center;"><input type="checkbox" data-task-select="${esc(t.id)}" ${STATE.selectedTasks.has(t.id) ? 'checked' : ''} aria-label="选择 ${esc(t.id)}"></td>
@@ -1120,7 +1148,7 @@
             <details class="task-details">
               <summary>${esc(purposeText || '查看技术标识与表达式')}</summary>
               <div class="task-detail-full mono">
-                <code>${esc(t.id)}</code> · <code>${esc(t.cron)}</code>
+                <code>${esc(t.id)}</code> · <code>${esc(t.cron)}</code>${harnessLine}
               </div>
             </details>
           </td>
@@ -1132,8 +1160,8 @@
           <td class="${isCanaryMode ? '' : 'col-dim'}" style="text-align:center;">
             <input type="checkbox" data-canary-toggle="${esc(t.id)}" ${t.in_canary ? 'checked' : ''} ${isCanaryMode ? '' : 'disabled'} aria-label="纳入灰度">
           </td>
-          <td><select class="${usesConfigured && t.enabled ? '' : 'col-dim'}" data-route-profile="${esc(t.id)}">${profOpts}</select></td>
-          <td><select class="${t.enabled ? '' : 'col-dim'}" data-route-esc="${esc(t.id)}">${escOpts}</select></td>
+          <td><select class="${usesConfigured && t.enabled ? '' : 'col-dim'}" data-route-profile="${esc(t.id)}" title="${esc(profTip(t.configured_profile))}">${profOpts}</select></td>
+          <td><select class="${t.enabled ? '' : 'col-dim'}" data-route-esc="${esc(t.id)}" title="${esc(profTip(t.escalation_profile))}">${escOpts}</select></td>
           <td>${effCell}</td>
           <td>${lastHtml}</td>
           <td>
@@ -1225,6 +1253,14 @@
         const targets = pdata.targets || [];
         const isExpanded = STATE.expandedProfiles.has(pname);
         const canDel = !SYSTEM_PROFILES.has(pname);
+        const dispName = (pdata.display_name || '').trim();
+        const descText = (pdata.description || '').trim();
+        const bestFor = (pdata.best_for || '').trim();
+        const avoidFor = (pdata.avoid_for || '').trim();
+        const costSpeed = (pdata.cost_speed || '').trim();
+        const promptStyle = (pdata.prompt_style || '').trim();
+        const titleTag = dispName && dispName !== pname ? `<span>${esc(dispName)}</span>` : '';
+        const costPill = costSpeed ? `<span class="pill pill-info">${esc(costSpeed)}</span>` : '';
         if (!isExpanded) {
           const chips = targets.map(t => {
             const ag = (t.agent || 'dsh').toLowerCase();
@@ -1239,12 +1275,20 @@
             const mLabel = mmeta?.name || md || '默认';
             return `<span class="pill pill-neutral ${dimCls}">${esc(ag)}:${esc(mLabel)}</span>`;
           }).join('<span class="muted">→</span>');
+          const briefLines = [];
+          if (descText && descText !== pname) briefLines.push(`<div>${esc(descText)}</div>`);
+          if (bestFor || avoidFor) {
+            briefLines.push(`<div>${bestFor ? `<strong>适用：</strong>${esc(bestFor)}` : ''}${bestFor && avoidFor ? '　|　' : ''}${avoidFor ? `<strong>禁区：</strong>${esc(avoidFor)}` : ''}</div>`);
+          }
+          if (promptStyle) briefLines.push(`<div><strong>Prompt：</strong>${esc(promptStyle)}</div>`);
           return `<div class="profile-box" data-profile-box="${esc(pname)}">
             <div class="card-hd" style="margin-bottom:0;">
-              <button type="button" class="prof-fold-btn" data-toggle-profile="${esc(pname)}">▸ <code>${esc(pname)}</code></button>
+              <button type="button" class="prof-fold-btn" data-toggle-profile="${esc(pname)}">▸ <code>${esc(pname)}</code> ${titleTag}</button>
+              ${costPill}
               <div class="prof-summary-line" style="flex:1;">${chips}</div>
               <button type="button" class="btn btn-sm" data-toggle-profile="${esc(pname)}">展开</button>
             </div>
+            ${briefLines.length ? `<div class="prof-meta-brief">${briefLines.join('')}</div>` : ''}
           </div>`;
         }
 
@@ -1289,12 +1333,21 @@
         }).join('');
         return `<div class="profile-box" data-profile-box="${esc(pname)}">
           <div class="card-hd" style="margin-bottom:4px;">
-            <button type="button" class="prof-fold-btn" data-toggle-profile="${esc(pname)}">▾ <code>${esc(pname)}</code></button>
+            <button type="button" class="prof-fold-btn" data-toggle-profile="${esc(pname)}">▾ <code>${esc(pname)}</code> ${titleTag}</button>
+            ${costPill}
             <div class="actions-row">
               <button type="button" class="btn btn-sm" data-toggle-profile="${esc(pname)}">收起</button>
               ${canDel ? `<button type="button" class="btn btn-sm btn-danger" data-del-profile="${esc(pname)}">删除</button>` : ''}
               <button type="button" class="btn btn-sm btn-primary" data-save-profile="${esc(pname)}">保存档位</button>
             </div>
+          </div>
+          <div class="prof-meta-grid">
+            <div class="prof-meta-field"><label>中文定位名</label><input type="text" data-prof-meta="display_name" value="${esc(dispName)}" placeholder="例如：体力活与一段巡检档"></div>
+            <div class="prof-meta-field"><label>成本与速度标签</label><input type="text" data-prof-meta="cost_speed" value="${esc(costSpeed)}" placeholder="例如：极低成本 · 高并发"></div>
+            <div class="prof-meta-field full"><label>一句话定位说明</label><input type="text" data-prof-meta="description" value="${esc(descText)}" placeholder="说明该档位整体职责"></div>
+            <div class="prof-meta-field"><label>擅长 / 负责任务</label><input type="text" data-prof-meta="best_for" value="${esc(bestFor)}" placeholder="例如：广撒网扫客、粗评、一段快筛"></div>
+            <div class="prof-meta-field"><label>明确禁区（不干什么）</label><input type="text" data-prof-meta="avoid_for" value="${esc(avoidFor)}" placeholder="例如：高价值回信谈判、无证据直接发信"></div>
+            <div class="prof-meta-field full"><label>推荐配套 Prompt 风格</label><input type="text" data-prof-meta="prompt_style" value="${esc(promptStyle)}" placeholder="例如：短硬工单式 <= 3 KB + 必填证据字段"></div>
           </div>
           <div class="hdr-row hdr-targets"><span>顺序</span><span>Agent</span><span>目标（路由池 / 供应商·模型）</span><span>思考</span><span>启用</span><span></span></div>
           ${rowsHtml}
@@ -2470,8 +2523,12 @@
           effort: rowEl.querySelector('[data-tgt-effort]').value,
           enabled: rowEl.querySelector('[data-tgt-enabled]').checked,
         }));
+        const metaPayload = {};
+        box.querySelectorAll('[data-prof-meta]').forEach(inp => {
+          metaPayload[inp.dataset.profMeta] = inp.value.trim();
+        });
         try {
-          await apiPost('/api/profile/save', { name: pname, description: orig.description, targets: newTargets });
+          await apiPost('/api/profile/save', { name: pname, ...metaPayload, targets: newTargets });
           showToast(`档位 ${pname} 已保存`);
           await refreshState();
         } catch (err) { showToast(err.message, true); }

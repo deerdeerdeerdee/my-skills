@@ -2580,6 +2580,34 @@ class TestV23LifecycleAndOneshot(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_profile_rich_metadata_backfill_and_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp) / "global"
+            cfg = config_store.load_global_config(gdir, create_if_missing=True)
+            dw = cfg["profiles"]["deep-work"]
+            self.assertEqual(dw["display_name"], "体力活与一段巡检档")
+            self.assertTrue(dw.get("best_for"))
+            self.assertTrue(dw.get("avoid_for"))
+            self.assertTrue(dw.get("cost_speed"))
+            self.assertTrue(dw.get("prompt_style"))
+
+            created = config_store.create_profile(
+                gdir,
+                "audit-custom",
+                display_name="自定义审计档",
+                description="用于跨模型核查",
+                best_for="红队挑刺",
+                avoid_for="粗扫抓页",
+                cost_speed="中成本 · 强逻辑",
+                prompt_style="结构化裁决 JSON",
+            )
+            self.assertTrue(created["ok"])
+            reloaded = config_store.load_global_config(gdir)["profiles"]["audit-custom"]
+            self.assertEqual(reloaded["display_name"], "自定义审计档")
+            self.assertEqual(reloaded["best_for"], "红队挑刺")
+            self.assertEqual(reloaded["avoid_for"], "粗扫抓页")
+            self.assertEqual(reloaded["prompt_style"], "结构化裁决 JSON")
+
 
 if __name__ == "__main__":
     unittest.main()

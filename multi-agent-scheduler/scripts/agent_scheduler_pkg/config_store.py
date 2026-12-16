@@ -23,6 +23,41 @@ VALID_TARGET_MODES = ("pool", "direct")
 VALID_EFFORTS = ("", "off", "minimal", "low", "medium", "high", "xhigh", "max")
 EFFORT_RANK = ("max", "xhigh", "high", "medium", "low", "minimal", "off")
 SYSTEM_PROFILES = ("all-agy", "escalation-pro")
+PROFILE_META_FIELDS = ("display_name", "description", "best_for", "avoid_for", "cost_speed", "prompt_style")
+DEFAULT_PROFILE_META: dict[str, dict[str, str]] = {
+    "all-agy": {
+        "display_name": "精写创作与视觉档",
+        "description": "旗舰模型主力（高智商创作与复杂视觉判断，绝不降级至低智商快模型）。",
+        "best_for": "S/A 级小批定制开发信、视觉真伪核查与 AI 制片、高价值商务起草",
+        "avoid_for": "大批量低价值网页粗扫与无脑巡检（易浪费旗舰额度）",
+        "cost_speed": "旗舰高智商 · 中速",
+        "prompt_style": "高上下文商业简报（重事实卡与商务分寸，少机械步骤）",
+    },
+    "deep-work": {
+        "display_name": "体力活与一段巡检档",
+        "description": "低成本高并发跑量档（DeepSeek Flash 主力，配合硬契约与 L1 门禁）。",
+        "best_for": "广撒网扫客、粗候选初评、收件箱/IM 一段快筛、周报汇总、常规跟进补稿",
+        "avoid_for": "高价值单客回信谈判、无事实卡的直接对客定稿、陌生复杂表单发送",
+        "cost_speed": "极低成本 · 高并发",
+        "prompt_style": "短硬工单式（<= 3 KB 编号步骤 + 必填证据字段 + 硬禁区）",
+    },
+    "browser-ops": {
+        "display_name": "有状态浏览器操作档",
+        "description": "高纪律有状态浏览器与多渠道外发档（防误点、严守账号风控与门禁）。",
+        "best_for": "已批多渠道队列外发（WA/表单/LinkedIn/FB）、社媒定时发布与回写",
+        "avoid_for": "纯静态数据抓取与大批量粗名单网页漫游",
+        "cost_speed": "中等成本 · 高纪律",
+        "prompt_style": "逐项核销清单（操作前校验目标，遇验证门禁立即停手交接）",
+    },
+    "escalation-pro": {
+        "display_name": "高智商审计与升级档",
+        "description": "强逻辑审计、反方证伪与二段升级兜底档（L1 失败重试、红队盲审、真询盘接管）。",
+        "best_for": "异模型红队挑刺、选品 Kill-Gate 证伪、真买家回信与询盘研判、熔断兜底",
+        "avoid_for": "常规无未读巡检与海量粗筛",
+        "cost_speed": "高逻辑强档 · 按需触发",
+        "prompt_style": "结构化裁决与证据核对（输出 JSON 评分、硬伤与改法）",
+    },
+}
 MAX_SNAPSHOTS = 30
 _AGY_EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh)$", re.IGNORECASE)
 
@@ -334,7 +369,7 @@ def default_global_config() -> dict[str, Any]:
         },
         "profiles": {
             "all-agy": {
-                "description": "Primary Antigravity profile with low-cost failover tail.",
+                **DEFAULT_PROFILE_META["all-agy"],
                 "targets": [
                     {
                         "id": "agy-primary",
@@ -369,7 +404,7 @@ def default_global_config() -> dict[str, Any]:
                 ],
             },
             "deep-work": {
-                "description": "Low-cost thorough web research, qualification, and background drafting.",
+                **DEFAULT_PROFILE_META["deep-work"],
                 "targets": [
                     {
                         "id": "dsh-primary",
@@ -404,7 +439,7 @@ def default_global_config() -> dict[str, Any]:
                 ],
             },
             "escalation-pro": {
-                "description": "High-capability profile for L1 retries, L2 audits, and circuit-breaker fallback.",
+                **DEFAULT_PROFILE_META["escalation-pro"],
                 "targets": [
                     {
                         "id": "agy-esc",
@@ -610,12 +645,20 @@ def _merge_with_defaults(raw: Any) -> dict[str, Any]:
                     if pname not in profs and pname in merged["profiles"]:
                         profs[pname] = copy.deepcopy(merged["profiles"][pname])
             for pname, pdata in list(profs.items()):
-                if isinstance(pdata, dict) and isinstance(pdata.get("targets"), list):
-                    pdata["targets"] = [
-                        _normalize_target_entry(t, idx)
-                        for idx, t in enumerate(pdata["targets"])
-                        if isinstance(t, dict)
-                    ]
+                if isinstance(pdata, dict):
+                    defaults_meta = DEFAULT_PROFILE_META.get(pname, {})
+                    for mf in PROFILE_META_FIELDS:
+                        cur_v = str(pdata.get(mf) or "").strip()
+                        if not cur_v and defaults_meta.get(mf):
+                            pdata[mf] = defaults_meta[mf]
+                        elif mf in pdata:
+                            pdata[mf] = cur_v
+                    if isinstance(pdata.get("targets"), list):
+                        pdata["targets"] = [
+                            _normalize_target_entry(t, idx)
+                            for idx, t in enumerate(pdata["targets"])
+                            if isinstance(t, dict)
+                        ]
             merged["profiles"] = profs
         elif key == "provider_pools" and isinstance(val, dict):
             pools: dict[str, Any] = {}
@@ -1447,7 +1490,12 @@ def create_profile(
     global_dir: str | Path | None,
     name: str,
     *,
+    display_name: str = "",
     description: str = "",
+    best_for: str = "",
+    avoid_for: str = "",
+    cost_speed: str = "",
+    prompt_style: str = "",
     targets: list[dict[str, Any]] | None = None,
     actor: str = "cli",
 ) -> dict[str, Any]:
@@ -1468,7 +1516,16 @@ def create_profile(
             "enabled": True,
         }
     ]
-    profs[pname] = {"description": (description or pname).strip(), "targets": seed_targets}
+    prof_obj: dict[str, Any] = {
+        "display_name": (display_name or pname).strip(),
+        "description": (description or pname).strip(),
+        "best_for": best_for.strip(),
+        "avoid_for": avoid_for.strip(),
+        "cost_speed": cost_speed.strip(),
+        "prompt_style": prompt_style.strip(),
+        "targets": seed_targets,
+    }
+    profs[pname] = prof_obj
     save_res = save_global_config(gdir, cfg, actor=actor, reason=f"profile:create:{pname}")
     norm_prof = load_global_config(gdir)["profiles"][pname]
     return {"ok": True, "name": pname, "profile": norm_prof, "snapshot_id": save_res["snapshot_id"]}

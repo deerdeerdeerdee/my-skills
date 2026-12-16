@@ -927,7 +927,12 @@ def _make_handler(ctx: ConsoleContext):
                 return 200, create_profile(
                     gdir,
                     str(body.get("name") or ""),
+                    display_name=str(body.get("display_name") or ""),
                     description=str(body.get("description") or ""),
+                    best_for=str(body.get("best_for") or ""),
+                    avoid_for=str(body.get("avoid_for") or ""),
+                    cost_speed=str(body.get("cost_speed") or ""),
+                    prompt_style=str(body.get("prompt_style") or ""),
                     targets=body.get("targets") if isinstance(body.get("targets"), list) else None,
                     actor="web-ui",
                 )
@@ -944,11 +949,16 @@ def _make_handler(ctx: ConsoleContext):
                 if not isinstance(targets, list) or not targets:
                     return 400, {"ok": False, "error": "targets must be a non-empty list"}
                 profs = cfg.setdefault("profiles", {})
-                old_desc = str((profs.get(pname) or {}).get("description") or pname)
-                profs[pname] = {
-                    "description": str(body.get("description") or old_desc),
-                    "targets": targets,
-                }
+                old_obj = profs.get(pname) if isinstance(profs.get(pname), dict) else {}
+                new_obj: dict[str, Any] = {"targets": targets}
+                for mf in ("display_name", "description", "best_for", "avoid_for", "cost_speed", "prompt_style"):
+                    if mf in body and body.get(mf) is not None:
+                        new_obj[mf] = str(body.get(mf) or "").strip()
+                    elif old_obj.get(mf):
+                        new_obj[mf] = str(old_obj.get(mf) or "").strip()
+                if not new_obj.get("description"):
+                    new_obj["description"] = str(old_obj.get("description") or pname)
+                profs[pname] = new_obj
                 res = save_global_config(gdir, cfg, actor="web-ui", reason=f"profile:save:{pname}")
                 return 200, {"ok": True, "name": pname, "snapshot_id": res["snapshot_id"]}
 

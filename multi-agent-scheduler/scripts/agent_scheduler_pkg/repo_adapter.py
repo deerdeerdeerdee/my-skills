@@ -171,6 +171,7 @@ def inspect_repo(
                 "schedule_zh": str(entry.get("schedule_zh") or ""),
                 "purpose": str(entry.get("purpose") or ""),
                 "prompt_file": str(entry.get("prompt_file") or ""),
+                "harness": entry.get("harness") if isinstance(entry.get("harness"), dict) else None,
                 "enabled": enabled,
                 "in_canary": in_canary,
                 "stale_canary": (not enabled) and in_canary,
