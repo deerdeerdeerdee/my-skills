@@ -1356,6 +1356,173 @@ def align_dsh_profiles(
     }
 
 
+def _detect_local_gateway_flavor(base_url: str) -> str:
+    """Detect local gateway label from a configured base URL without hardcoding vendor coupling."""
+    u = (base_url or "").strip().lower()
+    if not u:
+        return ""
+    if ":3425" in u:
+        return "Magpie"
+    if ":15721" in u:
+        return "CC Switch"
+    if "127.0.0.1" in u or "localhost" in u:
+        return "Local"
+    return ""
+
+
+def _discover_claude_gateway_catalog(home: Path) -> tuple[list[dict[str, Any]], str]:
+    """Read Claude Code's local settings.json to discover live tier slots and gateway routing groups."""
+    default_efforts = ["off", "low", "medium", "high", "max"]
+    models_out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    flavor = ""
+
+    def _add(mid: str, name: str = "", efforts: list[str] | None = None) -> None:
+        clean = (mid or "").strip()
+        if not clean or clean in seen:
+            return
+        seen.add(clean)
+        models_out.append({"id": clean, "name": (name or clean), "efforts": efforts or list(default_efforts)})
+
+    claude_cfg = home / ".claude" / "settings.json"
+    cobj: dict[str, Any] = {}
+    if claude_cfg.is_file():
+        try:
+            raw = json.loads(claude_cfg.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                cobj = raw
+        except (OSError, json.JSONDecodeError):
+            cobj = {}
+
+    env = cobj.get("env") if isinstance(cobj.get("env"), dict) else {}
+    flavor = _detect_local_gateway_flavor(str(env.get("ANTHROPIC_BASE_URL") or ""))
+
+    cfg_model = str(cobj.get("model") or "").strip()
+    if cfg_model:
+        _add(cfg_model, cfg_model, default_efforts)
+
+    slot_map = {
+        "opus": str(env.get("ANTHROPIC_DEFAULT_OPUS_MODEL") or "").strip(),
+        "sonnet": str(env.get("ANTHROPIC_DEFAULT_SONNET_MODEL") or "").strip(),
+        "haiku": str(env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL") or "").strip(),
+    }
+    for slot, target in slot_map.items():
+        label = f"{slot} → {target}" if target and target != slot else slot
+        _add(slot, label, default_efforts)
+
+    # Parse gateway-published CLAUDE_CODE_MODEL_CAPABILITIES (e.g. "group/claude-opus-5.5=effort,xhigh_effort,max_effort;...")
+    caps_raw = str(env.get("CLAUDE_CODE_MODEL_CAPABILITIES") or "").strip()
+    cap_entries: list[tuple[str, list[str]]] = []
+    if caps_raw:
+        for item in caps_raw.split(";"):
+            part = item.strip()
+            if not part or "=" not in part:
+                continue
+            mid, caps_s = part.split("=", 1)
+            mid = mid.strip()
+            if not mid:
+                continue
+            caps = {c.strip().lower() for c in caps_s.split(",") if c.strip()}
+            effs = ["off", "low", "medium", "high"]
+            if "xhigh_effort" in caps:
+                effs.append("xhigh")
+            if "max_effort" in caps or not caps:
+                effs.append("max")
+            cap_entries.append((mid, effs))
+
+    # Prioritize logical routing groups (group/* and auto/*) ahead of any raw provider models
+    for mid, effs in sorted(cap_entries, key=lambda kv: (0 if kv[0].startswith(("group/", "auto/")) else 1)):
+        _add(mid, mid, effs)
+
+    for target in slot_map.values():
+        if target:
+            _add(target, target, default_efforts)
+
+    return models_out, flavor
+
+
+def _discover_codex_gateway_catalog(home: Path) -> tuple[list[dict[str, Any]], str]:
+    """Read Codex's local config.toml and optional model_catalog_json to discover live gateway models."""
+    default_efforts = ["low", "medium", "high", "xhigh"]
+    valid_eff_set = {"minimal", "low", "medium", "high", "xhigh", "max"}
+    models_out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    flavor = ""
+
+    def _add(mid: str, name: str = "", efforts: list[str] | None = None) -> None:
+        clean = (mid or "").strip()
+        if not clean or clean in seen:
+            return
+        seen.add(clean)
+        models_out.append({"id": clean, "name": (name or clean), "efforts": efforts or list(default_efforts)})
+
+    codex_dir = home / ".codex"
+    codex_cfg = codex_dir / "config.toml"
+    cfg_model = ""
+    catalog_rel = ""
+    if codex_cfg.is_file():
+        try:
+            for line in codex_cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not cfg_model:
+                    m = re.match(r'^\s*model\s*=\s*["\']([^"\']+)["\']', line)
+                    if m and m.group(1).strip():
+                        cfg_model = m.group(1).strip()
+                if not catalog_rel:
+                    mc = re.match(r'^\s*model_catalog_json\s*=\s*["\']([^"\']+)["\']', line)
+                    if mc and mc.group(1).strip():
+                        catalog_rel = mc.group(1).strip()
+                if not flavor:
+                    mu = re.match(r'^\s*(?:openai_base_url|base_url)\s*=\s*["\']([^"\']+)["\']', line)
+                    if mu and mu.group(1).strip():
+                        flavor = _detect_local_gateway_flavor(mu.group(1).strip())
+        except OSError:
+            pass
+
+    catalog_entries: list[tuple[str, str, list[str]]] = []
+    if catalog_rel:
+        cat_path = Path(catalog_rel)
+        if not cat_path.is_absolute():
+            cat_path = codex_dir / cat_path
+        if cat_path.is_file():
+            try:
+                raw_cat = json.loads(cat_path.read_text(encoding="utf-8-sig"))
+                items = raw_cat.get("models", []) if isinstance(raw_cat, dict) else (raw_cat if isinstance(raw_cat, list) else [])
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    slug = str(item.get("slug") or item.get("id") or "").strip()
+                    if not slug:
+                        continue
+                    disp = str(item.get("display_name") or item.get("name") or slug).strip()
+                    raw_levels = item.get("supported_reasoning_levels") or []
+                    effs: list[str] = []
+                    for lv in raw_levels:
+                        ev = str(lv.get("effort") if isinstance(lv, dict) else lv).strip().lower()
+                        if ev in valid_eff_set and ev not in effs:
+                            effs.append(ev)
+                    catalog_entries.append((slug, disp, effs or list(default_efforts)))
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    cat_by_id = {slug: (disp, effs) for slug, disp, effs in catalog_entries}
+    if cfg_model:
+        disp, effs = cat_by_id.get(cfg_model, (cfg_model, default_efforts))
+        _add(cfg_model, disp, effs)
+
+    # Put routing groups (group/* and auto/*) first, skip internal placeholder slugs unless configured
+    internal_skip = {"codex-auto-review", "gpt-reserve"}
+    for slug, disp, effs in catalog_entries:
+        if slug.startswith(("group/", "auto/")):
+            _add(slug, disp, effs)
+    for slug, disp, effs in catalog_entries:
+        if not slug.startswith(("group/", "auto/")) and slug not in internal_skip:
+            _add(slug, disp, effs)
+
+    if not models_out:
+        _add("gpt-6.1-sol", "gpt-6.1-sol", default_efforts)
+    return models_out, flavor
+
+
 def discover_available_models(
     *,
     dsh_discovered: dict[str, Any] | None = None,
@@ -1418,29 +1585,11 @@ def discover_available_models(
     dsh_models = _dedupe(dsh_raw + ["deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-flash"])
 
     home = Path(home_dir).expanduser() if home_dir else Path.home()
-    claude_raw = ["opus", "sonnet", "haiku"]
-    claude_cfg = home / ".claude" / "settings.json"
-    if claude_cfg.is_file():
-        try:
-            cobj = json.loads(claude_cfg.read_text(encoding="utf-8-sig"))
-            if isinstance(cobj, dict) and isinstance(cobj.get("model"), str) and cobj["model"].strip():
-                claude_raw.insert(0, cobj["model"].strip())
-        except (OSError, json.JSONDecodeError):
-            pass
-    claude_models = _dedupe(claude_raw)
+    claude_meta, _ = _discover_claude_gateway_catalog(home)
+    claude_models = _dedupe([m["id"] for m in claude_meta])
 
-    codex_raw: list[str] = []
-    codex_cfg = home / ".codex" / "config.toml"
-    if codex_cfg.is_file():
-        try:
-            for line in codex_cfg.read_text(encoding="utf-8", errors="replace").splitlines():
-                m = re.match(r'^\s*model\s*=\s*["\']([^"\']+)["\']', line)
-                if m and m.group(1).strip():
-                    codex_raw.append(m.group(1).strip())
-                    break
-        except OSError:
-            pass
-    codex_models = _dedupe(codex_raw + ["gpt-6.1-sol"])
+    codex_meta, _ = _discover_codex_gateway_catalog(home)
+    codex_models = _dedupe([m["id"] for m in codex_meta] + ["gpt-6.1-sol"])
 
     return {
         "agy": agy_models,
@@ -1691,31 +1840,49 @@ def build_unified_catalog(
     if agy_settings:
         catalog["agy"]["native"]["cli_settings"] = agy_settings
 
-    claude_models = [
-        {"id": mid, "name": mid, "efforts": ["off", "low", "medium", "high", "max"]}
-        for mid in (avail.get("claude") or ["opus", "sonnet", "haiku"])
-    ]
-    catalog["claude"]["cc-switch"] = _entry(
+    home_resolved = Path(home_dir).expanduser() if home_dir else Path.home()
+    claude_disc_models, claude_flavor = _discover_claude_gateway_catalog(home_resolved)
+    if available_models is not None:
+        claude_meta_map = {m["id"]: m for m in claude_disc_models}
+        claude_models = [
+            claude_meta_map.get(mid, {"id": mid, "name": mid, "efforts": ["off", "low", "medium", "high", "max"]})
+            for mid in (avail.get("claude") or ["opus", "sonnet", "haiku"])
+        ]
+    else:
+        claude_models = claude_disc_models or [
+            {"id": mid, "name": mid, "efforts": ["off", "low", "medium", "high", "max"]}
+            for mid in ("opus", "sonnet", "haiku")
+        ]
+    claude_disp = f"Local Gateway · {claude_flavor} (Claude)" if claude_flavor else "Local Gateway (Claude)"
+    catalog["claude"]["gateway"] = _entry(
         "claude",
-        "cc-switch",
-        display_name="CC Switch (Claude)",
+        "gateway",
+        display_name=claude_disp,
         api="anthropic-messages",
-        sources=["cc-switch"],
+        sources=["gateway"],
         models=claude_models,
         default_enabled=True,
         default_conc=4,
     )
 
-    codex_models = [
-        {"id": mid, "name": mid, "efforts": ["low", "medium", "high", "xhigh"]}
-        for mid in (avail.get("codex") or ["gpt-6.1-sol"])
-    ]
-    catalog["codex"]["cc-switch"] = _entry(
+    codex_disc_models, codex_flavor = _discover_codex_gateway_catalog(home_resolved)
+    if available_models is not None:
+        codex_meta_map = {m["id"]: m for m in codex_disc_models}
+        codex_models = [
+            codex_meta_map.get(mid, {"id": mid, "name": mid, "efforts": ["low", "medium", "high", "xhigh"]})
+            for mid in (avail.get("codex") or ["gpt-6.1-sol"])
+        ]
+    else:
+        codex_models = codex_disc_models or [
+            {"id": "gpt-6.1-sol", "name": "gpt-6.1-sol", "efforts": ["low", "medium", "high", "xhigh"]}
+        ]
+    codex_disp = f"Local Gateway · {codex_flavor} (Codex)" if codex_flavor else "Local Gateway (Codex)"
+    catalog["codex"]["gateway"] = _entry(
         "codex",
-        "cc-switch",
-        display_name="CC Switch (Codex)",
+        "gateway",
+        display_name=codex_disp,
         api="openai-responses",
-        sources=["cc-switch"],
+        sources=["gateway"],
         models=codex_models,
         default_enabled=True,
         default_conc=2,
@@ -1733,7 +1900,7 @@ def validate_endpoint_against_catalog(
 ) -> dict[str, Any]:
     """Validate an (agent, provider, model, effort) tuple against Catalog and suggest exact IDs on mismatch."""
     ag = (agent or "").strip().lower()
-    prov = (provider or "").strip()
+    prov = config_store.normalize_provider_name(ag, provider)
     mod = (model or "").strip()
     agent_cat = catalog.get(ag) or {}
     if not prov or prov not in agent_cat:
@@ -2794,7 +2961,7 @@ def _build_v2_target_invoker(
         try:
             proc = exec_fn(cmd, stdin_text, Path(spec["repo_root"]), int(spec["timeout_s"]))
             parsed = _parse_runner_output(agent, proc, default_hint=hint, output_last_path=last_msg_path)
-            parsed["provider_used"] = prov or ("native" if agent == "agy" else "cc-switch")
+            parsed["provider_used"] = prov or ("native" if agent == "agy" else "gateway")
             parsed["model_used"] = model or "(default)"
             parsed["effort_used"] = effort or "(default)"
             parsed["stdout"] = proc.stdout or ""

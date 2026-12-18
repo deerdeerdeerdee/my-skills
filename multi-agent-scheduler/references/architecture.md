@@ -73,7 +73,7 @@ Every prompt runs with an injected UTC + operator-TZ header instructing the head
 - **Global directory (`~/.agent-scheduler/` or `$AGENT_SCHEDULER_HOME`)**:
   - `global.json` (`schema_version: 3`):
     - `mode` (`single_primary` default -> `canary_split` -> `full_tiered_split`), `single_primary_profile` (`all-agy`), and `default_escalation_profile` (`escalation-pro`).
-    - `provider_settings`: global master `enabled` switches and `max_concurrency` limits keyed by `<agent>:<provider>` (for example `dsh:magpie`, `agy:native`, `claude:cc-switch`); newly discovered `dsh` providers register here automatically without scrambling curated pools.
+    - `provider_settings`: global master `enabled` switches and `max_concurrency` limits keyed by `<agent>:<provider>` (for example `dsh:magpie`, `agy:native`, `claude:gateway`, `codex:gateway`; legacy `cc-switch` aliases normalize automatically); newly discovered `dsh` providers register here automatically without scrambling curated pools.
     - `provider_pools`: named pools scoped by `agent` (such as `dsh_default` or custom user pools), each holding ordered explicit `(provider, model, effort, enabled, priority, max_concurrency)` route steps.
     - `profiles`: ordered `targets[]` mixing `route_mode: "direct"` (`agent`, `provider`, `model`, `effort`) and `route_mode: "pool"` (`agent`, `pool`, optional overriding `effort`; empty `effort` follows each pool route's configured effort, clamped to model-supported levels).
     - `repos` (`standard` or `pengbridge`), `canary_tasks`, and `task_routes`.

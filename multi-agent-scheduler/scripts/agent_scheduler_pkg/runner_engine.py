@@ -915,9 +915,12 @@ def execute_profile_targets(
                 catalog=catalog,
             )
         else:
-            prov_name = str(tgt.get("provider") or ("native" if agent == "agy" else "cc-switch")).strip()
+            raw_prov = str(tgt.get("provider") or ("native" if agent == "agy" else "gateway")).strip()
+            prov_name = "gateway" if (agent in {"claude", "codex"} and raw_prov.lower() in {"", "cc-switch", "default", "local-gateway"}) else raw_prov
             pkey = f"{agent}:{prov_name}"
-            ps = prov_settings.get(pkey) if isinstance(prov_settings.get(pkey), dict) else {}
+            ps = prov_settings.get(pkey) if isinstance(prov_settings.get(pkey), dict) else (
+                prov_settings.get(f"{agent}:cc-switch") if (prov_name == "gateway" and isinstance(prov_settings.get(f"{agent}:cc-switch"), dict)) else {}
+            )
             models_meta = _lookup_provider_models(agent, prov_name, catalog=catalog, discovered_providers=discovered)
             resolved_model = (
                 resolve_model_in_catalog(model, models_meta, provider_name=prov_name, prefer_direct=True)

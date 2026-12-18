@@ -275,9 +275,31 @@ def _default_smoke_probe(
                 return {
                     "ok": bool(parsed.get("ok")),
                     "runner": "claude",
-                    "provider": provider or "cc-switch",
+                    "provider": ("gateway" if (provider or "").lower() in {"", "cc-switch", "default"} else provider),
                     "model": chosen_model,
                     "effort": resolved_eff,
+                    "elapsed_sec": round(time.monotonic() - t0, 2),
+                    "error": str(parsed.get("error") or ""),
+                }
+
+            if runner == "codex":
+                prof = {
+                    "model": chosen_model,
+                    "reasoning_effort": resolved_eff or "low",
+                    "bypass_sandbox": True,
+                    "disable_node_repl": True,
+                }
+                cmd, stdin_text, hint = scheduler_ctl.build_runner_invocation(
+                    "codex", binary, prompt, tmp_dir, 60, profile_cfg=prof
+                )
+                proc = scheduler_ctl._default_subprocess_runner(cmd, stdin_text, tmp_dir, 60)
+                parsed = scheduler_ctl._parse_runner_output("codex", proc, default_hint=hint)
+                return {
+                    "ok": bool(parsed.get("ok")),
+                    "runner": "codex",
+                    "provider": ("gateway" if (provider or "").lower() in {"", "cc-switch", "default"} else provider),
+                    "model": chosen_model,
+                    "effort": resolved_eff or "low",
                     "elapsed_sec": round(time.monotonic() - t0, 2),
                     "error": str(parsed.get("error") or ""),
                 }
@@ -403,8 +425,8 @@ def run_smoke_targets(
                     continue
                 _enqueue(p_agent, prov, str(rt.get("model") or ""), "low")
         if not pool_name:
-            for rn, def_prov, def_mod in (("agy", "native", "gemini-4-hydrogen"), ("claude", "cc-switch", "haiku")):
-                ps = ps_map.get(f"{rn}:{def_prov}") or {}
+            for rn, def_prov, def_mod in (("agy", "native", "gemini-4-hydrogen"), ("claude", "gateway", "haiku")):
+                ps = ps_map.get(f"{rn}:{def_prov}") or ps_map.get(f"{rn}:cc-switch") or {}
                 if bool(ps.get("enabled", True)):
                     _enqueue(rn, def_prov, def_mod, "low")
 

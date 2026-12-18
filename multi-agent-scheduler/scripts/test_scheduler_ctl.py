@@ -2608,6 +2608,92 @@ class TestV23LifecycleAndOneshot(unittest.TestCase):
             self.assertEqual(reloaded["avoid_for"], "粗扫抓页")
             self.assertEqual(reloaded["prompt_style"], "结构化裁决 JSON")
 
+    def test_gateway_catalog_discovery_and_legacy_cc_switch_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            (fake_home / ".claude").mkdir(parents=True)
+            (fake_home / ".codex").mkdir(parents=True)
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "model": "group/claude-opus-5.5[1m]",
+                        "env": {
+                            "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
+                            "ANTHROPIC_DEFAULT_OPUS_MODEL": "group/claude-opus-5.5[1m]",
+                            "ANTHROPIC_DEFAULT_SONNET_MODEL": "group/claude-sonnet-5.5[1m]",
+                            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "group/claude-haiku-4.5",
+                            "CLAUDE_CODE_MODEL_CAPABILITIES": (
+                                "group/claude-opus-5.5=effort,xhigh_effort,max_effort;"
+                                "group/gpt-6.2-sol=effort,xhigh_effort,max_effort;"
+                                "auto/deepseek-v4.1-flash=effort,max_effort"
+                            ),
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (fake_home / ".codex" / "config.toml").write_text(
+                'model = "group/gpt-6.3-astra"\n'
+                'openai_base_url = "http://127.0.0.1:3425/backend-api/codex"\n'
+                'model_catalog_json = "magpie-desktop-models.json"\n',
+                encoding="utf-8",
+            )
+            (fake_home / ".codex" / "magpie-desktop-models.json").write_text(
+                json.dumps(
+                    {
+                        "models": [
+                            {
+                                "slug": "group/gpt-6.3-astra",
+                                "display_name": "6.3 Astra · routing group",
+                                "supported_reasoning_levels": [
+                                    {"effort": "low"},
+                                    {"effort": "medium"},
+                                    {"effort": "high"},
+                                    {"effort": "xhigh"},
+                                    {"effort": "max"},
+                                    {"effort": "ultra"},
+                                ],
+                            },
+                            {
+                                "slug": "group/gpt-6.2-sol",
+                                "display_name": "6.2 Sol · routing group",
+                                "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+                            },
+                            {"slug": "codex-auto-review", "display_name": "Codex Auto Review"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            gdir = Path(tmp) / "global"
+            config_store.load_global_config(gdir, create_if_missing=True)
+            cat = ctl.build_unified_catalog(gdir, dsh_discovered={}, probe_agy=False, home_dir=fake_home)
+            self.assertIn("gateway", cat["claude"])
+            self.assertIn("gateway", cat["codex"])
+            self.assertIn("Magpie", cat["claude"]["gateway"]["display_name"])
+            self.assertIn("Magpie", cat["codex"]["gateway"]["display_name"])
+
+            claude_ids = [m["id"] for m in cat["claude"]["gateway"]["models"]]
+            self.assertIn("opus", claude_ids)
+            self.assertIn("sonnet", claude_ids)
+            self.assertIn("group/gpt-6.2-sol", claude_ids)
+            self.assertIn("auto/deepseek-v4.1-flash", claude_ids)
+
+            codex_models = {m["id"]: m for m in cat["codex"]["gateway"]["models"]}
+            self.assertIn("group/gpt-6.3-astra", codex_models)
+            self.assertIn("group/gpt-6.2-sol", codex_models)
+            self.assertNotIn("codex-auto-review", codex_models)
+            self.assertEqual(codex_models["group/gpt-6.3-astra"]["display_name"] if "display_name" in codex_models["group/gpt-6.3-astra"] else codex_models["group/gpt-6.3-astra"]["name"], "6.3 Astra · routing group")
+            self.assertEqual(codex_models["group/gpt-6.3-astra"]["efforts"], ["low", "medium", "high", "xhigh", "max"])
+
+            # Both canonical 'gateway' and legacy 'cc-switch' validate cleanly
+            v_new = ctl.validate_endpoint_against_catalog(cat, "codex", "gateway", "group/gpt-6.3-astra", "medium")
+            self.assertTrue(v_new["ok"], v_new)
+            v_old = ctl.validate_endpoint_against_catalog(cat, "claude", "cc-switch", "sonnet", "medium")
+            self.assertTrue(v_old["ok"], v_old)
+            self.assertEqual(config_store.normalize_provider_name("codex", "cc-switch"), "gateway")
+
 
 if __name__ == "__main__":
     unittest.main()

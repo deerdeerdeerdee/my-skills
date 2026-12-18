@@ -667,7 +667,9 @@
     }
 
     function findCatalogModel(agent, provider, modelId) {
-      const pmeta = (STATE.data?.catalog?.[agent] || {})[provider];
+      const agMap = STATE.data?.catalog?.[agent] || {};
+      const normProv = ((agent === 'claude' || agent === 'codex') && (!provider || provider === 'cc-switch')) ? 'gateway' : provider;
+      const pmeta = agMap[normProv] || agMap[provider];
       const mods = pmeta?.models || [];
       return { pmeta, mmeta: mods.find(m => m.id === modelId) || null };
     }
@@ -1269,7 +1271,7 @@
             if (rmode === 'pool') {
               return `<span class="pill pill-ok ${dimCls}">${esc(ag)} · 池:${esc(t.provider_pool || '')}</span>`;
             }
-            const pv = t.provider || (ag === 'agy' ? 'native' : 'cc-switch');
+            const pv = t.provider || (ag === 'agy' ? 'native' : 'gateway');
             const md = t.model || '';
             const { mmeta } = findCatalogModel(ag, pv, md);
             const mLabel = mmeta?.name || md || '默认';
@@ -1305,7 +1307,7 @@
             titleAttr = `池: ${t.provider_pool || ''}`;
             effOpts = effortSelectOptions(ag, '', '', t.effort || '', true);
           } else {
-            const pv = t.provider || (ag === 'agy' ? 'native' : 'cc-switch');
+            const pv = t.provider || (ag === 'agy' ? 'native' : 'gateway');
             const md = t.model || '';
             const { pmeta, mmeta } = findCatalogModel(ag, pv, md);
             const pLabel = pmeta?.display_name || pv;
@@ -1881,8 +1883,8 @@
         });
       });
       if (mode === 'all') {
-        [['agy', 'native', 'gemini-4-hydrogen'], ['claude', 'cc-switch', 'haiku']].forEach(([ag, pv, md]) => {
-          if (psMap[`${ag}:${pv}`]?.enabled !== false) addJob(ag, pv, md);
+        [['agy', 'native', 'gemini-4-hydrogen'], ['claude', 'gateway', 'haiku']].forEach(([ag, pv, md]) => {
+          if ((psMap[`${ag}:${pv}`]?.enabled !== false) && (psMap[`${ag}:cc-switch`]?.enabled !== false)) addJob(ag, pv, md);
         });
       }
       return jobs;
@@ -2410,7 +2412,7 @@
             agent: ag,
             currentMode: curMode,
             currentPool: tgt.provider_pool || '',
-            currentProvider: tgt.provider || (ag === 'agy' ? 'native' : 'cc-switch'),
+            currentProvider: tgt.provider || (ag === 'agy' ? 'native' : 'gateway'),
             currentModel: tgt.model || '',
             allowPools: true,
             onPick: (picked) => {
@@ -2659,7 +2661,7 @@
           tgt.effort = '';
         } else {
           const agCat = (STATE.data?.catalog || {})[newAg] || {};
-          const pv = Object.keys(agCat)[0] || (newAg === 'agy' ? 'native' : 'cc-switch');
+          const pv = Object.keys(agCat)[0] || (newAg === 'agy' ? 'native' : 'gateway');
           const md = (agCat[pv]?.models || [])[0]?.id || '';
           tgt.route_mode = 'direct';
           delete tgt.provider_pool;

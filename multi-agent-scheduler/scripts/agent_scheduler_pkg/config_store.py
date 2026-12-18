@@ -309,8 +309,8 @@ def default_global_config() -> dict[str, Any]:
             "dsh:codekey-copy": {"enabled": False, "max_concurrency": 2, "disabled_reason": "403_balance"},
             "dsh:deepseek-official": {"enabled": False, "max_concurrency": 2},
             "agy:native": {"enabled": True, "max_concurrency": 4},
-            "claude:cc-switch": {"enabled": True, "max_concurrency": 4},
-            "codex:cc-switch": {"enabled": True, "max_concurrency": 2},
+            "claude:gateway": {"enabled": True, "max_concurrency": 4},
+            "codex:gateway": {"enabled": True, "max_concurrency": 2},
         },
         "provider_pools": {
             "dsh_default": {
@@ -395,7 +395,7 @@ def default_global_config() -> dict[str, Any]:
                         "id": "claude-backup",
                         "agent": "claude",
                         "route_mode": "direct",
-                        "provider": "cc-switch",
+                        "provider": "gateway",
                         "model": "opus",
                         "effort": "max",
                         "enabled": True,
@@ -430,7 +430,7 @@ def default_global_config() -> dict[str, Any]:
                         "id": "claude-fallback",
                         "agent": "claude",
                         "route_mode": "direct",
-                        "provider": "cc-switch",
+                        "provider": "gateway",
                         "model": "opus",
                         "effort": "max",
                         "enabled": True,
@@ -456,7 +456,7 @@ def default_global_config() -> dict[str, Any]:
                         "id": "claude-esc",
                         "agent": "claude",
                         "route_mode": "direct",
-                        "provider": "cc-switch",
+                        "provider": "gateway",
                         "model": "opus",
                         "effort": "max",
                         "enabled": True,
@@ -480,11 +480,22 @@ def default_global_config() -> dict[str, Any]:
     }
 
 
+def normalize_provider_name(agent: str, provider: str) -> str:
+    """Normalize legacy gateway aliases (e.g. cc-switch -> gateway) for gateway-backed agents."""
+    ag = (agent or "").strip().lower()
+    pv = (provider or "").strip()
+    if ag in {"claude", "codex"} and pv.lower() in {"", "cc-switch", "default", "local-gateway"}:
+        return "gateway"
+    if ag == "agy" and not pv:
+        return "native"
+    return pv
+
+
 def _default_provider_for_agent(agent: str) -> str:
     if agent == "agy":
         return "native"
     if agent in {"claude", "codex"}:
-        return "cc-switch"
+        return "gateway"
     return ""
 
 
@@ -518,7 +529,8 @@ def _normalize_target_entry(tgt: dict[str, Any], idx: int) -> dict[str, Any]:
         out["provider_pool"] = pool_name
         out.pop("provider", None)
     else:
-        out["provider"] = str(out.get("provider") or _default_provider_for_agent(agent)).strip()
+        raw_prov = str(out.get("provider") or _default_provider_for_agent(agent)).strip()
+        out["provider"] = normalize_provider_name(agent, raw_prov)
         out.pop("provider_pool", None)
     if "enabled" not in out:
         out["enabled"] = True
