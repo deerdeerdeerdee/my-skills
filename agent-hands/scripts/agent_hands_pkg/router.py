@@ -1,0 +1,241 @@
+"""Deterministic 2x5 capability router with soft-probed graceful degradation."""
+from __future__ import annotations
+
+from typing import Any
+
+from . import CAPABILITIES, MODES
+
+
+def _best_system_browser(config: dict[str, Any], probe: dict[str, Any]) -> str:
+    cfg_b = (config or {}).get("system_browsers") or {}
+    pr_b = (probe or {}).get("system_browsers") or {}
+    for key in ("chrome", "edge", "firefox"):
+        val = str(pr_b.get(key) or cfg_b.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _has_cua(probe: dict[str, Any]) -> bool:
+    tools = (probe or {}).get("cli_tools") or {}
+    if tools.get("cua-driver"):
+        return True
+    hosts = (probe or {}).get("hosts") or {}
+    return any((h or {}).get("mcps", {}).get("cua-driver") for h in hosts.values())
+
+
+def resolve_route(
+    capability: str,
+    *,
+    mode: str = "interactive",
+    config: dict[str, Any] | None = None,
+    probe: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    cap = (capability or "").strip().lower()
+    run_mode = (mode or "interactive").strip().lower()
+    if cap not in CAPABILITIES:
+        raise ValueError(f"Unknown capability {capability!r}. Valid: {list(CAPABILITIES)}")
+    if run_mode not in MODES:
+        raise ValueError(f"Unknown mode {mode!r}. Valid: {list(MODES)}")
+
+    cfg = config or {}
+    pr = probe or {}
+    tools = pr.get("cli_tools") or {}
+    has_ab = bool(tools.get("agent-browser"))
+    has_ego = bool(tools.get("ego-browser"))
+    has_cua = _has_cua(pr)
+    sys_browser = _best_system_browser(cfg, pr)
+    wp = cfg.get("warm_profiles") or {}
+    default_profile = str(wp.get("default_dir") or "").strip()
+    allowed_profiles = [str(x).strip() for x in (wp.get("allowed") or []) if str(x).strip()]
+    max_tabs = int(wp.get("max_tabs_per_gate_window") or 5)
+    im_cfg = cfg.get("account_im") or {}
+    lock_scope = str(im_cfg.get("lock_scope") or "resource:account-im")
+    im_provider = str(im_cfg.get("provider") or "chrome-profile").strip().lower()
+    im_fallback = str(im_cfg.get("fallback_provider") or "chrome-profile").strip().lower()
+    ego_space_id = int(im_cfg.get("ego_space_id") or 1)
+    im_chrome_profile = str(im_cfg.get("chrome_profile_dir") or default_profile).strip()
+
+    if cap == "cap:web-public-batch":
+        if has_ab and sys_browser:
+            return {
+                "capability": cap,
+                "mode": run_mode,
+                "allowed": True,
+                "status": "ready",
+                "provider": "agent-browser",
+                "executable": sys_browser,
+                "profile_dir": "",
+                "lock_scope": "",
+                "allow_foreground": False,
+                "keep_tabs_on_block": False,
+                "fallback_chain": ["web-gateway", "system-chrome-manual"],
+                "notes": "Use stateless `agent-browser --executable-path <system_browser> --session <id>` (avoid Chrome-for-Testing).",
+            }
+        if has_ab:
+            return {
+                "capability": cap,
+                "mode": run_mode,
+                "allowed": True,
+                "status": "degraded",
+                "provider": "agent-browser",
+                "executable": "",
+                "profile_dir": "",
+                "lock_scope": "",
+                "allow_foreground": False,
+                "keep_tabs_on_block": False,
+                "fallback_chain": ["web-gateway"],
+                "notes": "No system browser detected; degraded to agent-browser default binary.",
+            }
+        return {
+            "capability": cap,
+            "mode": run_mode,
+            "allowed": True,
+            "status": "degraded",
+            "provider": "web-gateway",
+            "executable": sys_browser,
+            "profile_dir": "",
+            "lock_scope": "",
+            "allow_foreground": False,
+            "keep_tabs_on_block": False,
+            "fallback_chain": ["system-chrome-manual"],
+            "notes": "agent-browser not installed; fall back to web-gateway L0 or install via `npm install -g agent-browser`.",
+        }
+
+    if cap == "cap:web-trusted-warm":
+        if run_mode == "headless":
+            pub = resolve_route("cap:web-public-batch", mode="headless", config=cfg, probe=pr)
+            pub.update(
+                {
+                    "capability": cap,
+                    "mode": "headless",
+                    "allow_foreground": False,
+                    "keep_tabs_on_block": False,
+                    "on_captcha_policy": "reroute_email_or_queue_ondemand",
+                    "fallback_chain": ["cap:human-gate-ondemand"],
+                    "notes": "Headless runs must never pop visible warm Chrome windows; try stateless system Chrome first, then reroute to email or queue on-demand.",
+                }
+            )
+            return pub
+        return {
+            "capability": cap,
+            "mode": "interactive",
+            "allowed": True,
+            "status": "ready" if (sys_browser and default_profile) else "degraded",
+            "provider": "warm-chrome+cua-driver" if has_cua else "warm-chrome-manual",
+            "executable": sys_browser,
+            "profile_dir": default_profile or (allowed_profiles[0] if allowed_profiles else ""),
+            "lock_scope": "",
+            "allow_foreground": True,
+            "keep_tabs_on_block": True,
+            "detached": True,
+            "fallback_chain": ["cap:human-gate-ondemand"],
+            "notes": "Launch via `agent-hands open-warm --profile <allowed> --urls ...`; attach cua-driver strictly by exact (pid, window_id).",
+        }
+
+    if cap == "cap:web-account-im":
+        chosen = im_provider
+        degraded = False
+        if chosen == "ego-lite" and not has_ego:
+            chosen = im_fallback or "chrome-profile"
+            degraded = True
+        if chosen == "ego-lite":
+            return {
+                "capability": cap,
+                "mode": run_mode,
+                "allowed": True,
+                "status": "ready",
+                "provider": "ego-lite",
+                "executable": tools.get("ego-browser", ""),
+                "ego_space_id": ego_space_id,
+                "profile_dir": "",
+                "lock_scope": lock_scope,
+                "allow_foreground": False,
+                "allow_public_webforms": False,
+                "keep_tabs_on_block": False if run_mode == "headless" else True,
+                "fallback_chain": ["chrome-profile"],
+                "notes": "Reserved strictly for logged-in accounts and persistent IM. Never mix public webforms or sweep CAPTCHAs here.",
+            }
+        return {
+            "capability": cap,
+            "mode": run_mode,
+            "allowed": True,
+            "status": "degraded" if degraded else "ready",
+            "provider": "chrome-profile",
+            "executable": sys_browser,
+            "profile_dir": im_chrome_profile,
+            "lock_scope": lock_scope,
+            "allow_foreground": run_mode == "interactive",
+            "allow_public_webforms": False,
+            "keep_tabs_on_block": False if run_mode == "headless" else True,
+            "fallback_chain": [],
+            "notes": (
+                "ego-browser not installed; degraded automatically to chrome-profile."
+                if degraded
+                else "Using dedicated Chrome profile for persistent accounts and IM."
+            ),
+        }
+
+    if cap == "cap:desktop-active-assist":
+        if run_mode == "headless":
+            return {
+                "capability": cap,
+                "mode": "headless",
+                "allowed": False,
+                "status": "denied",
+                "provider": "none",
+                "executable": "",
+                "profile_dir": "",
+                "lock_scope": "",
+                "allow_foreground": False,
+                "keep_tabs_on_block": False,
+                "fallback_chain": [],
+                "notes": "Foreground desktop/active-window automation is strictly forbidden in unattended headless runs.",
+            }
+        return {
+            "capability": cap,
+            "mode": "interactive",
+            "allowed": True,
+            "status": "ready" if has_cua else "degraded",
+            "provider": "cua-driver" if has_cua else "manual-user",
+            "executable": "",
+            "profile_dir": "",
+            "lock_scope": "",
+            "allow_foreground": True,
+            "keep_tabs_on_block": False,
+            "fallback_chain": ["manual-user"],
+            "notes": "Require exact (pid, window_id) via list_windows before binding any user window; never guess profiles.",
+        }
+
+    # cap:human-gate-ondemand
+    if run_mode == "headless":
+        return {
+            "capability": cap,
+            "mode": "headless",
+            "allowed": True,
+            "status": "ready",
+            "provider": "queue-only",
+            "executable": "",
+            "profile_dir": "",
+            "lock_scope": "",
+            "allow_foreground": False,
+            "keep_tabs_on_block": False,
+            "fallback_chain": [],
+            "notes": "Record clean actionable item only; NEVER leave overnight zombie verification tabs in a shared workspace.",
+        }
+    return {
+        "capability": cap,
+        "mode": "interactive",
+        "allowed": True,
+        "status": "ready" if (sys_browser and default_profile) else "degraded",
+        "provider": "warm-chrome-detached",
+        "executable": sys_browser,
+        "profile_dir": default_profile or (allowed_profiles[0] if allowed_profiles else ""),
+        "max_tabs_per_gate_window": max_tabs,
+        "detached": True,
+        "lock_scope": "",
+        "allow_foreground": True,
+        "keep_tabs_on_block": True,
+        "fallback_chain": [],
+        "notes": "Open on-demand detached warm Chrome window (<= max_tabs), prefill up to gate, never auto-close on idle.",
+    }

@@ -1,0 +1,3 @@
+interface:
+  display_name: "Agent Hands"
+  short_description: "Cross-agent browser & desktop capability router with Chrome profile allowlists"
