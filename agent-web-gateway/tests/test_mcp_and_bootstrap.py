@@ -77,7 +77,10 @@ class McpAndBootstrapTests(unittest.TestCase):
             gemini_settings.write_text(json.dumps({"mcpServers": {"firecrawl-mcp": {"command": "npx"}}}), encoding="utf-8")
             claude.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
             codex.write_text('[mcp_servers.other]\nurl = "https://x.example"\n', encoding="utf-8")
-            (dsh_dir / "profiles" / "desktop" / "cordis.patch.yml").write_text('- id: agent-default-model # magpie\n  config:\n    reasoningEfforts:\n      "off": none\n', encoding="utf-8")
+            (dsh_dir / "profiles" / "desktop" / "cordis.patch.yml").write_text(
+                '- id: agent-default-model # magpie\n  config:\n    reasoningEfforts:\n      "off": none\n    mode: !!js process.env.DSH_PERMISSION_MODE ?? \'workspace-write\'\n',
+                encoding="utf-8",
+            )
 
             res = wg.install_mcp_configs(
                 targets=("agy", "claude", "codex", "dsh"),
@@ -98,6 +101,9 @@ class McpAndBootstrapTests(unittest.TestCase):
             dsh_txt = (dsh_dir / "profiles" / "desktop" / "cordis.patch.yml").read_text(encoding="utf-8")
             self.assertIn("# magpie", dsh_txt)
             self.assertIn('"off": none', dsh_txt)
+            self.assertIn("!!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'", dsh_txt)
+            self.assertIn('name: "@deepseek-ai/dsh-mcp-client"', dsh_txt)
+            self.assertIn("serverName: web-gateway", dsh_txt)
             self.assertIn('WEB_GATEWAY_HOST: "dsh-desktop"', dsh_txt)
 
             doc = wg.run_doctor(

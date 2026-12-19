@@ -21,6 +21,14 @@ from .config import (
 from .gateway import ContactGateway
 
 
+class _DshPatchLoader(yaml.SafeLoader):
+    """SafeLoader that tolerates DSH's !!js expressions during patch validation."""
+
+
+_DshPatchLoader.add_multi_constructor("!", lambda loader, suffix, node: str(node.value))
+_DshPatchLoader.add_constructor("tag:yaml.org,2002:js", lambda loader, node: str(node.value))
+
+
 def _format_env_line(key: str, value: str) -> str:
     clean = value.replace("\r", "").replace("\n", "").strip()
     if any(ch in clean for ch in (" ", "#", "\t")):
@@ -151,9 +159,10 @@ def _format_dsh_mcp_item(cmd: str, mcp_args: list[str], *, indent: str = "    ",
     sub2 = indent + "    "
     lines = [
         f"{indent}- id: contact-gateway",
-        f"{sub}type: '@deepseek-ai/dsh-mcp-client'",
+        f"{sub}name: '@deepseek-ai/dsh-mcp-client'",
         f"{sub}config:",
         f"{sub2}transport: stdio",
+        f"{sub2}serverName: contact-gateway",
         f"{sub2}command: '{cmd_posix}'",
         f"{sub2}args:",
     ]
@@ -163,9 +172,34 @@ def _format_dsh_mcp_item(cmd: str, mcp_args: list[str], *, indent: str = "    ",
         [
             f"{sub2}env:",
             f"{sub2}  CONTACT_GATEWAY_HOST: '{host_tag}'",
+            f"{sub2}failOnStartupError: false",
         ]
     )
     return lines
+
+
+def _dsh_contact_entry_configured(raw: str) -> bool:
+    """Return True only when the DSH contact-gateway item has the fields DSH requires to load it."""
+    lines = raw.splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"^([ \t]*)-\s+id:\s*['\"]?contact-gateway['\"]?\s*(?:#.*)?$", line)
+        if not m:
+            continue
+        indent_len = len(m.group(1))
+        block = [line]
+        for ln in lines[i + 1:]:
+            if not ln.strip():
+                continue
+            stripped = ln.lstrip(" \t")
+            if len(ln) - len(stripped) <= indent_len:
+                break
+            block.append(ln)
+        item = "\n".join(block)
+        if re.search(r"(?m)^[ \t]*name:\s*['\"]?@deepseek-ai/dsh-mcp-client['\"]?\s*(?:#.*)?$", item) and re.search(
+            r"(?m)^[ \t]*serverName:\s*['\"]?contact-gateway['\"]?\s*(?:#.*)?$", item
+        ):
+            return True
+    return False
 
 
 def _upsert_dsh_cordis_patch(raw_yaml: str, cmd: str, mcp_args: list[str], *, host_tag: str = "dsh") -> str:
@@ -173,7 +207,7 @@ def _upsert_dsh_cordis_patch(raw_yaml: str, cmd: str, mcp_args: list[str], *, ho
     if not text:
         new_lines = ["- insert:"] + _format_dsh_mcp_item(cmd, mcp_args, indent="    ", host_tag=host_tag)
         res = "\n".join(new_lines) + "\n"
-        yaml.safe_load(res)
+        yaml.load(res, Loader=_DshPatchLoader)
         return res
 
     lines = raw_yaml.splitlines()
@@ -181,7 +215,7 @@ def _upsert_dsh_cordis_patch(raw_yaml: str, cmd: str, mcp_args: list[str], *, ho
     i = 0
     replaced = False
     while i < len(lines):
-        m = re.match(r"^([ \t]+)-\s+id:\s*['\"]?contact-gateway['\"]?\s*$", lines[i])
+        m = re.match(r"^([ \t]*)-\s+id:\s*['\"]?contact-gateway['\"]?\s*$", lines[i])
         if m:
             item_indent = m.group(1)
             indent_len = len(item_indent)
@@ -236,7 +270,7 @@ def _upsert_dsh_cordis_patch(raw_yaml: str, cmd: str, mcp_args: list[str], *, ho
             out.extend(_format_dsh_mcp_item(cmd, mcp_args, indent="    ", host_tag=host_tag))
 
     result = "\n".join(out).rstrip() + "\n"
-    parsed = yaml.safe_load(result)
+    parsed = yaml.load(result, Loader=_DshPatchLoader)
     if not isinstance(parsed, list):
         raise ValueError("Expected YAML list root in DSH cordis.patch.yml")
     return result
@@ -359,7 +393,10 @@ def run_doctor(
         dsh_st = {}
         for prof in ("desktop", "web", "headless"):
             p = dsh_profiles / prof / "cordis.patch.yml"
-            dsh_st[prof] = {"exists": p.is_file(), "configured": p.is_file() and ("contact-gateway" in p.read_text(encoding="utf-8", errors="replace"))}
+            dsh_st[prof] = {
+                "exists": p.is_file(),
+                "configured": p.is_file() and _dsh_contact_entry_configured(p.read_text(encoding="utf-8", errors="replace")),
+            }
         mcp_status["dsh"] = dsh_st
 
     return {

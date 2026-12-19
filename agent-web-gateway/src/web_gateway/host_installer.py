@@ -26,6 +26,14 @@ from .searxng_ops import query_wsl_keepalive_status, sync_searxng_config
 from .transport import resolve_transport, tcp_probe
 
 
+class _DshPatchLoader(yaml.SafeLoader):
+    """SafeLoader that tolerates DSH's !!js expressions during patch validation."""
+
+
+_DshPatchLoader.add_multi_constructor("!", lambda loader, suffix, node: str(node.value))
+_DshPatchLoader.add_constructor("tag:yaml.org,2002:js", lambda loader, node: str(node.value))
+
+
 def _format_env_line(key: str, value: str) -> str:
     clean = value.replace("\r", "").replace("\n", "").strip()
     if any(ch in clean for ch in (" ", "#", "\t")):
@@ -271,7 +279,7 @@ def _upsert_dsh_cordis_patch(raw_text: str, cmd: str, mcp_args: list[str], *, ho
             out.extend(_format_dsh_mcp_item(cmd, mcp_args, indent="    ", host_tag=host_tag))
 
     result = "\n".join(out).rstrip() + "\n"
-    parsed = yaml.safe_load(result)
+    parsed = yaml.load(result, Loader=_DshPatchLoader)
     if not isinstance(parsed, list):
         raise ValueError("Expected YAML list root in DSH cordis.patch.yml")
     return result
@@ -428,6 +436,30 @@ def _detect_redundant_mcps(home: Path) -> list[dict[str, str]]:
     return redundant
 
 
+def _dsh_web_entry_configured(raw: str) -> bool:
+    """Return True only when the DSH web-gateway item has the fields DSH requires to load it."""
+    lines = raw.splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"^([ \t]*)-\s+id:\s*['\"]?mcp-web-gateway['\"]?\s*(?:#.*)?$", line)
+        if not m:
+            continue
+        indent_len = len(m.group(1))
+        block = [line]
+        for ln in lines[i + 1:]:
+            if not ln.strip():
+                continue
+            stripped = ln.lstrip(" \t")
+            if len(ln) - len(stripped) <= indent_len:
+                break
+            block.append(ln)
+        item = "\n".join(block)
+        if re.search(r"(?m)^[ \t]*name:\s*['\"]?@deepseek-ai/dsh-mcp-client['\"]?\s*(?:#.*)?$", item) and re.search(
+            r"(?m)^[ \t]*serverName:\s*['\"]?web-gateway['\"]?\s*(?:#.*)?$", item
+        ):
+            return True
+    return False
+
+
 def _inspect_mcp_targets(
     *,
     agy_config: str | Path | None = None,
@@ -475,7 +507,7 @@ def _inspect_mcp_targets(
             continue
         try:
             raw = p.read_text(encoding="utf-8")
-            configured = bool(re.search(r"(?m)^[ \t]*- id:\s*mcp-web-gateway\b", raw))
+            configured = _dsh_web_entry_configured(raw)
             dsh_info[prof] = {"exists": True, "configured": configured, "path": str(p)}
         except Exception as exc:
             dsh_info[prof] = {"exists": True, "configured": False, "path": str(p), "error": str(exc)}

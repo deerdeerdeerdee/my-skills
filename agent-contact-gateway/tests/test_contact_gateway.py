@@ -12,7 +12,11 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from contact_gateway.gateway import ContactGateway, normalize_domain, score_title_relevance  # noqa: E402
-from contact_gateway.host_installer import init_gateway_home, install_mcp_configs  # noqa: E402
+from contact_gateway.host_installer import (  # noqa: E402
+    _dsh_contact_entry_configured,
+    init_gateway_home,
+    install_mcp_configs,
+)
 from contact_gateway.mcp_server import MCP_TOOLS, handle_tool_call  # noqa: E402
 
 
@@ -162,7 +166,19 @@ class TestContactGateway(unittest.TestCase):
         codex_cfg = self.tmp_dir / "config.toml"
         dsh_dir = self.tmp_dir / ".dsh"
         (dsh_dir / "profiles" / "desktop").mkdir(parents=True)
-        (dsh_dir / "profiles" / "desktop" / "cordis.patch.yml").write_text("- insert:\n    - id: existing\n      type: '@deepseek-ai/dsh-mcp-client'\n", encoding="utf-8")
+        (dsh_dir / "profiles" / "desktop" / "cordis.patch.yml").write_text(
+            "- id: sample-defaults\n"
+            "  config:\n"
+            "    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'\n"
+            "- insert:\n"
+            "    - id: existing\n"
+            "      name: '@deepseek-ai/dsh-mcp-client'\n"
+            "      config:\n"
+            "        transport: stdio\n"
+            "        serverName: existing\n"
+            "        command: 'existing.exe'\n",
+            encoding="utf-8",
+        )
 
         inst = install_mcp_configs(
             state_dir=new_state,
@@ -178,7 +194,15 @@ class TestContactGateway(unittest.TestCase):
         self.assertIn("contact-gateway", json.loads(agy_cfg.read_text(encoding="utf-8"))["mcpServers"])
         self.assertIn("contact-gateway", json.loads(claude_cfg.read_text(encoding="utf-8"))["mcpServers"])
         self.assertIn("[mcp_servers.contact-gateway]", codex_cfg.read_text(encoding="utf-8"))
-        self.assertIn("id: contact-gateway", (dsh_dir / "profiles" / "desktop" / "cordis.patch.yml").read_text(encoding="utf-8"))
+        dsh_text = (dsh_dir / "profiles" / "desktop" / "cordis.patch.yml").read_text(encoding="utf-8")
+        self.assertIn("id: contact-gateway", dsh_text)
+        self.assertIn("serverName: contact-gateway", dsh_text)
+        self.assertIn("serverName: existing", dsh_text)
+        self.assertIn("!!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'", dsh_text)
+        self.assertTrue(_dsh_contact_entry_configured(dsh_text))
+        self.assertFalse(_dsh_contact_entry_configured(
+            "- insert:\n    - id: contact-gateway\n      type: '@deepseek-ai/dsh-mcp-client'\n      config:\n        transport: stdio\n"
+        ))
         self.assertEqual(len(MCP_TOOLS), 4)
 
         gw = ContactGateway(state_dir=new_state, include_home=False, http_fn=lambda *a: (200, {}))
