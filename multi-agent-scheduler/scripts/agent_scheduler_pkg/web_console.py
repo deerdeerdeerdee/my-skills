@@ -81,17 +81,25 @@ TOKEN_GATE_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Agent Scheduler · 访问口令验证</title>
 <style>
-  body { margin:0; font-family:"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; background:#f7f6f2; color:#18181b; display:grid; place-items:center; min-height:100vh; }
-  .gate { background:#fff; border:1px solid #e5e3dc; border-radius:12px; padding:28px; width:min(420px,92vw); box-shadow:0 2px 12px rgba(24,24,27,.06); }
-  h1 { margin:0 0 8px; font-size:18px; font-weight:600; }
-  p { margin:0 0 18px; font-size:13px; color:#57534e; line-height:1.5; }
-  input { width:100%; box-sizing:border-box; padding:10px 12px; border:1px solid #d6d3cb; border-radius:8px; font-family:monospace; font-size:13px; margin-bottom:12px; }
-  button { width:100%; padding:10px 14px; border:0; border-radius:8px; background:#0f766e; color:#fff; font-weight:600; cursor:pointer; }
-  button:hover { background:#115e59; }
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif; background:#f6f7f9; color:#0f172a; display:grid; place-items:center; min-height:100vh; padding:16px; }
+  .gate { background:#ffffff; border:1px solid #e2e5ec; border-radius:12px; padding:28px; width:min(420px,100%); box-shadow:0 4px 20px rgba(15,23,42,.06); }
+  .mark { width:32px; height:32px; border-radius:8px; background:#0f172a; color:#fff; display:grid; place-items:center; font:700 12px/1 "Cascadia Code","JetBrains Mono",Consolas,monospace; margin-bottom:14px; }
+  h1 { margin:0 0 6px; font-size:17px; font-weight:650; letter-spacing:-0.015em; }
+  p { margin:0 0 18px; font-size:13px; color:#64748b; line-height:1.55; }
+  code { font-family:"Cascadia Code","JetBrains Mono",Consolas,monospace; font-size:12px; background:#f1f3f6; padding:1px 5px; border-radius:4px; color:#334155; }
+  input { width:100%; padding:10px 12px; border:1px solid #cbd2de; border-radius:8px; font-family:"Cascadia Code","JetBrains Mono",Consolas,monospace; font-size:13px; margin-bottom:12px; background:#f8fafc; color:#0f172a; transition:border-color 140ms ease-out, box-shadow 140ms ease-out; }
+  input:focus-visible { outline:2px solid #2563eb; outline-offset:1px; border-color:#2563eb; background:#fff; }
+  button { width:100%; padding:10px 14px; border:0; border-radius:8px; background:#2563eb; color:#fff; font-weight:600; font-size:13px; cursor:pointer; transition:background 140ms ease-out, scale 120ms ease-out; }
+  button:hover { background:#1d4ed8; }
+  button:active { scale:0.985; }
+  button:focus-visible { outline:2px solid #2563eb; outline-offset:2px; }
 </style>
 </head>
 <body>
   <form class="gate" method="get" action="/">
+    <div class="mark">AS</div>
     <h1>需要本地控制台访问令牌</h1>
     <p>为保护本机多 Agent 配置安全，请粘贴终端启动时显示的一次性 <code>token</code>。</p>
     <input type="password" name="token" placeholder="粘贴 session token..." autocomplete="off" required>

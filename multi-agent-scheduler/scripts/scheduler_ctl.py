@@ -71,6 +71,8 @@ DEFAULT_RUNNER_PROFILES: dict[str, dict[str, Any]] = {
         "model": "",
         "reasoning_effort": "high",
         "approve_for_me": True,
+        "bypass_sandbox": True,
+        "disable_node_repl": True,
     },
     "claude": {
         "model": "",
@@ -1430,8 +1432,11 @@ def _discover_claude_gateway_catalog(home: Path) -> tuple[list[dict[str, Any]], 
                 effs.append("max")
             cap_entries.append((mid, effs))
 
-    # Prioritize logical routing groups (group/* and auto/*) ahead of any raw provider models
+    # Prioritize logical routing groups (group/* and auto/*) ahead of any raw provider models.
+    # Filter Magpie's internal synthetic alias entries (mythos-magpie-<digits>) from the picker.
     for mid, effs in sorted(cap_entries, key=lambda kv: (0 if kv[0].startswith(("group/", "auto/")) else 1)):
+        if re.match(r"^mythos-magpie-\d+$", mid, re.IGNORECASE):
+            continue
         _add(mid, mid, effs)
 
     for target in slot_map.values():
@@ -2279,14 +2284,20 @@ def build_runner_invocation(
         cmd.extend(["--json", "--permission-mode", "workspace-write", "--approval-policy", "never", "-"])
         return cmd, prompt, f"dsh --profile {dsh_profile}"
     if runner == "codex":
+        bypass_sandbox = bool(prof.get("bypass_sandbox", True))
+        disable_node_repl = bool(prof.get("disable_node_repl", True))
         approve_for_me = bool(prof.get("approve_for_me", True))
         model = str(prof.get("model") or "").strip()
         effort = str(prof.get("reasoning_effort") or prof.get("effort") or "high").strip()
         cmd = [binary, "exec", "--json"]
-        if approve_for_me:
+        if bypass_sandbox:
+            cmd.append("--dangerously-bypass-approvals-and-sandbox")
+        elif approve_for_me:
             cmd.append("--approve-for-me")
         else:
             cmd.extend(["-s", "workspace-write"])
+        if disable_node_repl:
+            cmd.extend(["-c", "mcp_servers.node_repl.enabled=false"])
         if model:
             cmd.extend(["-m", model])
         if effort:

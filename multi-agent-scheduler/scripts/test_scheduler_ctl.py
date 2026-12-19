@@ -244,8 +244,27 @@ class TestMultiAgentScheduler(unittest.TestCase):
             self.assertIn("gpt-custom", codex_cmd)
             self.assertIn('model_reasoning_effort="high"', codex_cmd)
             self.assertNotIn("-s", codex_cmd)
-            self.assertIn("--approve-for-me", codex_cmd)
+            self.assertIn("--dangerously-bypass-approvals-and-sandbox", codex_cmd)
+            self.assertNotIn("--approve-for-me", codex_cmd)
+            self.assertIn("mcp_servers.node_repl.enabled=false", codex_cmd)
             self.assertEqual(codex_stdin, "run check")
+
+            codex_cmd_afm, _, _ = ctl.build_runner_invocation(
+                "codex",
+                "codex",
+                "run check",
+                repo,
+                profile_cfg={
+                    "model": "gpt-custom",
+                    "reasoning_effort": "medium",
+                    "bypass_sandbox": False,
+                    "disable_node_repl": False,
+                    "approve_for_me": True,
+                },
+            )
+            self.assertIn("--approve-for-me", codex_cmd_afm)
+            self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", codex_cmd_afm)
+            self.assertNotIn("mcp_servers.node_repl.enabled=false", codex_cmd_afm)
 
             claude_cmd, _, _ = ctl.build_runner_invocation(
                 "claude",
@@ -2625,7 +2644,8 @@ class TestV23LifecycleAndOneshot(unittest.TestCase):
                             "CLAUDE_CODE_MODEL_CAPABILITIES": (
                                 "group/claude-opus-5.5=effort,xhigh_effort,max_effort;"
                                 "group/gpt-6.2-sol=effort,xhigh_effort,max_effort;"
-                                "auto/deepseek-v4.1-flash=effort,max_effort"
+                                "auto/deepseek-v4.1-flash=effort,max_effort;"
+                                "mythos-magpie-1505138152=effort,max_effort"
                             ),
                         },
                     }
@@ -2679,6 +2699,7 @@ class TestV23LifecycleAndOneshot(unittest.TestCase):
             self.assertIn("sonnet", claude_ids)
             self.assertIn("group/gpt-6.2-sol", claude_ids)
             self.assertIn("auto/deepseek-v4.1-flash", claude_ids)
+            self.assertNotIn("mythos-magpie-1505138152", claude_ids)
 
             codex_models = {m["id"]: m for m in cat["codex"]["gateway"]["models"]}
             self.assertIn("group/gpt-6.3-astra", codex_models)
@@ -2693,6 +2714,18 @@ class TestV23LifecycleAndOneshot(unittest.TestCase):
             v_old = ctl.validate_endpoint_against_catalog(cat, "claude", "cc-switch", "sonnet", "medium")
             self.assertTrue(v_old["ok"], v_old)
             self.assertEqual(config_store.normalize_provider_name("codex", "cc-switch"), "gateway")
+
+    def test_console_ui_modern_overlay_and_scroll_contracts(self) -> None:
+        html = web_console._read_console_template()
+        self.assertIn('popover="auto"', html)
+        self.assertIn("position-area:", html)
+        self.assertIn("position-try-fallbacks:", html)
+        self.assertIn("<dialog", html)
+        self.assertIn('closedby="any"', html)
+        self.assertIn("showModal()", html)
+        self.assertIn("getBoundingClientRect()", html)
+        self.assertIn("addEventListener('scroll'", html)
+        self.assertIn("addEventListener('resize'", html)
 
 
 if __name__ == "__main__":
