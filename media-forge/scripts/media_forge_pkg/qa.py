@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -55,6 +56,33 @@ def ffprobe_info(video_path: Path) -> dict[str, Any]:
     }
 
 
+def detect_cjk_residue(image_path: Path) -> dict[str, Any]:
+    """Optional zero-LLM CJK watermark residue check via rapidocr_onnxruntime or tesseract if installed."""
+    try:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+        engine = RapidOCR()
+        result, _ = engine(str(image_path))
+        texts = [str(item[1]) for item in (result or []) if len(item) >= 2]
+        cjk_hits = [t for t in texts if re.search(r"[\u4e00-\u9fff]", t)]
+        return {"engine": "rapidocr", "checked": True, "cjk_hits": cjk_hits}
+    except Exception:
+        pass
+
+    tess = shutil.which("tesseract")
+    if tess:
+        res = subprocess.run(
+            [tess, str(image_path), "stdout", "-l", "chi_sim+eng"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            stdin=subprocess.DEVNULL, creationflags=_windows_creationflags(),
+        )
+        if res.returncode == 0:
+            cjk_hits = re.findall(r"[\u4e00-\u9fff]+", res.stdout or "")
+            return {"engine": "tesseract", "checked": True, "cjk_hits": cjk_hits[:20]}
+
+    return {"engine": None, "checked": False, "cjk_hits": [], "note": "skipped_no_local_ocr_engine"}
+
+
 def qa_image_l1(
     image_path: Path,
     *,
@@ -63,6 +91,7 @@ def qa_image_l1(
     white_bg: bool = False,
     expected_aspect: float | None = None,
     aspect_tol: float = 0.05,
+    check_no_cjk: bool = False,
 ) -> dict[str, Any]:
     """Layer-1 0-token deterministic quality gate for generated or reprocessed images."""
     if not image_path.exists():
@@ -107,6 +136,12 @@ def qa_image_l1(
             metrics["corner_rgb_means"] = corner_means
             if min(corner_means) < 238.0:
                 issues.append(f"non_white_corners:{corner_means}")
+
+    if check_no_cjk:
+        ocr = detect_cjk_residue(image_path)
+        metrics["cjk_ocr"] = ocr
+        if ocr.get("checked") and ocr.get("cjk_hits"):
+            issues.append(f"cjk_watermark_residue:{ocr['cjk_hits'][:5]}")
 
     return {"passed": len(issues) == 0, "issues": issues, "metrics": metrics, "path": str(image_path)}
 

@@ -13,10 +13,13 @@ from typing import Any
 
 from media_forge_pkg import __version__
 from media_forge_pkg.adapters import execute_image_waterfall, execute_video_waterfall, pull_video_result
+from media_forge_pkg.cards import CARD_SIZES, find_headless_browser, render_card
+from media_forge_pkg.composer import VIDEO_RATIOS, compose_video
 from media_forge_pkg.config import CooldownStore, detect_magpie_bin, init_home_config, load_config
 from media_forge_pkg.manifest import GuardrailError, WorkspaceManifest, new_job_id
 from media_forge_pkg.post_ops import PRESETS, clean_white_bg, extract_last_frame, pack_image
 from media_forge_pkg.qa import make_diff_sheet, qa_image_l1, qa_video, scan_raw_media
+from media_forge_pkg.tts import VOICE_PRESETS, synthesize_tts
 
 
 def _emit(payload: dict[str, Any]) -> None:
@@ -52,9 +55,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "magpie": detect_magpie_bin(),
                 "ffmpeg": shutil.which("ffmpeg"),
                 "ffprobe": shutil.which("ffprobe"),
+                "headless_browser": find_headless_browser(),
+                "tesseract": shutil.which("tesseract"),
             },
             "optional_packages": {
+                "edge_tts": importlib.util.find_spec("edge_tts") is not None,
                 "rembg": importlib.util.find_spec("rembg") is not None,
+                "rapidocr_onnxruntime": importlib.util.find_spec("rapidocr_onnxruntime") is not None,
             },
             "slots": cfg.raw.get("slots") or {},
             "providers": providers_summary,
@@ -243,7 +250,7 @@ def cmd_vid_pull(args: argparse.Namespace) -> int:
 
 def cmd_qa_img(args: argparse.Namespace) -> int:
     cand = Path(args.candidate).resolve()
-    l1 = qa_image_l1(cand, min_dim=args.min_dim, max_mb=args.max_mb, white_bg=args.white_bg)
+    l1 = qa_image_l1(cand, min_dim=args.min_dim, max_mb=args.max_mb, white_bg=args.white_bg, check_no_cjk=args.check_no_cjk)
     diff = None
     if args.ref:
         out_diff = Path(args.diff_out).resolve() if args.diff_out else cand.with_name(f"qa_{cand.stem}.png")
@@ -300,6 +307,65 @@ def cmd_cooldown_clear(args: argparse.Namespace) -> int:
     cfg = load_config(home_dir=Path(args.home_dir) if args.home_dir else None)
     CooldownStore(cfg.home_dir).clear(args.provider)
     _emit({"cleared": args.provider or "all"})
+    return 0
+
+
+def cmd_tts(args: argparse.Namespace) -> int:
+    text = Path(args.text_file).read_text(encoding="utf-8").strip() if args.text_file else args.text
+    if not text:
+        raise ValueError("Provide --text or --text-file.")
+    out_audio = Path(args.out).resolve()
+    out_srt = Path(args.srt).resolve() if args.srt else None
+    res = synthesize_tts(text=text, out_audio=out_audio, voice=args.voice, rate=args.rate, out_srt=out_srt, dry_run=args.dry_run)
+    _emit(res)
+    return 0
+
+
+def cmd_card(args: argparse.Namespace) -> int:
+    specs: list[tuple[str, str]] = []
+    for raw in args.spec or []:
+        if "=" in raw:
+            k, v = raw.split("=", 1)
+            specs.append((k.strip(), v.strip()))
+        elif ":" in raw:
+            k, v = raw.split(":", 1)
+            specs.append((k.strip(), v.strip()))
+        else:
+            specs.append((raw.strip(), ""))
+    res = render_card(
+        out_path=Path(args.out).resolve(),
+        template=args.template,
+        ratio=args.ratio,
+        title=args.title,
+        subtitle=args.subtitle or "",
+        brand=args.brand or "",
+        footer=args.footer or "",
+        specs=specs,
+        image_path=Path(args.image).resolve() if args.image else None,
+        theme=args.theme,
+    )
+    _emit(res)
+    return 0
+
+
+def cmd_compose(args: argparse.Namespace) -> int:
+    inputs = [Path(p).resolve() for p in args.inputs]
+    out = Path(args.out).resolve()
+    qa_sheet = Path(args.qa_sheet).resolve() if args.qa_sheet else out.with_name(f"qa_{out.stem}.png")
+    res = compose_video(
+        inputs=inputs,
+        out_path=out,
+        ratio=args.ratio,
+        fps=args.fps,
+        image_duration=args.image_duration,
+        audio_path=Path(args.audio).resolve() if args.audio else None,
+        bgm_path=Path(args.bgm).resolve() if args.bgm else None,
+        bgm_volume=args.bgm_volume,
+        srt_path=Path(args.srt).resolve() if args.srt else None,
+        qa_sheet_path=qa_sheet,
+        dry_run=args.dry_run,
+    )
+    _emit(res)
     return 0
 
 
@@ -380,6 +446,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_qi.add_argument("--min-dim", type=int, default=512)
     p_qi.add_argument("--max-mb", type=float, default=None)
     p_qi.add_argument("--white-bg", action="store_true")
+    p_qi.add_argument("--check-no-cjk", action="store_true")
     p_qi.set_defaults(func=cmd_qa_img)
 
     p_qv = sub.add_parser("qa-vid", help="Run L1 ffprobe QA + L2 6-frame contact sheet")
@@ -418,6 +485,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_cc = sub.add_parser("cooldown-clear", help="Clear provider cooldowns")
     p_cc.add_argument("--provider", default=None)
     p_cc.set_defaults(func=cmd_cooldown_clear)
+
+    p_tts = sub.add_parser("tts", help="Synthesize free neural voiceover (.mp3 + optional .srt) via edge-tts")
+    p_tts.add_argument("--text", default="")
+    p_tts.add_argument("--text-file", default=None)
+    p_tts.add_argument("--voice", default="en-us-male", help=f"Voice preset ({', '.join(sorted(VOICE_PRESETS))}) or full Edge voice ID")
+    p_tts.add_argument("--rate", default="+0%")
+    p_tts.add_argument("--out", required=True)
+    p_tts.add_argument("--srt", default=None)
+    p_tts.add_argument("--dry-run", action="store_true")
+    p_tts.set_defaults(func=cmd_tts)
+
+    p_card = sub.add_parser("card", help="Render zero-garble HTML/CSS spec card, feature card, or brand endcard")
+    p_card.add_argument("--template", default="spec-card", choices=["spec-card", "brand-endcard", "feature-card"])
+    p_card.add_argument("--ratio", default="16:9", choices=sorted(CARD_SIZES))
+    p_card.add_argument("--theme", default="light", choices=["light", "dark"])
+    p_card.add_argument("--brand", default="")
+    p_card.add_argument("--title", required=True)
+    p_card.add_argument("--subtitle", default="")
+    p_card.add_argument("--spec", action="append", default=[], help="Key=Value spec row (repeatable)")
+    p_card.add_argument("--footer", default="")
+    p_card.add_argument("--image", default=None)
+    p_card.add_argument("--out", required=True)
+    p_card.set_defaults(func=cmd_card)
+
+    p_cmp = sub.add_parser("compose", help="Compose clips/images + voiceover + ducked BGM + SRT captions into final MP4")
+    p_cmp.add_argument("--inputs", nargs="+", required=True, help="Ordered list of .mp4 clips and/or images/cards")
+    p_cmp.add_argument("--ratio", default="16:9", choices=sorted(VIDEO_RATIOS))
+    p_cmp.add_argument("--fps", type=int, default=24)
+    p_cmp.add_argument("--image-duration", type=float, default=3.5)
+    p_cmp.add_argument("--audio", default=None, help="Voiceover .mp3/.wav")
+    p_cmp.add_argument("--bgm", default=None, help="Optional background music track (auto-ducked)")
+    p_cmp.add_argument("--bgm-volume", type=float, default=0.14)
+    p_cmp.add_argument("--srt", default=None, help="Optional .srt subtitle file to burn in")
+    p_cmp.add_argument("--qa-sheet", default=None)
+    p_cmp.add_argument("--out", required=True)
+    p_cmp.add_argument("--dry-run", action="store_true")
+    p_cmp.set_defaults(func=cmd_compose)
 
     return p
 

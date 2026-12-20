@@ -4,12 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "media-forge"
-version = "0.1.0"
-description = "Portable cross-agent AI image & video production CLI with multi-tier quota waterfall (host subscriptions, Magpie free/paid pools, specialist video relays), two-layer QA, and pluggable domain packs."
+version = "0.2.0"
+description = "Portable cross-agent AI image & video production CLI with multi-tier quota waterfall (host subscriptions, Magpie free/paid pools, specialist video relays), two-layer QA, free neural TTS, HTML spec-card rendering, FFmpeg composition, and pluggable domain packs."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = [
+  "edge-tts>=7.0.0",
   "httpx>=0.28.0",
   "pillow>=11.0.0",
   "pyyaml>=6.0.2",

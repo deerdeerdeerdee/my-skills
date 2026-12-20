@@ -8,9 +8,9 @@
 
 ### `6+3` Product Kit Recipe
 1. **2 Clean White-Background Angles** (`--slot img.hero --white-bg`): primary product view (`65%–75%` frame fill) + `45°` oblique view showing structure/material thickness. Pack via `mf pack --preset webp-1500kb`.
-2. **1 Verified English Spec Card**: render deterministically via HTML + Headless Chromium (never let AI draw dense spec tables or fake CE/UL/TÜV badges).
+2. **1 Verified English Spec Card**: render deterministically via `mf card --template spec-card` (never let AI draw dense spec tables or fake CE/UL/TÜV badges).
 3. **3 Restrained Scene / Hand-Only Shots** (`--slot img.batch`): realistic commercial usage scenes or hands-only detail shots paired with `2–3` real phone/workshop photos.
-4. **Optional 5–10s I2V Product Clip** (`--slot vid.i2v --image <locked_white_bg>`): smooth turntable or slow dolly-in motion, zero text, verified via 6-frame contact sheet (`mf qa-vid`).
+4. **Narrated 10–20s Product Promo Video**: generate text-free 5s I2V clips (`--slot vid.i2v --image <locked_white_bg>`), synthesize free neural voiceover + captions (`mf tts --voice en-us-male --srt ...`), render a closing `mf card --template brand-endcard`, and assemble 16:9 (`1920×1080`) + 9:16 (`1080×1920`) exports with `mf compose` (auto-producing a 6-frame QA contact sheet).
 
 ### Foreign-Trade P0 QA Redlines (Reject Immediately if Any Fails)
 - Product geometry, port/button/slot counts, or material finish drifts from `[REF]`.
@@ -28,8 +28,8 @@
 ## Pack B: `software-dev` (Apps, Embedded Hardware, SaaS & Content)
 
 ### Typical Workflows
-1. **Landing Page Hero & OG Cards**: generate clean, text-free conceptual product or hardware visuals (`--slot img.hero`), verify via L1/L2 QA, and export via `mf pack --preset hero-16x9` or `og-card` (`1200×630`).
-2. **Software / Hardware Launch Clips**: combine deterministic screen recordings with short AI B-roll (`--slot vid.i2v`), inspect via `mf qa-vid`, and composite crisp typography/UI callouts via FFmpeg or HTML video engines.
+1. **Landing Page Hero & OG Cards**: generate clean, text-free conceptual product or hardware visuals (`--slot img.hero`), pair with `mf card --template feature-card --ratio og --theme dark` for zero-garble release/OG cards (`1200×630`), and export via `mf pack --preset hero-16x9`.
+2. **Software / Hardware Launch Clips**: combine deterministic screen recordings, short AI B-roll (`--slot vid.i2v`), `mf card` feature/endcard slates, and free neural voiceover (`mf tts`) into polished 16:9 / 9:16 MP4s via `mf compose`.
 3. **Consistent Series Covers**: lock one master visual palette/subject in `locked/` and pass `--ref <locked_style>` for subsequent blog/video thumbnails.
 
 ### Software-Dev P0 QA Redlines

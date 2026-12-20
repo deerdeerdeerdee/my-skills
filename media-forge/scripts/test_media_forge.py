@@ -13,10 +13,13 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from media_forge_pkg.adapters import execute_image_waterfall, execute_video_waterfall
+from media_forge_pkg.cards import render_card, render_card_html
+from media_forge_pkg.composer import compose_video
 from media_forge_pkg.config import CooldownStore, load_config
 from media_forge_pkg.manifest import GuardrailError, WorkspaceManifest
 from media_forge_pkg.post_ops import pack_image
 from media_forge_pkg.qa import make_diff_sheet, qa_image_l1, scan_raw_media
+from media_forge_pkg.tts import resolve_voice, synthesize_tts
 
 
 def _make_sample_image(path: Path, size: tuple[int, int] = (800, 800), bg: tuple[int, int, int] = (255, 255, 255)) -> Path:
@@ -122,6 +125,57 @@ class MediaForgeTests(unittest.TestCase):
             ws.lock_asset("master_white_bg", str(raw_img))
             saved = json.loads((ws_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["locked_assets"]["master_white_bg"], str(raw_img))
+
+    def test_phase2_cards_tts_compose_dry_run_and_cjk_hook(self) -> None:
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            img = _make_sample_image(root / "prod.png", size=(600, 600))
+            html_out = render_card_html(
+                template="spec-card",
+                width=1600,
+                height=900,
+                title="Biodegradable PLA Pouch",
+                brand="PengBridge",
+                specs=[("Material", "Frosted PLA"), ("MOQ", "500 pcs")],
+                image_path=img,
+            )
+            self.assertIn("Biodegradable PLA Pouch", html_out)
+            self.assertIn("data:image/png;base64,", html_out)
+
+            # Force Pillow fallback (browser_bin="") so CI never requires Chrome/Edge
+            card_out = root / "spec_card.png"
+            card_res = render_card(
+                out_path=card_out,
+                template="spec-card",
+                ratio="16:9",
+                title="Biodegradable PLA Pouch",
+                specs=[("MOQ", "500 pcs")],
+                browser_bin="",
+            )
+            self.assertTrue(card_out.exists())
+            self.assertEqual((card_res["width"], card_res["height"]), (1600, 900))
+
+            # TTS dry run & voice preset resolution
+            self.assertEqual(resolve_voice("en-us-male"), "en-US-AndrewNeural")
+            tts_res = synthesize_tts(text="Hello world", out_audio=root / "v.mp3", voice="en-gb-female", dry_run=True)
+            self.assertTrue(tts_res["dry_run"])
+            self.assertEqual(tts_res["voice"], "en-GB-SoniaNeural")
+
+            # Composer dry run
+            cmp_res = compose_video(
+                inputs=[img, card_out],
+                out_path=root / "final.mp4",
+                ratio="9:16",
+                audio_path=root / "v.mp3",
+                dry_run=True,
+            )
+            self.assertTrue(cmp_res["dry_run"])
+            self.assertEqual(cmp_res["resolution"], "1080x1920")
+
+            # Optional CJK OCR hook should never crash even if no OCR engine is installed
+            qa_res = qa_image_l1(img, white_bg=True, check_no_cjk=True)
+            self.assertTrue(qa_res["passed"])
+            self.assertIn("cjk_ocr", qa_res["metrics"])
 
 
 if __name__ == "__main__":

@@ -66,11 +66,14 @@ When running inside a host that includes native subscription image quota (e.g. A
      mf manifest-mark <workspace> <job_id> --status approved --score 90 --notes "Clean geometry and white corners" --lock master_white_bg
      ```
    - On `rejected`: diagnose root cause and mutate (local defect -> refine prompt; shape drift -> `mf clean-bg` deterministic cutout + background swap; repeated failure -> switch provider). Max 3 attempts per shot; never chain a `rejected` clip's last frame.
-4. **Deterministic Delivery Packing**:
+4. **Deterministic Delivery Packing & Multi-Clip Composition**:
    ```bash
    mf pack <approved_img> --preset webp-1500kb --out <workspace>/deliverables/hero.webp
    mf pack <approved_img> --preset ig-3x4 --out <workspace>/deliverables/ig-card.webp
+   mf card --template spec-card --ratio 16:9 --brand "Brand" --title "Product Title" --spec "MOQ=500 pcs" --image <approved_img> --out <workspace>/deliverables/spec-card.png
+   mf tts --voice en-us-male --text "Narration copy..." --out <workspace>/candidates/voice.mp3 --srt <workspace>/candidates/voice.srt
+   mf compose --inputs <clip.mp4> <scene.webp> <spec-card.png> <endcard.png> --audio <voice.mp3> --srt <voice.srt> --ratio 16:9 --out <workspace>/deliverables/promo-16x9.mp4
    ```
-   Never ask AI image/video models to render dense English spec tables, certification badges, or subtitles — keep AI outputs text-free and overlay crisp text deterministically via HTML/Chromium or FFmpeg.
+   Never ask AI image/video models to render dense English spec tables, certification badges, or subtitles — keep AI outputs text-free and overlay crisp text deterministically via `mf card` (HTML/Headless Chromium) and `mf compose` (FFmpeg). Visually inspect rendered cards and `qa_promo-*.png` 6-frame contact sheets before final delivery.
 5. **Owner-Led Commercial Risk Annotation**:
    - Never stall or self-censor valuable source images over negotiable watermarks, factory logos, or licensing questions. Record raw origin and potential risk clearly via `--risk-notes "..."` in `manifest.json` so the owner makes final placement/licensing decisions.
