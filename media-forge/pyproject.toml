@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "media-forge"
+version = "0.1.0"
+description = "Portable cross-agent AI image & video production CLI with multi-tier quota waterfall (host subscriptions, Magpie free/paid pools, specialist video relays), two-layer QA, and pluggable domain packs."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+  "httpx>=0.28.0",
+  "pillow>=11.0.0",
+  "pyyaml>=6.0.2",
+]
+
+[project.optional-dependencies]
+clean = ["rembg>=2.0.60", "onnxruntime>=1.19.0"]
+dev = ["pytest>=8.0.0"]
+
+[project.urls]
+Repository = "https://github.com/deerdeerdeerdee/my-skills"
+
+[project.scripts]
+media-forge = "media_forge_ctl:main"
+mf = "media_forge_ctl:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = [
+  "scripts/media_forge_ctl.py",
+  "scripts/media_forge_pkg",
+]
+
+[tool.hatch.build.targets.wheel.sources]
+"scripts" = ""
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "pyproject.toml",
+  "README.md",
+  "SKILL.md",
+  "references",
+  "scripts/media_forge_ctl.py",
+  "scripts/media_forge_pkg",
+  "scripts/test_media_forge.py",
+]

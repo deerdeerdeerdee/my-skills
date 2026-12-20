@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""media-forge (`mf`) CLI: cross-agent AI image & video production with quota waterfall and two-layer QA."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+from media_forge_pkg import __version__
+from media_forge_pkg.adapters import execute_image_waterfall, execute_video_waterfall, pull_video_result
+from media_forge_pkg.config import CooldownStore, detect_magpie_bin, init_home_config, load_config
+from media_forge_pkg.manifest import GuardrailError, WorkspaceManifest, new_job_id
+from media_forge_pkg.post_ops import PRESETS, clean_white_bg, extract_last_frame, pack_image
+from media_forge_pkg.qa import make_diff_sheet, qa_image_l1, qa_video, scan_raw_media
+
+
+def _emit(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    res = init_home_config(home_dir=Path(args.home_dir) if args.home_dir else None, overwrite=args.overwrite)
+    _emit(res)
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    cfg = load_config(home_dir=Path(args.home_dir) if args.home_dir else None)
+    cd = CooldownStore(cfg.home_dir)
+    providers_summary = {}
+    for pname in (cfg.raw.get("providers") or {}):
+        sp = cfg.get_provider(pname)
+        providers_summary[pname] = {
+            "protocol": sp.protocol,
+            "model": sp.model,
+            "tier": sp.tier,
+            "enabled": sp.enabled,
+            "secret_ready": True if not sp.api_key_env else bool(sp.api_key),
+            "est_cost_usd": sp.estimated_cost(),
+        }
+    _emit(
+        {
+            "version": __version__,
+            "home_dir": str(cfg.home_dir),
+            "config_exists": (cfg.home_dir / "config.yaml").exists(),
+            "binaries": {
+                "magpie": detect_magpie_bin(),
+                "ffmpeg": shutil.which("ffmpeg"),
+                "ffprobe": shutil.which("ffprobe"),
+            },
+            "optional_packages": {
+                "rembg": importlib.util.find_spec("rembg") is not None,
+            },
+            "slots": cfg.raw.get("slots") or {},
+            "providers": providers_summary,
+            "active_cooldowns": cd.active_entries(),
+        }
+    )
+    return 0
+
+
+def cmd_workspace_init(args: argparse.Namespace) -> int:
+    mf = WorkspaceManifest(args.workspace, profile=args.profile)
+    res = mf.init_dirs()
+    _emit(res)
+    return 0
+
+
+def cmd_intake(args: argparse.Namespace) -> int:
+    _emit(scan_raw_media(Path(args.workspace).resolve()))
+    return 0
+
+
+def cmd_register(args: argparse.Namespace) -> int:
+    ws = WorkspaceManifest(args.workspace)
+    src = Path(args.file).resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"File not found: {src}")
+    dest = ws.root / "candidates" / src.name
+    if src != dest:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+    l1 = qa_image_l1(dest, white_bg=args.white_bg, max_mb=args.max_mb) if dest.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} else {"passed": True}
+    jid = new_job_id("reg")
+    entry = ws.record_job(
+        {
+            "job_id": jid,
+            "kind": "register",
+            "slot": args.slot,
+            "shot_id": args.shot,
+            "provider": args.source,
+            "tier": "T0_host_native_sub",
+            "output_path": str(dest),
+            "source_refs": [args.ref] if args.ref else [],
+            "est_cost_usd": 0.0,
+            "status": "l1_passed" if l1.get("passed") else "l1_flagged",
+            "l1_qa": l1,
+            "risk_notes": args.risk_notes or "",
+        }
+    )
+    diff_info = None
+    if args.ref and Path(args.ref).exists() and dest.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+        diff_info = make_diff_sheet(Path(args.ref), dest, ws.root / "candidates" / f"qa_{jid}.png")
+    _emit({"job": entry, "l1_qa": l1, "diff_sheet": diff_info})
+    return 0
+
+
+def cmd_img_gen(args: argparse.Namespace) -> int:
+    cfg = load_config(home_dir=Path(args.home_dir) if args.home_dir else None)
+    ws = WorkspaceManifest(args.workspace)
+    ws.init_dirs()
+    chain = cfg.slot_chain(args.slot)
+    first_est = min((p.estimated_cost() for p in chain if p.enabled), default=0.0)
+    ws.check_guardrails(est_cost_usd=first_est, max_budget_usd=args.max_budget, shot_id=args.shot, max_retries=args.max_retries)
+
+    jid = new_job_id("img")
+    out_path = Path(args.out).resolve() if args.out else (ws.root / "candidates" / f"{jid}.png")
+    refs = [Path(r).resolve() for r in (args.ref or [])]
+
+    res = execute_image_waterfall(
+        cfg,
+        slot_or_provider=args.slot,
+        prompt=args.prompt,
+        out_path=out_path,
+        ref_images=refs,
+        resolution=args.resolution,
+        size=args.size,
+        dry_run=args.dry_run,
+    )
+    if args.dry_run:
+        _emit(res)
+        return 0
+
+    actual_path = Path(res["output_path"])
+    l1 = qa_image_l1(actual_path, white_bg=args.white_bg, max_mb=args.max_mb)
+    entry = ws.record_job(
+        {
+            "job_id": jid,
+            "kind": "image",
+            "slot": args.slot,
+            "shot_id": args.shot,
+            "provider": res.get("provider"),
+            "tier": res.get("tier"),
+            "model": res.get("model"),
+            "prompt": args.prompt,
+            "source_refs": [str(r) for r in refs],
+            "output_path": str(actual_path),
+            "est_cost_usd": res.get("est_cost_usd", 0.0),
+            "status": "l1_passed" if l1["passed"] else "l1_flagged",
+            "l1_qa": l1,
+            "risk_notes": args.risk_notes or "",
+        }
+    )
+    diff_info = None
+    if refs and refs[0].exists():
+        diff_info = make_diff_sheet(refs[0], actual_path, ws.root / "candidates" / f"qa_{jid}.png")
+    _emit({"job": entry, "result": res, "l1_qa": l1, "diff_sheet": diff_info})
+    return 0
+
+
+def cmd_vid_submit(args: argparse.Namespace) -> int:
+    cfg = load_config(home_dir=Path(args.home_dir) if args.home_dir else None)
+    ws = WorkspaceManifest(args.workspace)
+    ws.init_dirs()
+    chain = cfg.slot_chain(args.slot)
+    first_est = min((p.estimated_cost(seconds=args.seconds) for p in chain if p.enabled), default=0.0)
+    ws.check_guardrails(est_cost_usd=first_est, max_budget_usd=args.max_budget, shot_id=args.shot, max_retries=args.max_retries)
+
+    jid = new_job_id("vid")
+    out_path = Path(args.out).resolve() if args.out else (ws.root / "candidates" / f"{jid}.mp4")
+    first_frame = Path(args.image).resolve() if args.image else None
+
+    res = execute_video_waterfall(
+        cfg,
+        slot_or_provider=args.slot,
+        prompt=args.prompt,
+        out_path=out_path,
+        first_frame=first_frame,
+        seconds=args.seconds,
+        size=args.size,
+        dry_run=args.dry_run,
+    )
+    if args.dry_run:
+        _emit(res)
+        return 0
+
+    qa_res = None
+    if res.get("status") == "completed" and Path(res["output_path"]).exists():
+        qa_res = qa_video(
+            Path(res["output_path"]),
+            out_sheet_path=ws.root / "candidates" / f"qa_{jid}.png",
+            ref_frame_path=first_frame,
+        )
+    entry = ws.record_job(
+        {
+            "job_id": jid,
+            "kind": "video",
+            "slot": args.slot,
+            "shot_id": args.shot,
+            "provider": res.get("provider"),
+            "tier": res.get("tier"),
+            "model": res.get("model"),
+            "prompt": args.prompt,
+            "source_refs": [str(first_frame)] if first_frame else [],
+            "remote_task_id": res.get("remote_task_id"),
+            "output_path": res.get("output_path"),
+            "est_cost_usd": res.get("est_cost_usd", 0.0),
+            "status": res.get("status", "submitted"),
+            "l1_qa": qa_res,
+            "risk_notes": args.risk_notes or "",
+        }
+    )
+    _emit({"job": entry, "result": res, "qa": qa_res})
+    return 0
+
+
+def cmd_vid_pull(args: argparse.Namespace) -> int:
+    cfg = load_config(home_dir=Path(args.home_dir) if args.home_dir else None)
+    ws = WorkspaceManifest(args.workspace)
+    job = next((j for j in reversed(ws.data.get("jobs", [])) if j.get("job_id") == args.job_id or j.get("remote_task_id") == args.job_id), None)
+    if not job:
+        raise KeyError(f"Job not found: {args.job_id}")
+    spec = cfg.get_provider(job["provider"])
+    out_path = Path(job["output_path"])
+    res = pull_video_result(cfg, spec, remote_task_id=str(job.get("remote_task_id") or args.job_id), out_path=out_path)
+    qa_res = None
+    if res.get("status") == "completed":
+        refs = job.get("source_refs") or []
+        qa_res = qa_video(
+            Path(res["output_path"]),
+            out_sheet_path=ws.root / "candidates" / f"qa_{job['job_id']}.png",
+            ref_frame_path=Path(refs[0]) if refs else None,
+        )
+        ws.update_job(job["job_id"], status="completed", output_path=res["output_path"], l1_qa=qa_res)
+    _emit({"job_id": job["job_id"], "result": res, "qa": qa_res})
+    return 0
+
+
+def cmd_qa_img(args: argparse.Namespace) -> int:
+    cand = Path(args.candidate).resolve()
+    l1 = qa_image_l1(cand, min_dim=args.min_dim, max_mb=args.max_mb, white_bg=args.white_bg)
+    diff = None
+    if args.ref:
+        out_diff = Path(args.diff_out).resolve() if args.diff_out else cand.with_name(f"qa_{cand.stem}.png")
+        diff = make_diff_sheet(Path(args.ref).resolve(), cand, out_diff)
+    _emit({"l1_qa": l1, "diff_sheet": diff})
+    return 0 if l1["passed"] else 1
+
+
+def cmd_qa_vid(args: argparse.Namespace) -> int:
+    vid = Path(args.video).resolve()
+    sheet = Path(args.sheet_out).resolve() if args.sheet_out else vid.with_name(f"qa_{vid.stem}.png")
+    ref = Path(args.ref_frame).resolve() if args.ref_frame else None
+    res = qa_video(vid, out_sheet_path=sheet, ref_frame_path=ref, num_frames=args.frames)
+    _emit(res)
+    return 0 if res["passed"] else 1
+
+
+def cmd_pack(args: argparse.Namespace) -> int:
+    src = Path(args.src).resolve()
+    ext = ".png" if PRESETS[args.preset]["format"] == "PNG" else ".webp"
+    out = Path(args.out).resolve() if args.out else src.with_name(f"{src.stem}_{args.preset}{ext}")
+    res = pack_image(src, out, preset=args.preset)
+    _emit(res)
+    return 0
+
+
+def cmd_clean(args: argparse.Namespace) -> int:
+    res = clean_white_bg(Path(args.src).resolve(), Path(args.out).resolve(), size=args.size)
+    _emit(res)
+    return 0
+
+
+def cmd_last_frame(args: argparse.Namespace) -> int:
+    res = extract_last_frame(Path(args.video).resolve(), Path(args.out).resolve())
+    _emit(res)
+    return 0
+
+
+def cmd_manifest_mark(args: argparse.Namespace) -> int:
+    ws = WorkspaceManifest(args.workspace)
+    updated = ws.update_job(
+        args.job_id,
+        status=args.status,
+        l2_score=args.score,
+        l2_notes=args.notes or "",
+    )
+    if args.lock and args.status == "approved":
+        ws.lock_asset(args.lock, str(updated.get("output_path") or ""))
+    _emit({"updated": updated, "locked_assets": ws.data.get("locked_assets", {})})
+    return 0
+
+
+def cmd_cooldown_clear(args: argparse.Namespace) -> int:
+    cfg = load_config(home_dir=Path(args.home_dir) if args.home_dir else None)
+    CooldownStore(cfg.home_dir).clear(args.provider)
+    _emit({"cleared": args.provider or "all"})
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="mf", description="media-forge: cross-agent AI image & video production CLI")
+    p.add_argument("--home-dir", default=None, help="Override ~/.media-forge config directory")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize ~/.media-forge/config.yaml with auto-detected Magpie waterfall")
+    p_init.add_argument("--overwrite", action="store_true")
+    p_init.set_defaults(func=cmd_init)
+
+    p_doc = sub.add_parser("doctor", help="Check binaries, providers, secrets, and active cooldowns")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    p_ws = sub.add_parser("workspace-init", help="Create generic/domain media workspace folders and manifest.json")
+    p_ws.add_argument("workspace")
+    p_ws.add_argument("--profile", default="generic", choices=["generic", "foreign-trade", "software-dev"])
+    p_ws.set_defaults(func=cmd_workspace_init)
+
+    p_in = sub.add_parser("intake", help="Scan raw/ images & videos inside a workspace")
+    p_in.add_argument("workspace")
+    p_in.set_defaults(func=cmd_intake)
+
+    p_reg = sub.add_parser("register", help="Register a host-native subscription generation (e.g., Antigravity/Codex) into manifest + L1 QA")
+    p_reg.add_argument("workspace")
+    p_reg.add_argument("file")
+    p_reg.add_argument("--slot", default="img.hero")
+    p_reg.add_argument("--source", default="host-native-sub")
+    p_reg.add_argument("--ref", default=None)
+    p_reg.add_argument("--shot", default=None)
+    p_reg.add_argument("--white-bg", action="store_true")
+    p_reg.add_argument("--max-mb", type=float, default=None)
+    p_reg.add_argument("--risk-notes", default="")
+    p_reg.set_defaults(func=cmd_register)
+
+    p_ig = sub.add_parser("img-gen", help="Generate/edit an image through the multi-tier quota waterfall + L1 QA")
+    p_ig.add_argument("workspace")
+    p_ig.add_argument("--slot", default="img.hero", help="Intent slot (img.hero, img.batch) or explicit provider name")
+    p_ig.add_argument("--prompt", required=True)
+    p_ig.add_argument("--ref", action="append", default=[])
+    p_ig.add_argument("--resolution", default=None)
+    p_ig.add_argument("--size", default=None)
+    p_ig.add_argument("--out", default=None)
+    p_ig.add_argument("--shot", default=None)
+    p_ig.add_argument("--max-budget", type=float, default=None)
+    p_ig.add_argument("--max-retries", type=int, default=3)
+    p_ig.add_argument("--white-bg", action="store_true")
+    p_ig.add_argument("--max-mb", type=float, default=None)
+    p_ig.add_argument("--risk-notes", default="")
+    p_ig.add_argument("--dry-run", action="store_true")
+    p_ig.set_defaults(func=cmd_img_gen)
+
+    p_vs = sub.add_parser("vid-submit", help="Generate/submit a video through the quota waterfall + QA contact sheet")
+    p_vs.add_argument("workspace")
+    p_vs.add_argument("--slot", default="vid.i2v", help="Intent slot (vid.i2v, vid.cinema) or explicit provider name")
+    p_vs.add_argument("--prompt", required=True)
+    p_vs.add_argument("--image", default=None, help="Optional first-frame reference image for I2V")
+    p_vs.add_argument("--seconds", type=int, default=5)
+    p_vs.add_argument("--size", default=None)
+    p_vs.add_argument("--out", default=None)
+    p_vs.add_argument("--shot", default=None)
+    p_vs.add_argument("--max-budget", type=float, default=None)
+    p_vs.add_argument("--max-retries", type=int, default=3)
+    p_vs.add_argument("--risk-notes", default="")
+    p_vs.add_argument("--dry-run", action="store_true")
+    p_vs.set_defaults(func=cmd_vid_submit)
+
+    p_vp = sub.add_parser("vid-pull", help="Poll and download an async video job")
+    p_vp.add_argument("workspace")
+    p_vp.add_argument("job_id")
+    p_vp.set_defaults(func=cmd_vid_pull)
+
+    p_qi = sub.add_parser("qa-img", help="Run L1 0-token QA + optional L2 [REF|GEN] diff sheet")
+    p_qi.add_argument("candidate")
+    p_qi.add_argument("--ref", default=None)
+    p_qi.add_argument("--diff-out", default=None)
+    p_qi.add_argument("--min-dim", type=int, default=512)
+    p_qi.add_argument("--max-mb", type=float, default=None)
+    p_qi.add_argument("--white-bg", action="store_true")
+    p_qi.set_defaults(func=cmd_qa_img)
+
+    p_qv = sub.add_parser("qa-vid", help="Run L1 ffprobe QA + L2 6-frame contact sheet")
+    p_qv.add_argument("video")
+    p_qv.add_argument("--ref-frame", default=None)
+    p_qv.add_argument("--sheet-out", default=None)
+    p_qv.add_argument("--frames", type=int, default=6)
+    p_qv.set_defaults(func=cmd_qa_vid)
+
+    p_pk = sub.add_parser("pack", help="Deterministically pack/compress image for target delivery preset")
+    p_pk.add_argument("src")
+    p_pk.add_argument("--preset", default="webp-1500kb", choices=sorted(PRESETS))
+    p_pk.add_argument("--out", default=None)
+    p_pk.set_defaults(func=cmd_pack)
+
+    p_cl = sub.add_parser("clean-bg", help="Deterministic rembg white background cutout")
+    p_cl.add_argument("src")
+    p_cl.add_argument("out")
+    p_cl.add_argument("--size", type=int, default=1500)
+    p_cl.set_defaults(func=cmd_clean)
+
+    p_lf = sub.add_parser("last-frame", help="Extract final frame from a video for multi-clip I2V")
+    p_lf.add_argument("video")
+    p_lf.add_argument("out")
+    p_lf.set_defaults(func=cmd_last_frame)
+
+    p_mk = sub.add_parser("manifest-mark", help="Mark a job approved/rejected with L2 score and optional asset lock")
+    p_mk.add_argument("workspace")
+    p_mk.add_argument("job_id")
+    p_mk.add_argument("--status", required=True, choices=["approved", "rejected", "pending"])
+    p_mk.add_argument("--score", type=int, default=None)
+    p_mk.add_argument("--notes", default="")
+    p_mk.add_argument("--lock", default=None, help="Role name to lock if approved (e.g. master_white_bg)")
+    p_mk.set_defaults(func=cmd_manifest_mark)
+
+    p_cc = sub.add_parser("cooldown-clear", help="Clear provider cooldowns")
+    p_cc.add_argument("--provider", default=None)
+    p_cc.set_defaults(func=cmd_cooldown_clear)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except GuardrailError as exc:
+        _emit({"error": "guardrail_tripped", "message": str(exc)})
+        return 2
+    except Exception as exc:
+        _emit({"error": type(exc).__name__, "message": str(exc)})
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
