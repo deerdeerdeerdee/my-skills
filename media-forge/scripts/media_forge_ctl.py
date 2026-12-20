@@ -14,8 +14,22 @@ from typing import Any
 from media_forge_pkg import __version__
 from media_forge_pkg.adapters import execute_image_waterfall, execute_video_waterfall, pull_video_result
 from media_forge_pkg.cards import CARD_SIZES, find_headless_browser, render_card
-from media_forge_pkg.composer import VIDEO_RATIOS, compose_video
+from media_forge_pkg.composer import (
+    AUDIO_BED_MOODS,
+    OVERLAY_STYLES,
+    VIDEO_RATIOS,
+    compose_video,
+    generate_ambient_bed,
+    render_editorial_overlay,
+)
 from media_forge_pkg.config import CooldownStore, detect_magpie_bin, init_home_config, load_config
+from media_forge_pkg.director import (
+    BLUEPRINTS,
+    CHANNEL_DEFAULTS,
+    create_creative_brief,
+    prepare_critic_packet,
+    record_critic_verdict,
+)
 from media_forge_pkg.manifest import GuardrailError, WorkspaceManifest, new_job_id
 from media_forge_pkg.post_ops import PRESETS, clean_white_bg, extract_last_frame, pack_image
 from media_forge_pkg.qa import make_diff_sheet, qa_image_l1, qa_video, scan_raw_media
@@ -263,7 +277,17 @@ def cmd_qa_vid(args: argparse.Namespace) -> int:
     vid = Path(args.video).resolve()
     sheet = Path(args.sheet_out).resolve() if args.sheet_out else vid.with_name(f"qa_{vid.stem}.png")
     ref = Path(args.ref_frame).resolve() if args.ref_frame else None
-    res = qa_video(vid, out_sheet_path=sheet, ref_frame_path=ref, num_frames=args.frames)
+    brief = Path(args.brief).resolve() if args.brief else None
+    res = qa_video(
+        vid,
+        out_sheet_path=sheet,
+        ref_frame_path=ref,
+        num_frames=args.frames,
+        brief_path=brief,
+        source_motion_ratio=args.source_motion_ratio,
+        audio_mode=args.audio_mode,
+        analyze_dynamics=not args.no_dynamics,
+    )
     _emit(res)
     return 0 if res["passed"] else 1
 
@@ -352,6 +376,8 @@ def cmd_compose(args: argparse.Namespace) -> int:
     inputs = [Path(p).resolve() for p in args.inputs]
     out = Path(args.out).resolve()
     qa_sheet = Path(args.qa_sheet).resolve() if args.qa_sheet else out.with_name(f"qa_{out.stem}.png")
+    overlays = [None if (p in {"", "none", "-"}) else Path(p).resolve() for p in (args.overlays or [])] or None
+    trims = [None if (t in {"", "none", "-"}) else t for t in (args.trims or [])] or None
     res = compose_video(
         inputs=inputs,
         out_path=out,
@@ -363,10 +389,102 @@ def cmd_compose(args: argparse.Namespace) -> int:
         bgm_volume=args.bgm_volume,
         srt_path=Path(args.srt).resolve() if args.srt else None,
         qa_sheet_path=qa_sheet,
+        crop_mode=args.crop_mode,
+        strip_corner_badge=args.strip_corner_badge,
+        sharpen=args.sharpen,
+        crossfade=args.crossfade,
+        overlay_pngs=overlays,
+        trim_specs=trims,
+        brief_path=Path(args.brief).resolve() if args.brief else None,
+        audio_mode=args.audio_mode,
         dry_run=args.dry_run,
     )
     _emit(res)
+    return 0 if (args.dry_run or res.get("qa", {}).get("passed", True)) else 1
+
+
+def cmd_brief(args: argparse.Namespace) -> int:
+    ws = Path(args.workspace).resolve()
+    hist = Path(args.history_dir).resolve() if args.history_dir else ws.parent
+    res = create_creative_brief(
+        ws,
+        audience=args.audience,
+        channel=args.channel,
+        goal=args.goal,
+        product_type=args.product_type or "",
+        blueprint=args.blueprint,
+        visual_tone=args.visual_tone,
+        audio_mode=args.audio_mode,
+        overlay_style=args.overlay_style,
+        history_root=hist,
+    )
+    _emit(res)
     return 0
+
+
+def cmd_blueprints(args: argparse.Namespace) -> int:
+    _emit({"blueprints": BLUEPRINTS, "channel_defaults": CHANNEL_DEFAULTS})
+    return 0
+
+
+def cmd_overlay(args: argparse.Namespace) -> int:
+    res = render_editorial_overlay(
+        title=args.title,
+        subtitle=args.subtitle or "",
+        eyebrow=args.eyebrow or "",
+        cta=args.cta or "",
+        style=args.style,
+        position=args.position,
+        ratio=args.ratio,
+        out_path=Path(args.out).resolve(),
+    )
+    _emit(res)
+    return 0
+
+
+def cmd_audio_bed(args: argparse.Namespace) -> int:
+    res = generate_ambient_bed(
+        out_path=Path(args.out).resolve(),
+        duration_sec=args.duration,
+        mood=args.mood,
+    )
+    _emit(res)
+    return 0
+
+
+def cmd_critique_prep(args: argparse.Namespace) -> int:
+    ws = Path(args.workspace).resolve()
+    vid = Path(args.video).resolve()
+    brief = Path(args.brief).resolve() if args.brief else (ws / "creative_brief.json")
+    sheet = Path(args.sheet_out).resolve() if args.sheet_out else (ws / "candidates" / f"qa_critic_{vid.stem}_r{args.loop}.png")
+    l1 = qa_video(
+        vid,
+        out_sheet_path=sheet,
+        brief_path=brief if brief.exists() else None,
+        source_motion_ratio=args.source_motion_ratio,
+        audio_mode=args.audio_mode,
+    )
+    res = prepare_critic_packet(ws, video_path=vid, l1_report=l1, brief_path=brief if brief.exists() else None, loop_index=args.loop)
+    _emit(res)
+    return 0
+
+
+def cmd_critique_record(args: argparse.Namespace) -> int:
+    scores = json.loads(args.scores_json) if args.scores_json else {}
+    res = record_critic_verdict(
+        Path(args.workspace).resolve(),
+        video_path=Path(args.video).resolve(),
+        reviewer_model=args.reviewer_model,
+        total_score=args.score,
+        verdict=args.verdict,
+        scores=scores,
+        failed_dims=args.failed_dim or [],
+        blocking_issues=args.issue or [],
+        rewrite_actions=args.action or [],
+        loop_index=args.loop,
+    )
+    _emit(res)
+    return 0 if res["review"]["verdict"] == "APPROVE" else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -449,11 +567,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_qi.add_argument("--check-no-cjk", action="store_true")
     p_qi.set_defaults(func=cmd_qa_img)
 
-    p_qv = sub.add_parser("qa-vid", help="Run L1 ffprobe QA + L2 6-frame contact sheet")
+    p_qv = sub.add_parser("qa-vid", help="Run L1 ffprobe + anti-PPT/sharpness/badge QA + L2 6-frame contact sheet")
     p_qv.add_argument("video")
     p_qv.add_argument("--ref-frame", default=None)
     p_qv.add_argument("--sheet-out", default=None)
     p_qv.add_argument("--frames", type=int, default=6)
+    p_qv.add_argument("--brief", default=None, help="Optional creative_brief.json to enforce anti-PPT & audio-fit gates")
+    p_qv.add_argument("--source-motion-ratio", type=float, default=None)
+    p_qv.add_argument("--audio-mode", default=None)
+    p_qv.add_argument("--no-dynamics", action="store_true")
     p_qv.set_defaults(func=cmd_qa_vid)
 
     p_pk = sub.add_parser("pack", help="Deterministically pack/compress image for target delivery preset")
@@ -509,19 +631,83 @@ def build_parser() -> argparse.ArgumentParser:
     p_card.add_argument("--out", required=True)
     p_card.set_defaults(func=cmd_card)
 
-    p_cmp = sub.add_parser("compose", help="Compose clips/images + voiceover + ducked BGM + SRT captions into final MP4")
+    p_cmp = sub.add_parser("compose", help="Compose clips/images + modular overlays + audio/BGM/SRT into final MP4")
     p_cmp.add_argument("--inputs", nargs="+", required=True, help="Ordered list of .mp4 clips and/or images/cards")
     p_cmp.add_argument("--ratio", default="16:9", choices=sorted(VIDEO_RATIOS))
-    p_cmp.add_argument("--fps", type=int, default=24)
+    p_cmp.add_argument("--fps", type=int, default=30)
     p_cmp.add_argument("--image-duration", type=float, default=3.5)
     p_cmp.add_argument("--audio", default=None, help="Voiceover .mp3/.wav")
     p_cmp.add_argument("--bgm", default=None, help="Optional background music track (auto-ducked)")
     p_cmp.add_argument("--bgm-volume", type=float, default=0.14)
     p_cmp.add_argument("--srt", default=None, help="Optional .srt subtitle file to burn in")
     p_cmp.add_argument("--qa-sheet", default=None)
+    p_cmp.add_argument("--crop-mode", default="pad", choices=["pad", "cover", "cover:left", "cover:right"])
+    p_cmp.add_argument("--strip-corner-badge", action="store_true", help="Cleanly trim platform corner stamp (e.g. top-left AI badge)")
+    p_cmp.add_argument("--sharpen", action="store_true", help="Apply subtle 1080p micro-sharpening and CRF 18 mastering")
+    p_cmp.add_argument("--crossfade", type=float, default=0.0, help="Filmic fade crossfade duration in seconds (e.g. 0.35)")
+    p_cmp.add_argument("--overlays", nargs="*", default=None, help="Per-clip transparent overlay PNGs (use 'none' to skip a clip)")
+    p_cmp.add_argument("--trims", nargs="*", default=None, help="Per-clip start:end trim specs in seconds (e.g. 0.2:4.2 or 'none')")
+    p_cmp.add_argument("--brief", default=None, help="Optional creative_brief.json to enforce commercial L1 anti-PPT gate")
+    p_cmp.add_argument("--audio-mode", default=None)
     p_cmp.add_argument("--out", required=True)
     p_cmp.add_argument("--dry-run", action="store_true")
     p_cmp.set_defaults(func=cmd_compose)
+
+    p_br = sub.add_parser("brief", help="Create scene-first creative_brief.json with anti-homogenization diversity guard")
+    p_br.add_argument("workspace")
+    p_br.add_argument("--audience", required=True)
+    p_br.add_argument("--channel", required=True, choices=sorted(CHANNEL_DEFAULTS))
+    p_br.add_argument("--goal", required=True)
+    p_br.add_argument("--product-type", default="")
+    p_br.add_argument("--blueprint", default=None, choices=sorted(BLUEPRINTS))
+    p_br.add_argument("--visual-tone", default=None)
+    p_br.add_argument("--audio-mode", default=None)
+    p_br.add_argument("--overlay-style", default=None)
+    p_br.add_argument("--history-dir", default=None, help="Parent dir scanned for recent same-channel briefs")
+    p_br.set_defaults(func=cmd_brief)
+
+    p_bps = sub.add_parser("blueprints", help="List orthogonal creative blueprints and channel guardrails")
+    p_bps.set_defaults(func=cmd_blueprints)
+
+    p_ov = sub.add_parser("overlay", help="Render a transparent-background PNG editorial overlay for video compositing")
+    p_ov.add_argument("--title", required=True)
+    p_ov.add_argument("--subtitle", default="")
+    p_ov.add_argument("--eyebrow", default="")
+    p_ov.add_argument("--cta", default="")
+    p_ov.add_argument("--style", default="minimal", choices=list(OVERLAY_STYLES))
+    p_ov.add_argument("--position", default="bottom-left", choices=["bottom-left", "top-right", "top", "bottom"])
+    p_ov.add_argument("--ratio", default="16:9", choices=sorted(VIDEO_RATIOS))
+    p_ov.add_argument("--out", required=True)
+    p_ov.set_defaults(func=cmd_overlay)
+
+    p_ab = sub.add_parser("audio-bed", help="Synthesize a subtle procedural ambient audio bed (no voiceover)")
+    p_ab.add_argument("--mood", default="minimal", choices=list(AUDIO_BED_MOODS))
+    p_ab.add_argument("--duration", type=float, default=15.0)
+    p_ab.add_argument("--out", required=True)
+    p_ab.set_defaults(func=cmd_audio_bed)
+
+    p_cp = sub.add_parser("critique-prep", help="Build a Blind Buyer-POV Critic packet (brief + L1 metrics + 6-frame sheet)")
+    p_cp.add_argument("workspace")
+    p_cp.add_argument("video")
+    p_cp.add_argument("--brief", default=None)
+    p_cp.add_argument("--sheet-out", default=None)
+    p_cp.add_argument("--source-motion-ratio", type=float, default=None)
+    p_cp.add_argument("--audio-mode", default=None)
+    p_cp.add_argument("--loop", type=int, default=1)
+    p_cp.set_defaults(func=cmd_critique_prep)
+
+    p_cr = sub.add_parser("critique-record", help="Record cross-model L3 Critic score (<85 triggers auto-rewrite, max 2 loops)")
+    p_cr.add_argument("workspace")
+    p_cr.add_argument("video")
+    p_cr.add_argument("--reviewer-model", required=True)
+    p_cr.add_argument("--score", type=int, required=True)
+    p_cr.add_argument("--verdict", default=None, choices=["APPROVE", "REJECT"])
+    p_cr.add_argument("--scores-json", default=None)
+    p_cr.add_argument("--failed-dim", action="append", default=[])
+    p_cr.add_argument("--issue", action="append", default=[])
+    p_cr.add_argument("--action", action="append", default=[])
+    p_cr.add_argument("--loop", type=int, default=1)
+    p_cr.set_defaults(func=cmd_critique_record)
 
     return p
 

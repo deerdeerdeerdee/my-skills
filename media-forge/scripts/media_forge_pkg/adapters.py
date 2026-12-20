@@ -198,6 +198,19 @@ def _run_openai_image(
     return info
 
 
+_HD_VIDEO_SIZE_MAP = {
+    "16:9": "1920x1080",
+    "9:16": "1080x1920",
+    "1:1": "1080x1080",
+}
+
+
+def _normalize_magpie_video_size(size: str | None) -> str | None:
+    if not size:
+        return None
+    return _HD_VIDEO_SIZE_MAP.get(size.strip(), size.strip())
+
+
 def _run_magpie_video(
     cfg: ForgeConfig,
     spec: ProviderSpec,
@@ -224,8 +237,9 @@ def _run_magpie_video(
     ]
     if first_frame:
         cmd.extend(["--image", str(first_frame)])
-    if size:
-        cmd.extend(["--size", size])
+    hd_size = _normalize_magpie_video_size(size)
+    if hd_size:
+        cmd.extend(["--size", hd_size])
 
     if dry_run:
         return {
