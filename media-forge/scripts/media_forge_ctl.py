@@ -26,6 +26,7 @@ from media_forge_pkg.config import CooldownStore, detect_magpie_bin, init_home_c
 from media_forge_pkg.director import (
     BLUEPRINTS,
     CHANNEL_DEFAULTS,
+    PlaybookStore,
     create_creative_brief,
     prepare_critic_packet,
     record_critic_verdict,
@@ -403,6 +404,13 @@ def cmd_compose(args: argparse.Namespace) -> int:
     return 0 if (args.dry_run or res.get("qa", {}).get("passed", True)) else 1
 
 
+def _default_playbook_path(args: argparse.Namespace) -> Path:
+    if getattr(args, "playbook_file", None):
+        return Path(args.playbook_file).resolve()
+    home = Path(args.home_dir).resolve() if getattr(args, "home_dir", None) else (Path.home() / ".media-forge")
+    return home / "playbooks.json"
+
+
 def cmd_brief(args: argparse.Namespace) -> int:
     ws = Path(args.workspace).resolve()
     hist = Path(args.history_dir).resolve() if args.history_dir else ws.parent
@@ -416,15 +424,66 @@ def cmd_brief(args: argparse.Namespace) -> int:
         visual_tone=args.visual_tone,
         audio_mode=args.audio_mode,
         overlay_style=args.overlay_style,
+        ratio=args.ratio,
+        min_motion_ratio=args.min_motion,
+        max_static_sec=args.max_static,
+        forbid_tts=True if args.forbid_tts else (False if args.allow_tts else None),
+        inspiration_refs=args.inspiration_ref or [],
+        inspiration_note=args.inspiration_note or "",
         history_root=hist,
+        playbook_path=_default_playbook_path(args),
     )
     _emit(res)
     return 0
 
 
 def cmd_blueprints(args: argparse.Namespace) -> int:
-    _emit({"blueprints": BLUEPRINTS, "channel_defaults": CHANNEL_DEFAULTS})
+    store = PlaybookStore(_default_playbook_path(args))
+    _emit(
+        {
+            "note": "Starter seeds are optional shortcuts, NOT a closed allowlist. Pass any custom --blueprint or --channel to `mf brief`.",
+            "starter_seeds": BLUEPRINTS,
+            "active_playbooks": store.list_all(),
+            "channel_defaults": CHANNEL_DEFAULTS,
+        }
+    )
     return 0
+
+
+def cmd_playbook(args: argparse.Namespace) -> int:
+    store = PlaybookStore(_default_playbook_path(args))
+    action = args.playbook_action
+    if action == "list":
+        _emit(
+            {
+                "playbook_path": str(store.path),
+                "active_playbooks": store.list_all(include_retired=args.include_retired, channel=args.channel),
+            }
+        )
+        return 0
+    if action == "promote":
+        res = store.promote(
+            name=args.name,
+            title=args.title or "",
+            channels=args.channel or [],
+            visual_tone=args.visual_tone or "",
+            audio_mode=args.audio_mode,
+            overlay_style=args.overlay_style,
+            min_motion_ratio=args.min_motion,
+            max_static_sec=args.max_static,
+            forbid_tts=args.forbid_tts,
+            evidence_score=args.score,
+            real_outcome=args.outcome or "",
+            source_workspace=args.workspace or "",
+            notes=args.notes or "",
+        )
+        _emit(res)
+        return 0
+    if action == "retire":
+        res = store.retire(args.name, reason=args.reason or "")
+        _emit(res)
+        return 0
+    raise ValueError(f"Unknown playbook action: {action}")
 
 
 def cmd_overlay(args: argparse.Namespace) -> int:
@@ -653,21 +712,60 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--dry-run", action="store_true")
     p_cmp.set_defaults(func=cmd_compose)
 
-    p_br = sub.add_parser("brief", help="Create scene-first creative_brief.json with anti-homogenization diversity guard")
+    p_br = sub.add_parser("brief", help="Create open-world creative_brief.json (any channel or custom blueprint allowed)")
     p_br.add_argument("workspace")
     p_br.add_argument("--audience", required=True)
-    p_br.add_argument("--channel", required=True, choices=sorted(CHANNEL_DEFAULTS))
+    p_br.add_argument("--channel", required=True, help="Target channel (e.g. ig_reels, linkedin, site_hero, whatsapp_followup, or any new custom channel)")
     p_br.add_argument("--goal", required=True)
     p_br.add_argument("--product-type", default="")
-    p_br.add_argument("--blueprint", default=None, choices=sorted(BLUEPRINTS))
+    p_br.add_argument("--blueprint", default=None, help="Starter seed, evolved playbook, or ANY free-form custom style slug")
     p_br.add_argument("--visual-tone", default=None)
     p_br.add_argument("--audio-mode", default=None)
     p_br.add_argument("--overlay-style", default=None)
+    p_br.add_argument("--ratio", default=None)
+    p_br.add_argument("--min-motion", type=float, default=None)
+    p_br.add_argument("--max-static", type=float, default=None)
+    p_br.add_argument("--forbid-tts", action="store_true")
+    p_br.add_argument("--allow-tts", action="store_true")
+    p_br.add_argument("--inspiration-ref", action="append", default=[], help="URL or video ID of live benchmark inspiration (repeatable)")
+    p_br.add_argument("--inspiration-note", default="", help="Key pacing/hook takeaway from live trend/competitor research")
     p_br.add_argument("--history-dir", default=None, help="Parent dir scanned for recent same-channel briefs")
+    p_br.add_argument("--playbook-file", default=None, help="Override ~/.media-forge/playbooks.json")
     p_br.set_defaults(func=cmd_brief)
 
-    p_bps = sub.add_parser("blueprints", help="List orthogonal creative blueprints and channel guardrails")
+    p_bps = sub.add_parser("blueprints", help="List optional starter seeds and evolved winning playbooks")
+    p_bps.add_argument("--playbook-file", default=None)
     p_bps.set_defaults(func=cmd_blueprints)
+
+    p_pb = sub.add_parser("playbook", help="Manage evolving winning creative playbooks (list | promote | retire)")
+    p_pb.add_argument("--playbook-file", default=None)
+    pb_sub = p_pb.add_subparsers(dest="playbook_action", required=True)
+
+    pb_ls = pb_sub.add_parser("list", help="List active (or all) evolved playbooks")
+    pb_ls.add_argument("--channel", default=None)
+    pb_ls.add_argument("--include-retired", action="store_true")
+    pb_ls.set_defaults(func=cmd_playbook)
+
+    pb_pr = pb_sub.add_parser("promote", help="Graduate a high-scoring or high-converting custom style into active playbooks")
+    pb_pr.add_argument("name")
+    pb_pr.add_argument("--title", default="")
+    pb_pr.add_argument("--channel", action="append", default=[])
+    pb_pr.add_argument("--visual-tone", default="")
+    pb_pr.add_argument("--audio-mode", default="ambient")
+    pb_pr.add_argument("--overlay-style", default="minimal")
+    pb_pr.add_argument("--min-motion", type=float, default=0.80)
+    pb_pr.add_argument("--max-static", type=float, default=2.0)
+    pb_pr.add_argument("--forbid-tts", action="store_true")
+    pb_pr.add_argument("--score", type=int, default=None, help="L3 Critic evidence score (e.g. 93)")
+    pb_pr.add_argument("--outcome", default="", help="Observed buyer/platform outcome (e.g. '2 RFQs on LinkedIn')")
+    pb_pr.add_argument("--workspace", default="")
+    pb_pr.add_argument("--notes", default="")
+    pb_pr.set_defaults(func=cmd_playbook)
+
+    pb_rt = pb_sub.add_parser("retire", help="Retire an outdated or underperforming playbook")
+    pb_rt.add_argument("name")
+    pb_rt.add_argument("--reason", default="")
+    pb_rt.set_defaults(func=cmd_playbook)
 
     p_ov = sub.add_parser("overlay", help="Render a transparent-background PNG editorial overlay for video compositing")
     p_ov.add_argument("--title", required=True)

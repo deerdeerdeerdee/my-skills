@@ -48,14 +48,14 @@ mf register <workspace> <file> --slot img.hero --source host-native-sub --ref <s
 
 Never default to one fixed video template or a static-image narrated slideshow.
 
-1. **Workspace & Creative Brief First (`mf brief`)**:
+1. **Workspace & Open-World Creative Brief First (`mf brief`)**:
    ```bash
    mf workspace-init <workspace> --profile foreign-trade   # or software-dev | generic
    mf intake <workspace>
-   mf brief <workspace> --audience "<buyer persona>" --channel ig_reels --goal "<conversion goal>"
+   mf brief <workspace> --audience "<buyer persona>" --channel ig_reels --goal "<conversion goal>" --blueprint "<starter-seed or any custom style>" --inspiration-ref "<optional live trend URL/ID>"
    ```
-   - Inspect `mf blueprints` to pick among **6 orthogonal blueprints** (`raw-proof`, `pain-compare`, `factory-hybrid`, `tactile-unbox`, `private-label-morph`, `explainer-kit`) matching `buyer × channel × product`.
-   - Honor `diversity_warning`: do **not** repeat the same blueprint across consecutive videos on the same channel.
+   - **Starter seeds are NOT a closed allowlist**: `mf blueprints` shows 6 optional starter seeds plus evolved local playbooks, but agents are explicitly encouraged to **invent fresh custom styles or target new platforms** (and optionally scan 2–3 current high-performing peer videos via `web-gateway` / `video2agent-cli` just-in-time before shooting).
+   - Honor `diversity_warning`: do **not** repeat the same style across consecutive videos on the same channel.
    - Visually inspect `raw/` assets first; blend real factory/workshop footage whenever authenticity matters.
 2. **Generate Clean Anchors & All-Motion Clips**:
    - Lock clean reference-grounded keyframes (`mf img-gen ... --slot img.hero --ref <raw_img>`) before running `mf vid-submit --slot vid.i2v --image <keyframe> --size 16:9` (auto-mapped to `1920x1080` for Magpie HD).
@@ -78,7 +78,7 @@ Never default to one fixed video template or a static-image narrated slideshow.
      ```bash
      mf critique-record <workspace> <candidate.mp4> --reviewer-model <model> --score <0-100> --action "<rewrite_action>" --loop 1
      ```
-     - Score `>= 85` (`APPROVE`): promote to `deliverables/` and pack static derivatives (`mf pack --preset webp-1500kb`).
+     - Score `>= 85` (`APPROVE`): promote to `deliverables/` and pack static derivatives (`mf pack --preset webp-1500kb`). If a custom style scores `>= 90` or wins real buyer replies, graduate it into the evolving local pool via `mf playbook promote <name> --score <score>` (and retire stale styles via `mf playbook retire <name>`).
      - Score `< 85` (`REJECT`): execute the Critic's `rewrite_actions` (e.g., switch blueprint, drop TTS, trim blur, strip badge, re-shoot) up to **2 auto-rewrite loops**; if still rejected or real physical filming is required, escalate cleanly to the owner.
 5. **Owner-Led Commercial Risk Annotation**:
    - Never stall or self-censor valuable source material over negotiable watermarks, factory logos, or licensing questions. Record provenance and potential risks via `--risk-notes "..."` in `manifest.json` so the owner makes final placement/licensing decisions.

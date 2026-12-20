@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "media-forge"
-version = "0.3.0"
+version = "0.3.1"
 description = "Portable cross-agent AI image & video production CLI with multi-tier quota waterfall (host subscriptions, Magpie free/paid pools, specialist video relays), two-layer QA, free neural TTS, HTML spec-card rendering, FFmpeg composition, and pluggable domain packs."
 readme = "README.md"
 requires-python = ">=3.12"

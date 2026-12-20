@@ -16,7 +16,7 @@ from media_forge_pkg.adapters import _normalize_magpie_video_size, execute_image
 from media_forge_pkg.cards import render_card, render_card_html
 from media_forge_pkg.composer import compose_video
 from media_forge_pkg.config import CooldownStore, load_config
-from media_forge_pkg.director import create_creative_brief, prepare_critic_packet, record_critic_verdict
+from media_forge_pkg.director import PlaybookStore, create_creative_brief, prepare_critic_packet, record_critic_verdict
 from media_forge_pkg.manifest import GuardrailError, WorkspaceManifest
 from media_forge_pkg.post_ops import pack_image
 from media_forge_pkg.qa import make_diff_sheet, qa_image_l1, qa_video, scan_raw_media
@@ -241,10 +241,63 @@ class MediaForgeTests(unittest.TestCase):
             self.assertEqual(r2["review"]["verdict"], "REJECT")
             self.assertEqual(r2["review"]["next_step"], "escalate_to_owner_handoff")
 
-            # Score 91 -> APPROVE + release_to_deliverables
+            # Score 91 -> APPROVE + release_to_deliverables + promotion eligible
             r3 = record_critic_verdict(ws, video_path=vid, reviewer_model="claude-opus", total_score=91, loop_index=2)
             self.assertEqual(r3["review"]["verdict"], "APPROVE")
             self.assertEqual(r3["review"]["next_step"], "release_to_deliverables")
+            self.assertTrue(r3["review"]["playbook_promotion_eligible"])
+
+    def test_v031_open_world_brief_and_evolving_playbook(self) -> None:
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            pb_file = root / "playbooks.json"
+
+            # 1. Completely custom channel + invented blueprint + live inspiration refs work without pre-registration!
+            res = create_creative_brief(
+                root / "ws_custom",
+                audience="EU laser job-shop owners",
+                channel="reddit_native",
+                goal="Show real cutting edge improvement without ad polish",
+                blueprint="asmr-cnc-closeup",
+                visual_tone="raw machine-shop sound + crisp macro sparks",
+                audio_mode="foley",
+                forbid_tts=True,
+                inspiration_refs=["https://example.com/viral-laser-reel"],
+                inspiration_note="2s spark hook + caliper check",
+                playbook_path=pb_file,
+            )
+            b = res["brief"]
+            self.assertTrue(b["is_custom_channel"])
+            self.assertEqual(b["blueprint_origin"], "custom_open")
+            self.assertTrue(b["guardrails"]["forbid_tts"])
+            self.assertEqual(b["inspiration"]["refs"], ["https://example.com/viral-laser-reel"])
+
+            # 2. Graduate winning custom style into evolving PlaybookStore -> future brief inherits it as evolved_playbook!
+            store = PlaybookStore(pb_file)
+            store.promote(
+                name="asmr-cnc-closeup",
+                channels=["reddit_native", "ig_reels"],
+                visual_tone="raw machine-shop foley + macro edge check",
+                audio_mode="foley",
+                forbid_tts=True,
+                evidence_score=94,
+                real_outcome="3 RFQs from EU laser workshops",
+            )
+            res2 = create_creative_brief(
+                root / "ws_next",
+                audience="AU fabrication shops",
+                channel="ig_reels",
+                goal="Consumable kit demo",
+                blueprint="asmr-cnc-closeup",
+                playbook_path=pb_file,
+            )
+            self.assertEqual(res2["brief"]["blueprint_origin"], "evolved_playbook")
+            self.assertTrue(res2["brief"]["guardrails"]["forbid_tts"])
+
+            # 3. Retire outdated playbook -> disappears from active pool while history remains
+            store.retire("asmr-cnc-closeup", reason="replaced_by_4k_pov")
+            self.assertEqual(store.list_all(), {})
+            self.assertIn("asmr-cnc-closeup", store.list_all(include_retired=True))
 
 
 if __name__ == "__main__":

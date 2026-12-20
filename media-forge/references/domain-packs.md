@@ -11,8 +11,8 @@
 2. **1 Verified English Spec Card**: render deterministically via `mf card --template spec-card` (never let AI draw dense spec tables or fake CE/UL/TÜV badges).
 3. **3 Restrained Scene / Hand-Only Shots** (`--slot img.batch`): realistic commercial usage scenes or hands-only detail shots paired with `2–3` real phone/workshop photos.
 
-### 6 Orthogonal Video Blueprints (Prevent Single-Template Collapse)
-Before generating any video, create `creative_brief.json` via `mf brief` and route by **Buyer × Channel × Product** (never use one luxury or narrated-PPT template for everything, and never repeat the same blueprint twice in a row on the same channel):
+### Open-World Video Direction & 6 Starter Seeds (Never a Closed Cage)
+Before generating any video, create `creative_brief.json` via `mf brief` matching **Buyer × Channel × Product**. The 6 entries below are **optional cold-start seeds, NOT a closed allowlist** — agents should invent new formats freely (optionally checking 2–3 current peer videos via `web-gateway` / `video2agent-cli` just-in-time), let L1 + L3 Blind Critic (`>= 85`) validate outcomes, and graduate proven winners into `~/.media-forge/playbooks.json` via `mf playbook promote` (retiring stale styles via `mf playbook retire`). Never repeat the same style twice in a row on the same channel:
 
 | Blueprint | Best For | Audio Policy | Overlay & Visual Style |
 | --- | --- | --- | --- |
