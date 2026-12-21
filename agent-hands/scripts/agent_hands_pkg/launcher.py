@@ -149,3 +149,63 @@ def open_warm_window(
         "launcher": "posix_setsid",
         "note": "Detached warm Chrome window launched; will not auto-close on idle.",
     }
+
+
+def _win_post_close_chromium_hwnd(window_id: int) -> dict[str, Any]:
+    """Send WM_CLOSE only to a verified Chromium top-level HWND (never touches other windows)."""
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    hwnd = int(window_id)
+    if not user32.IsWindow(hwnd):
+        raise ValueError(f"Window handle {hwnd} does not exist or is already closed.")
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buf, 256)
+    cls_name = buf.value or ""
+    if not cls_name.startswith("Chrome_WidgetWin_"):
+        raise PermissionError(
+            f"Refusing to close non-Chromium window {hwnd} (class={cls_name!r})."
+        )
+    wm_close = 0x0010
+    posted = bool(user32.PostMessageW(hwnd, wm_close, 0, 0))
+    if not posted:
+        raise RuntimeError(f"PostMessageW(WM_CLOSE) failed for window_id={hwnd}.")
+    return {"posted": True, "class_name": cls_name}
+
+
+def close_warm_window(
+    window_id: int,
+    *,
+    dry_run: bool = False,
+    os_name: str | None = None,
+    win_close_fn: Callable[[int], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Gracefully close ONLY one exact browser window_id (never terminates the browser process)."""
+    hwnd = int(window_id)
+    if hwnd <= 0:
+        raise ValueError(f"window_id must be a positive integer, got: {window_id!r}")
+    norm_os = detect_os_name(os_name)
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "os": norm_os,
+            "window_id": hwnd,
+            "action": "wm_close" if norm_os == "windows" else "close_window",
+            "note": "Dry-run only; window not closed.",
+        }
+    if norm_os == "windows":
+        fn = win_close_fn or _win_post_close_chromium_hwnd
+        res = fn(hwnd)
+        return {
+            "ok": True,
+            "dry_run": False,
+            "os": norm_os,
+            "window_id": hwnd,
+            "action": "wm_close",
+            **res,
+            "note": "Sent WM_CLOSE strictly to this single Chromium window_id; sibling windows remain untouched.",
+        }
+    raise RuntimeError(
+        f"close-window via native HWND is currently implemented on Windows; on {norm_os}, close via cua-driver."
+    )

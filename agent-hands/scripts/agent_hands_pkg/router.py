@@ -103,7 +103,35 @@ def resolve_route(
         }
 
     if cap == "cap:web-trusted-warm":
+        chosen_warm_profile = default_profile or (allowed_profiles[0] if allowed_profiles else "")
         if run_mode == "headless":
+            if bool(wp.get("allow_headless_readonly_fallback")) and sys_browser and chosen_warm_profile:
+                warm_lock = str(wp.get("headless_lock_scope") or "resource:warm-chrome").strip() or "resource:warm-chrome"
+                auto_close = bool(wp.get("auto_close_window", True))
+                return {
+                    "capability": cap,
+                    "mode": "headless",
+                    "allowed": True,
+                    "status": "ready" if has_cua else "degraded",
+                    "provider": "warm-chrome+cua-driver" if has_cua else "agent-browser",
+                    "executable": sys_browser,
+                    "profile_dir": chosen_warm_profile,
+                    "lock_scope": warm_lock,
+                    "allow_foreground": True,
+                    "readonly_only": True,
+                    "auto_close_window": auto_close,
+                    "keep_tabs_on_block": False,
+                    "detached": True,
+                    "on_captcha_policy": "close_window_and_queue_ondemand",
+                    "fallback_chain": ["cap:human-gate-ondemand"],
+                    "notes": (
+                        "Opt-in Tier-3 read-only fallback after headless agent-browser and gw_fetch fail: "
+                        "claim lock_scope, snapshot Chrome window_ids, launch allowlisted warm Chrome via "
+                        "`agent-hands open-warm`, bind ONLY the newly created window_id via cua-driver, "
+                        "auto-dismiss cookie banners, and close ONLY that window_id via `agent-hands close-window` "
+                        "when done or on real CAPTCHA/login."
+                    ),
+                }
             pub = resolve_route("cap:web-public-batch", mode="headless", config=cfg, probe=pr)
             pub.update(
                 {
@@ -121,10 +149,10 @@ def resolve_route(
             "capability": cap,
             "mode": "interactive",
             "allowed": True,
-            "status": "ready" if (sys_browser and default_profile) else "degraded",
+            "status": "ready" if (sys_browser and chosen_warm_profile) else "degraded",
             "provider": "warm-chrome+cua-driver" if has_cua else "warm-chrome-manual",
             "executable": sys_browser,
-            "profile_dir": default_profile or (allowed_profiles[0] if allowed_profiles else ""),
+            "profile_dir": chosen_warm_profile,
             "lock_scope": "",
             "allow_foreground": True,
             "keep_tabs_on_block": True,

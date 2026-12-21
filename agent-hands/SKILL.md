@@ -23,7 +23,7 @@ description: >-
 | Capability | Purpose | Interactive Mode | Headless / Scheduled Mode | Guardrail |
 | --- | --- | --- | --- | --- |
 | `cap:web-public-batch` | Public JS directories, Maps sweeps, simple web forms, site QA | `agent-browser` + real system Chrome (`--executable-path`) | Same (stateless, no profile) | Avoid Chrome-for-Testing on Turnstile/hCaptcha; never claim account locks |
-| `cap:web-trusted-warm` | Turnstile/hCaptcha-heavy sites, strict anti-bot portals | `agent-hands open-warm` (allowlisted Chrome profile) + `cua-driver` by exact `(pid, window_id)` | Falls back to `cap:web-public-batch`; on CAPTCHA reroute to email or queue on-demand | Never pop visible windows in headless mode; forbidden profiles are hard-rejected |
+| `cap:web-trusted-warm` | Turnstile/hCaptcha-heavy sites, strict anti-bot portals | `agent-hands open-warm` (allowlisted Chrome profile) + `cua-driver` by exact `(pid, window_id)` | Default: `cap:web-public-batch` -> queue on-demand. Opt-in (`set-warm-policy --allow-headless-readonly`): Tier-3 read-only fallback after `agent-browser` + `gw_fetch` both fail, under `resource:warm-chrome` lease, closing ONLY the newly created `window_id` | Never touch forbidden profiles; never run logged-in writes in `Default`; auto-close temp window on completion or real CAPTCHA |
 | `cap:web-account-im` | Persistent logged-in accounts & IM (1688, WA, LinkedIn/IG/FB, mail) | Configured provider (`ego-lite` or dedicated `chrome-profile`) | Same (serialized) | Hold `resource:account-im`; never mix public forms or sweep CAPTCHAs here; when provider is `ego-lite` and live JS/Node API syntax is needed, run `ego-browser skill` directly |
 | `cap:desktop-active-assist` | User explicitly asks to operate their active window or native desktop app | `cua-driver` bound strictly to unique `(pid, window_id)` | **Denied (`allowed: false`)** | Never guess profiles/windows; headless jobs may never grab focus |
 | `cap:human-gate-ondemand` | Genuine login, QR scan, 2FA, or interactive CAPTCHA | On-demand detached warm Chrome window (`<= max_tabs`), never auto-closes on idle | `queue-only` (`keep_tabs_on_block: false`) | Never leave overnight zombie verification tabs in shared spaces |
@@ -50,13 +50,20 @@ agent-hands profiles --json
 # 6. Launch a detached warm Chrome window (escapes Job Object on Windows; rejects forbidden profiles)
 agent-hands open-warm --profile Default --urls "https://example.com" --json
 agent-hands open-warm --profile Default --urls "https://example.com" --dry-run --json
+
+# 7. Close ONLY the exact newly created Chromium window_id (never touches user's sibling windows)
+agent-hands close-window --window-id 123456 --json
+
+# 8. Opt-in Tier-3 read-only warm Chrome fallback in scheduled runs (all-day, auto-close, serialized lease)
+agent-hands set-warm-policy --allow-headless-readonly --auto-close --lock-scope resource:warm-chrome --json
 ```
 
 ## Safety & Degradation Rules
 
 - **Zero hard dependencies**: Missing `ego-browser`, `cua-driver`, or `agent-browser` never crashes routing; run `agent-hands doctor --json` for OS-specific install commands.
 - **Strict profile allowlist**: `open-warm` permits only profiles listed in `warm_profiles.allowed` and rejects any profile in `warm_profiles.forbidden`.
-- **Never bypass security gates**: Stop at genuine login, 2FA, QR, payment, or interactive CAPTCHA prompts and hand off cleanly.
+- **Auto-dismiss routine banners (NEVER escalate as human gates)**: Cookie/GDPR consent banners (`Accept all`, `Allow all`, `Agree`, `Alle akzeptieren`, `Tout accepter`, `すべて同意`, Google `consent.google.com`), region/currency popups, and newsletter overlays are NOT anti-bot challenges — click accept/close automatically and continue.
+- **Never bypass genuine security gates**: Stop only at genuine password login, 2FA, QR scan, payment, or interactive CAPTCHA/Turnstile/slider prompts and hand off cleanly (closing the temp window first in unattended runs).
 - **No repo pollution**: Never commit `~/.agent-hands/config.json`, Chrome cookies, or local executable paths into project repositories.
 
 ## Migration & New-Project Setup

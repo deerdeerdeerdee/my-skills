@@ -14,7 +14,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import agent_hands_pkg as pkg  # noqa: E402
 from agent_hands_pkg.config import config_path, default_config, detect_os_name, load_config, save_config  # noqa: E402
 from agent_hands_pkg.detect import build_doctor_report, build_probe_report, detect_cli_tools, detect_system_browsers  # noqa: E402
-from agent_hands_pkg.launcher import open_warm_window  # noqa: E402
+from agent_hands_pkg.launcher import close_warm_window, open_warm_window  # noqa: E402
 from agent_hands_pkg.profiles import list_chrome_profiles  # noqa: E402
 from agent_hands_pkg.router import resolve_route  # noqa: E402
 
@@ -62,6 +62,9 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "default_dir": allowed[0] if allowed else "",
         "forbidden": forbidden,
         "max_tabs_per_gate_window": int(args.max_tabs),
+        "allow_headless_readonly_fallback": False,
+        "headless_lock_scope": "resource:warm-chrome",
+        "auto_close_window": True,
     }
 
     if args.account_im_provider:
@@ -148,6 +151,41 @@ def _cmd_open_warm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_close_window(args: argparse.Namespace) -> int:
+    try:
+        res = close_warm_window(
+            int(args.window_id),
+            dry_run=bool(args.dry_run),
+        )
+    except (PermissionError, ValueError, RuntimeError) as exc:
+        _emit({"ok": False, "error": str(exc)}, args.json)
+        return 2
+    _emit(res, args.json)
+    return 0
+
+
+def _cmd_set_warm_policy(args: argparse.Namespace) -> int:
+    home_dir = Path(args.home) if args.home else None
+    cfg = load_config(home_dir=home_dir)
+    wp = cfg.setdefault("warm_profiles", {})
+    if args.allow_headless_readonly is not None:
+        wp["allow_headless_readonly_fallback"] = bool(args.allow_headless_readonly)
+    if args.auto_close is not None:
+        wp["auto_close_window"] = bool(args.auto_close)
+    if args.lock_scope:
+        wp["headless_lock_scope"] = str(args.lock_scope).strip()
+    out_path = save_config(cfg, home_dir=home_dir)
+    _emit(
+        {
+            "ok": True,
+            "config_path": str(out_path),
+            "warm_profiles": wp,
+        },
+        args.json,
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agent-hands",
@@ -190,6 +228,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--home", default="", help="Override config home dir")
     p_open.add_argument("--json", action="store_true")
     p_open.set_defaults(func=_cmd_open_warm)
+
+    p_close = sub.add_parser("close-window", help="Close ONLY one exact Chromium window_id (never touches sibling windows)")
+    p_close.add_argument("--window-id", type=int, required=True, help="Exact native window_id (HWND) returned by cua-driver list_windows")
+    p_close.add_argument("--dry-run", action="store_true")
+    p_close.add_argument("--json", action="store_true")
+    p_close.set_defaults(func=_cmd_close_window)
+
+    p_pol = sub.add_parser("set-warm-policy", help="Toggle opt-in Tier-3 read-only warm Chrome fallback policy in ~/.agent-hands/config.json")
+    p_pol.add_argument("--allow-headless-readonly", dest="allow_headless_readonly", action="store_true", default=None)
+    p_pol.add_argument("--no-headless-readonly", dest="allow_headless_readonly", action="store_false")
+    p_pol.add_argument("--auto-close", dest="auto_close", action="store_true", default=None)
+    p_pol.add_argument("--no-auto-close", dest="auto_close", action="store_false")
+    p_pol.add_argument("--lock-scope", default="", help="Serialized lease scope for headless warm Chrome (default: resource:warm-chrome)")
+    p_pol.add_argument("--home", default="", help="Override config home dir")
+    p_pol.add_argument("--json", action="store_true")
+    p_pol.set_defaults(func=_cmd_set_warm_policy)
 
     return parser
 

@@ -18,7 +18,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import agent_hands_cli as cli  # noqa: E402
 from agent_hands_pkg.config import config_path, default_config, load_config, save_config  # noqa: E402
 from agent_hands_pkg.detect import build_doctor_report, detect_host_mcps, detect_system_browsers  # noqa: E402
-from agent_hands_pkg.launcher import open_warm_window  # noqa: E402
+from agent_hands_pkg.launcher import close_warm_window, open_warm_window  # noqa: E402
 from agent_hands_pkg.profiles import list_chrome_profiles, validate_profile_allowed  # noqa: E402
 from agent_hands_pkg.router import resolve_route  # noqa: E402
 
@@ -197,6 +197,20 @@ class TestAgentHandsRouter(unittest.TestCase):
         self.assertFalse(r_hl["keep_tabs_on_block"])
         self.assertEqual(r_hl["on_captcha_policy"], "reroute_email_or_queue_ondemand")
 
+        # Opt-in Tier-3 read-only warm Chrome fallback in headless mode
+        cfg_opt = self._cfg()
+        cfg_opt["warm_profiles"]["allow_headless_readonly_fallback"] = True
+        cfg_opt["warm_profiles"]["headless_lock_scope"] = "resource:warm-chrome"
+        cfg_opt["warm_profiles"]["auto_close_window"] = True
+        r_opt = resolve_route("cap:web-trusted-warm", mode="headless", config=cfg_opt, probe=probe)
+        self.assertEqual(r_opt["provider"], "warm-chrome+cua-driver")
+        self.assertEqual(r_opt["profile_dir"], "Default")
+        self.assertEqual(r_opt["lock_scope"], "resource:warm-chrome")
+        self.assertTrue(r_opt["readonly_only"])
+        self.assertTrue(r_opt["auto_close_window"])
+        self.assertFalse(r_opt["keep_tabs_on_block"])
+        self.assertEqual(r_opt["on_captcha_policy"], "close_window_and_queue_ondemand")
+
     def test_account_im_degrades_without_ego_lite(self) -> None:
         r_ego = resolve_route(
             "cap:web-account-im",
@@ -319,6 +333,25 @@ class TestAgentHandsLauncher(unittest.TestCase):
         self.assertEqual(res["pid"], 43210)
         self.assertTrue(captured["kwargs"]["start_new_session"])
 
+    def test_close_warm_window_dry_run_and_mocked_win32(self) -> None:
+        with self.assertRaises(ValueError):
+            close_warm_window(0, dry_run=True, os_name="windows")
+        dr = close_warm_window(5965938, dry_run=True, os_name="windows")
+        self.assertTrue(dr["ok"])
+        self.assertTrue(dr["dry_run"])
+        self.assertEqual(dr["window_id"], 5965938)
+
+        closed: list[int] = []
+
+        def fake_close(hwnd: int) -> dict:
+            closed.append(hwnd)
+            return {"posted": True, "class_name": "Chrome_WidgetWin_1"}
+
+        res = close_warm_window(5965938, dry_run=False, os_name="windows", win_close_fn=fake_close)
+        self.assertTrue(res["ok"])
+        self.assertEqual(closed, [5965938])
+        self.assertEqual(res["class_name"], "Chrome_WidgetWin_1")
+
 
 class TestAgentHandsCLI(unittest.TestCase):
     def test_cli_init_route_and_open_warm_dry_run(self) -> None:
@@ -353,6 +386,20 @@ class TestAgentHandsCLI(unittest.TestCase):
                     rc3 = cli.main(["open-warm", "--home", str(hdir), "--profile", "Default", "--urls", "https://example.com", "--dry-run", "--json"])
                 self.assertEqual(rc3, 0)
                 self.assertTrue(json.loads(buf3.getvalue())["ok"])
+
+                buf4 = io.StringIO()
+                with redirect_stdout(buf4):
+                    rc4 = cli.main(["set-warm-policy", "--home", str(hdir), "--allow-headless-readonly", "--auto-close", "--json"])
+                self.assertEqual(rc4, 0)
+                pol_out = json.loads(buf4.getvalue())
+                self.assertTrue(pol_out["warm_profiles"]["allow_headless_readonly_fallback"])
+                self.assertTrue(pol_out["warm_profiles"]["auto_close_window"])
+
+                buf5 = io.StringIO()
+                with redirect_stdout(buf5):
+                    rc5 = cli.main(["close-window", "--window-id", "123456", "--dry-run", "--json"])
+                self.assertEqual(rc5, 0)
+                self.assertTrue(json.loads(buf5.getvalue())["ok"])
 
 
 if __name__ == "__main__":

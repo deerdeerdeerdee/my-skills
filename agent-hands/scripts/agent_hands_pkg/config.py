@@ -56,6 +56,9 @@ def default_config(os_name: str | None = None) -> dict[str, Any]:
             "default_dir": "",
             "forbidden": [],
             "max_tabs_per_gate_window": 5,
+            "allow_headless_readonly_fallback": False,
+            "headless_lock_scope": "resource:warm-chrome",
+            "auto_close_window": True,
         },
         "headless": {
             "engine": "agent-browser",
