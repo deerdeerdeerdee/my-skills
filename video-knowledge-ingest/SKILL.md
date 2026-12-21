@@ -13,7 +13,7 @@ description: 当需要把视频、播客或一手官方资料里的实用做法�
    - 运行 `knowledge-guard doctor`（或 `uv run <本技能目录>/scripts/knowledge_guard.py doctor`）确认环境就绪。
    - **先看全仓再动笔**：通读当前仓库 `README.md`、`AGENTS.md`、项目自有技能（根目录 `.agents/skills/`）、自动化提示词（如 `prompts/`）及原生质检脚本。
 2. **细粒度筛清单 + 免费转写快读验真**（详见 [references/triage.md](references/triage.md)）：
-   - 用 `video2agent --json` 只拉标题、时长、日期，**严禁整包盲目 `ingest`**，也**不要因为“主题已学过”就凭标题一刀切丢弃不同身份/流派的实战片**。
+   - 优先用宿主视频工具或 `video2agent --json` 取元数据。B 站空间按 UID 分页，按 BV 号去重，**严禁整包盲目 `ingest`**，也**不要因为“主题已学过”就凭标题一刀切丢弃不同身份/流派的实战片**。
    - 先跑 `knowledge-guard triage-ledger --root . --action filter --ids ...` 对照账本去重（需横向捞回暂缓条目时加 `--include-deferred`）。
    - 分四档处置：**深度精学（`ingested`）**、**低成本转写快读验真（有新视角升格 `ingested`；真无新增记 `reviewed_no_delta` 且不凑冗余 L2）**、**暂缓备查（`deferred`，配 `--topic` 标签随时按主题捞回）**、**纯水片跳过（`skipped`，仅限鸡汤口号/软广/无关品类）**。
 3. **四层沉淀：L1 极简路由 + L1.5 跨流派策略表 + L2 图文 + L3 缓存**（详见 [references/source-doc.md](references/source-doc.md) & [references/text-sources.md](references/text-sources.md)）：

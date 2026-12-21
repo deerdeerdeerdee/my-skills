@@ -1,6 +1,6 @@
 ---
 name: video2agent-cli
-description: Operate the local `video2agent` CLI (`v2a`, v0.7.0+) with `--json` to discover, preview, triage, ingest (including burned-in hardsub OCR), transcribe, run on-demand OCR, extract keyframes, inspect UI motion/events, compare videos, and retrieve timestamped evidence from YouTube, Bilibili, Douyin, or local video files. Use in terminal/IDE agents without a native Video2Agent plugin or MCP server whenever the user shares a video URL/ID, creator profile, playlist, or local recording. When the host already provides a native `video2agent` tool (e.g., DeepSeek Harness) or MCP tools, defer normal tasks there and use this skill only for CLI-only ops (`stats`, `gc`, `frames --out`, `models`, `doctor`). Do NOT use for full multi-video repo knowledge distillation into Markdown docs (use video-knowledge-ingest) or non-video web research (use deep-research).
+description: Operate the local `video2agent` CLI (`v2a`, v0.8.0+) with `--json` to discover, preview, triage, ingest (including burned-in hardsub OCR), transcribe, run on-demand OCR, extract keyframes, inspect UI motion/events, compare videos, and retrieve timestamped evidence from YouTube, Bilibili, Douyin, or local video files. Use in terminal/IDE agents without a native Video2Agent plugin or MCP server whenever the user shares a video URL/ID, creator profile (including Bilibili UID or space URL), playlist, or local recording. When the host already provides a native `video2agent` tool (e.g., DeepSeek Harness) or MCP tools, defer normal tasks there and use this skill only for CLI-only ops (`stats`, `gc`, `frames --out`, `models`, `doctor`). Do NOT use for full multi-video repo knowledge distillation into Markdown docs (use video-knowledge-ingest) or non-video web research (use deep-research).
 ---
 
 # Video2Agent CLI
@@ -9,7 +9,7 @@ Operate the local `video2agent` (`v2a`) Python CLI directly with `--json` via sh
 
 ## Host Routing
 
-If the current host already provides a native `video2agent` tool (e.g. DeepSeek Harness plugin) or connected Video2Agent MCP tools (`video_discover`, `video_ingest`, `video_search`, etc.), prefer those native/MCP tools for normal video tasks. They share the exact same `~/.video2agent` library while serializing ingests through an internal queue, guarding engine updates, and rendering inline frame cards directly in chat (in DSH, use `find(scope:"library")` for in-library full-text search rather than shelling out to `search`).
+If the current host already provides a native `video2agent` tool (e.g. DeepSeek Harness plugin) or connected Video2Agent MCP tools (`video_discover`, `video_ingest`, `video_search`, etc.), prefer those native/MCP tools for normal video tasks. They share the exact same `~/.video2agent` library while serializing ingests through an internal queue, guarding engine updates, and rendering inline frame cards directly in chat (in DSH, use `find(scope:"library", query:"<term>")` for in-library full-text search rather than shelling out to `search`).
 
 Use this shell CLI skill only when:
 - running in a host without the plugin or Video2Agent MCP server (e.g. Antigravity, Codex, Claude Code CLI), or
@@ -17,11 +17,16 @@ Use this shell CLI skill only when:
 
 **Queue safety**: Never run a shell `video2agent ingest` while a host plugin ingest or engine update is active, because bypassing the plugin queue races writes to `~/.video2agent` media cache and `library.db`.
 
+### DSH 0.8 actions
+
+- Bilibili uploads: use `find(creator:"<UID or space URL>")`. Pass only the same creator and returned `next_cursor` as `cursor` for subsequent pages. Keep keyword and date filters local. Stop on completion, blocked access, missing or repeated cursor, or the requested count. Report partial coverage and preserve the cursor for resumption. Listing alone never warrants ingest.
+- One indexed video: use `read(video_id:"<id>", queries:["term1","term2"])` for up to eight distinct terms. Retry only `unsearched_queries` in smaller batches. Check timestamps and frames before citing a match. Use `find(scope:"library", query:"<term>")` across videos.
+
 ## Cross-OS Setup & Pre-flight
 
-`video2agent` is an Apache-2.0 Python CLI (`Harm0ny-AI/Video2Agent`, `v0.7.0+`). Install or upgrade official releases on **Windows / macOS / Linux**:
+`video2agent` is an Apache-2.0 Python CLI (`Harm0ny-AI/Video2Agent`, `v0.8.0+`). Install or upgrade official releases on **Windows / macOS / Linux**:
 
-- **Install FFmpeg + CLI**: install FFmpeg (`winget install Gyan.FFmpeg` / `brew install ffmpeg` / `sudo apt install -y ffmpeg`), then `uv tool install --with "av<17" "video2agent[asr,fast-asr,ocr,browser]"` (`fast-asr` adds 4-tier `sherpa-onnx` local ASR with `sensevoice` ~229 MB default, `parakeet-v3`, `whisper-turbo`, `firered-asr`; `asr` + `av<17` preserves `faster-whisper` compatibility; `0.6.0+` also bundles built-in `lite_ocr` PP-OCRv4 + burned-in subtitle OCR `hardsub_ocr` via `onnxruntime`, and `yt-dlp[default]` with automatic Node JS challenge fallback)
+- **Install FFmpeg + CLI**: install FFmpeg (`winget install Gyan.FFmpeg` / `brew install ffmpeg` / `sudo apt install -y ffmpeg`), then `uv tool install --with "av<17" "video2agent[asr,fast-asr,ocr,browser]>=0.8.0"` (`fast-asr` adds 4-tier `sherpa-onnx` local ASR with `sensevoice` ~229 MB default, `parakeet-v3`, `whisper-turbo`, `firered-asr`; `asr` + `av<17` preserves `faster-whisper` compatibility; `0.6.0+` also bundles built-in `lite_ocr` PP-OCRv4 + burned-in subtitle OCR `hardsub_ocr` via `onnxruntime`, and `yt-dlp[default]` with automatic Node JS challenge fallback)
 - **Sync CLI updates safely**: before running `uv tool upgrade video2agent` on Windows, stop any background local ASR sidecar holding `<v2a-tool-scripts>/pythonw.exe` to avoid file-lock errors, then restart it after `video2agent doctor --json` passes. For `main` builds: `uv tool install --python 3.12 --with "av<17" "video2agent[asr,fast-asr,ocr,browser] @ https://github.com/Harm0ny-AI/Video2Agent/archive/refs/heads/main.zip" --force`.
 - **Sync DSH profiles**: if DeepSeek Harness is installed, update every profile (`desktop`, `headless`, `web`) with `dsh plugin --profile <name> add dsh-video2agent@latest` (or explicit `@<version>` within 24h of a release so pnpm updates `minimumReleaseAgeExclude` instead of staying on the prior version), rather than clicking DSH's pip engine-upgrade button (which bypasses `uv` and may drop `av<17`).
 - **Optional / Settings UI**: `video2agent models setup`, `video2agent ui --no-open`, `video2agent biliauth`, `video2agent douyin login` (persists session under `~/.video2agent/browser-profiles/douyin`)
@@ -40,6 +45,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 | Stage | Command | Key Flags | Purpose |
 |---|---|---|---|
 | **Discover / Resolve** | `video2agent discover "<query>" --json` | `--platform {auto,all,bilibili,douyin,youtube,youtube_bilibili}`, `--uploader`, `--after`, `--before`, `--limit`, `--cookies`, `--no-covers` | Search YouTube/Bilibili/Douyin candidates without downloading |
+| | `video2agent discover --creator "<UID or space URL>" --limit 20 --no-covers --json` | Repeat with `--cursor "<next_cursor>"` for the same creator | Bilibili uploads only. Apply the DSH stopping rules above and deduplicate BV IDs across pages. |
 | | `video2agent resolve "<url>" --json` | `--community`, `--playlist` | Preview title/cover/duration, chapters, Bilibili parts/collections, YouTube playlists, and optional top comments/danmaku without downloading |
 | | `video2agent douyin videos --url "<url-or-sec_uid>" --json` | `--tab {works,likes,favorites}`, `--limit` | List creator's Douyin works for pre-ingest triage |
 | | `video2agent account <action> --json` | `status`, `folders`, `favorites`, `history`, `--folder`, `--limit` | Read Bilibili account library |
@@ -64,7 +70,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 ## Operating Rules
 
-1. **Triage before bulk ingest**: When given a creator URL, collection, playlist, or single video link, preview metadata first (`douyin videos`, `discover`, or `resolve "<url>" --community --playlist --json`), deduct already-indexed items (`list`), filter out irrelevant/out-of-scope videos, and only `ingest` selected items one by one — zero-download preview avoids wasting time and context on off-topic episodes.
+1. **Triage before bulk ingest**: When given a creator URL, collection, playlist, or single video link, preview metadata first (Bilibili `discover --creator`, `douyin videos`, `discover`, or `resolve "<url>" --community --playlist --json`), deduct already-indexed items (`list`), filter out irrelevant/out-of-scope videos, and only `ingest` selected items one by one — zero-download preview avoids wasting time and context on off-topic episodes.
 2. **Short vs. long video reading**:
    - Clips under ~6 minutes: call `video2agent transcript <id> --compact --json` directly.
    - Longer videos: call `video2agent digest <id> --compact --json` first, then paginate `transcript` with `--start` / `--end` or search with `--queries`.

@@ -6,7 +6,9 @@
 
 1. **工具零下载取元数据**：
    - 抖音博主：`video2agent douyin videos --url "<主页或sec_uid>" --limit 300 --json`（可按需用 `video2agent resolve` 零下载补齐时长）。
-   - B 站关键词 / UP 主：`video2agent discover "<关键词>" --platform bilibili --uploader "<UP主>" --limit 20 --json`。
+   - B 站空间链接或 UID：DSH 用 `find(creator:"<UID或空间链接>")`。CLI 用 `video2agent discover --creator "<UID或空间链接>" --limit 20 --no-covers --json`。筛选条件留到本地处理。
+   - 保持同一 UP 主。把 `next_cursor` 传给 `cursor` 或 `--cursor`。按 BV 号去重后再查账本。达到目标或完整列完即停。遇验证、游标缺失或重复时停下。记录已查范围和可用游标。只列目录时到此为止。
+   - B 站关键词加作者名筛选：`video2agent discover "<关键词>" --platform bilibili --uploader "<UP主>" --limit 20 --json`。
    - 单视频 / 合集 / 播放列表预审：`video2agent resolve "<链接>" --community --playlist --json`。
 2. **用账本过滤已处理条目（按需捞回暂缓项）**：
    ```bash
@@ -31,6 +33,8 @@
      ```
 
 ## 第 1 段：快读验真通道（Fast-Scan）与深度精读分流
+
+已入库的长片可按多个词定位原话。DSH 用 `read(video_id:"<id>", queries:["报价","打样"])`。每次最多 8 个不同词。只对 `unsearched_queries` 分批补查。CLI 用 `video2agent search "报价" --queries "打样" --video <id> --compact --json`。回读命中时间前后的原话，再判断适用条件。
 
 本地已有免费语音识别（如 `sensevoice`）且配合免费/低成本模型（如 DSH）时，对档位 2（同题异视角 / 高赞代表作）执行轻量两步：
 

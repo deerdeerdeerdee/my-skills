@@ -29,7 +29,7 @@ Single source of truth for personal reusable AI agent capabilities across **Anti
 | [video-knowledge-ingest](./video-knowledge-ingest) | **CLI + Skill** | Repo-aware video & primary-text learning pipeline with `knowledge-guard` (`kguard`) deterministic gates (`check-anchors`, `check-skill`, `check-handoff`, `setup-repo`) |
 | [deep-research](./deep-research) | Skill | Channel-agnostic, multi-perspective DeepResearch workflow with compressed worker synthesis, adaptive contradiction follow-up, and strict citation auditing |
 | [skill-creator](./skill-creator) | Skill | Cross-OS, cross-Agent, autonomous-first skill creation, refactoring, A/B behavioral benchmarking, routing eval, and quality gating |
-| [video2agent-cli](./video2agent-cli) | Skill | Operate the local `video2agent` CLI (`--json`) for zero-download creator triage, transcription, on-demand OCR, and keyframes |
+| [video2agent-cli](./video2agent-cli) | Skill | Operate the local `video2agent` CLI (`--json`) for paginated Bilibili creator discovery, zero-download triage, transcription, on-demand OCR, and keyframes |
 | [knowledge-kit-bootstrap](./knowledge-kit-bootstrap) | Skill | Cross-OS bootstrap and distribution guide (`uv` + Python >=3.12 + `npx skills add`) without preset domain directories |
 | [layered-documentation-governance](./layered-documentation-governance) | Skill | Converge repository docs with implementation in the same change and retire superseded content |
 | [agent-browser-local](./agent-browser-local) | Skill | Fixed local login profile and mode-selection conventions for the native agent-browser CLI |

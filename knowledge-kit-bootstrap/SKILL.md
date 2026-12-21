@@ -1,6 +1,6 @@
 ---
 name: knowledge-kit-bootstrap
-description: Bootstrap or diagnose the cross-OS Video & Text Knowledge Engineering toolkit (`video2agent` CLI + `uv run` Python >=3.12 guardrails + `npx skills add`) onto a new machine or any existing repository without copying template scripts or pre-creating rigid folders.
+description: Bootstrap or diagnose the cross-OS Video & Text Knowledge Engineering toolkit (`video2agent` CLI + `uv run` Python >=3.12 guardrails + `npx skills add`) onto a new machine or any existing repository without copying template scripts or pre-creating rigid folders. Do NOT use for listing a creator, inspecting a video, or distilling a lesson in an already configured workspace.
 ---
 
 # Knowledge Kit Bootstrap
@@ -24,12 +24,13 @@ Install missing system components per OS (never into bare system Python):
 | **uv** | `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 \| iex"` | `curl -LsSf https://astral.sh/uv/install.sh \| sh` | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
 | **Python >=3.12** | `uv python install 3.12` | `uv python install 3.12` | `uv python install 3.12` |
 | **FFmpeg** | `winget install Gyan.FFmpeg` | `brew install ffmpeg` | `sudo apt install -y ffmpeg` |
-| **Video2Agent** | `uv tool install --with "av<17" "video2agent[asr,fast-asr,ocr,browser]"` | `uv tool install --with "av<17" "video2agent[asr,fast-asr,ocr,browser]"` | `uv tool install --with "av<17" "video2agent[asr,fast-asr,ocr,browser]"` |
+| **Video2Agent** | `uv tool install --with "av<17" "video2agent[asr,fast-asr,ocr,browser]>=0.8.0"` | `uv tool install --with "av<17" "video2agent[asr,fast-asr,ocr,browser]>=0.8.0"` | `uv tool install --with "av<17" "video2agent[asr,fast-asr,ocr,browser]>=0.8.0"` |
 | **knowledge-guard** | `uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"` | `uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"` | `uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git"` |
 
 *(Adding `fast-asr` enables 4-tier `sherpa-onnx` local ASR with `sensevoice` default; pinning `av<17` keeps `faster-whisper` fallback working against PyAV 17+/19—repair via `uv pip install --python <v2a-python> "av<17"`. Windows/macOS also support built-in OS OCR without `[ocr]`.)*
 
 Optional offline/login steps (never bypass CAPTCHA/login checks):
+- For DSH, match the engine and plugin releases across installed profiles. Follow `video2agent-cli` setup and verify creator discovery with `video2agent discover --help` before listing Bilibili uploads.
 - `video2agent models setup` (default `sensevoice` ~229 MB; legacy Whisper models remain compatible) · `video2agent biliauth` · `video2agent douyin login`
 
 ## 2. First-Time Install Into a Target Repository (Run Inside Target Root)
