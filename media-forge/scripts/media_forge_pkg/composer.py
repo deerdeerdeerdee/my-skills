@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import math
 import os
 import struct
@@ -355,6 +356,8 @@ def compose_video(
     trim_specs: list[str | None] | None = None,
     brief_path: Path | None = None,
     audio_mode: str | None = None,
+    manifest_path: Path | None = None,
+    auto_badge: bool = True,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     if not inputs:
@@ -362,6 +365,37 @@ def compose_video(
     if ratio not in VIDEO_RATIOS:
         raise ValueError(f"Unknown ratio '{ratio}'. Choices: {sorted(VIDEO_RATIOS)}")
     width, height = VIDEO_RATIOS[ratio]
+
+    # Resolve per-clip corner-badge stripping from manifest.json when auto_badge=True
+    badged_outputs: set[str] = set()
+    resolved_manifest = manifest_path
+    if resolved_manifest is None and auto_badge and inputs:
+        cand_mf = inputs[0].resolve().parent.parent / "manifest.json"
+        if cand_mf.exists():
+            resolved_manifest = cand_mf
+    if auto_badge and resolved_manifest and resolved_manifest.exists():
+        try:
+            mf_data = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+            for job in mf_data.get("jobs") or []:
+                if isinstance(job, dict) and job.get("has_corner_badge") and job.get("output_path"):
+                    badged_outputs.add(str(Path(str(job["output_path"])).resolve()))
+                    badged_outputs.add(Path(str(job["output_path"])).name)
+        except Exception:
+            pass
+
+    per_clip_strip: list[bool] = []
+    auto_badged_clips: list[str] = []
+    for src in inputs:
+        is_img = src.suffix.lower() in IMAGE_EXTS
+        if is_img:
+            per_clip_strip.append(False)
+        elif strip_corner_badge:
+            per_clip_strip.append(True)
+        elif auto_badge and (str(src.resolve()) in badged_outputs or src.name in badged_outputs):
+            per_clip_strip.append(True)
+            auto_badged_clips.append(src.name)
+        else:
+            per_clip_strip.append(False)
 
     if dry_run:
         return {
@@ -374,6 +408,9 @@ def compose_video(
             "fit_audio": fit_audio,
             "crop_mode": crop_mode,
             "strip_corner_badge": strip_corner_badge,
+            "auto_badge": auto_badge,
+            "auto_badged_clips": auto_badged_clips,
+            "per_clip_strip_badge": per_clip_strip,
             "sharpen": sharpen,
             "crossfade": crossfade,
             "overlay_count": sum(1 for o in (overlay_pngs or []) if o),
@@ -421,7 +458,7 @@ def compose_video(
             cdur = _normalize_clip_to_mp4(
                 ffmpeg, src, norm, width=width, height=height, fps=fps,
                 image_duration=eff_img_dur, ken_burns=not is_card,
-                crop_mode=crop_mode, strip_corner_badge=strip_corner_badge,
+                crop_mode=crop_mode, strip_corner_badge=per_clip_strip[idx],
                 sharpen=sharpen, overlay_png=ov, trim_spec=tspec,
             )
             norm_clips.append((norm, cdur))
@@ -538,6 +575,7 @@ def compose_video(
         "clip_count": len(inputs),
         "source_motion_ratio": source_motion_ratio,
         "max_static_hold_sec": round(max_single_static_sec, 2),
+        "auto_badged_clips": auto_badged_clips,
         "has_voiceover": audio_path is not None and audio_path.exists(),
         "has_bgm": bgm_path is not None and bgm_path.exists(),
         "has_subtitles": srt_path is not None and srt_path.exists(),

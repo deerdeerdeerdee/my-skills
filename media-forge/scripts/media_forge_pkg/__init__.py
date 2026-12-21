@@ -1,3 +1,3 @@
 """media-forge: portable cross-agent AI image & video production engine."""
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"

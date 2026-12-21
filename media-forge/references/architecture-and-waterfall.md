@@ -10,7 +10,25 @@
 
 Keeping orchestration in a standalone CLI + lightweight Skill avoids bloating every conversation with heavy MCP schemas, guarantees identical execution across Antigravity, Claude Code, Codex, and DeepSeek Harness (both interactive and headless), and stays 100% portable across machines.
 
-## 2. User-Local Config (`~/.media-forge/`)
+## 2. Multi-Protocol & Capability-Aware Routing (v0.4.0)
+
+`media-forge` v0.4.0 decouples **Magpie** (interactive MCP + free multi-account pools + LLM routing) from **direct specialist media relays** (dedicated `生图`/`视频`/`image` groups that bypass LLM-key ghost-model failures):
+
+| Protocol | Target Endpoints | Typical Relays |
+| --- | --- | --- |
+| `magpie_image` / `magpie_video` | Local `magpie tool generate_image` / `generate_video` | Free multi-account pools (`ai-studio`, `workbuddy-ai`) & Magpie-hosted image providers |
+| `openai_images` | `POST /v1/images/generations`, `POST /v1/images/edits` (supports `background=transparent`) | GPT-Image 2.5/2.6/Sunburst dedicated image groups |
+| `gemini_native_image` | `POST /v1beta/models/<model>:generateContent` (or `api_style: openai_chat`) | Nano Banana Pro / Gemini 3 Pro Image 1K–8K dedicated groups |
+| `newapi_video` | `POST /v1/videos/generations` (or custom `video_endpoint`) + async poll | Vidu Q4, Seedance 2.0/2.5, Wan 3.0, Kling O3, Grok Video |
+| `openai_video` | `POST /v1/videos` + `GET /v1/videos/{id}` + `/content` download | OpenAI-video-compatible Kling / Grok / Sora relays |
+
+### Four-Stage Routing & Anti-Ghost Probing
+1. **Hard filter**: excludes disabled, `standby_unfunded`, `broken`, `unverified` (unless `--allow-unverified`), cooling, or capability-mismatched channels (`--min-res`, `--no-badge`, `--transparent`, `--with-audio`).
+2. **Tier + Quality/Cost ranking**: drains `T0 -> T1 -> T2 -> T3`; prefers highest `quality_score` for `img.hero`/`vid.cinema` and lowest `real_cost_cny` for `img.batch`/`vid.i2v`/`vid.t2v`.
+3. **Cross-relay diversity failover**: when a channel fails, remaining channels on the same `relay_id` are deprioritized behind untouched relay domains.
+4. **Two-tier probe**: `mf probe --all --preflight` (`$0` auth & group model check) catches ghost models before any call; `mf probe <provider> --live --max-budget-cny 0.5` runs 1 minimal generation and persists measured `max_res`, `has_corner_badge`, and `status: verified` back into `~/.media-forge/config.yaml`.
+
+## 3. User-Local Config (`~/.media-forge/`)
 
 All machine-local paths, custom relays, cooldowns, and keys live outside Git:
 
@@ -26,7 +44,7 @@ All machine-local paths, custom relays, cooldowns, and keys live outside Git:
    - Store the key in `~/.media-forge/secrets.json` (or env var).
    - Add a `newapi_video` provider in `~/.media-forge/config.yaml` with `base_url`, `video_endpoint`, `api_key_env`, `model`, and `est_cost_per_sec_usd`.
 
-## 3. Clean Machine Migration Checklist
+## 4. Clean Machine Migration Checklist
 
 ```bash
 # 1. Install CLI into its own isolated uv tool venv (never shares locks with long-running MCP servers)

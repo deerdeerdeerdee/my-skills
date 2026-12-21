@@ -12,7 +12,13 @@ from pathlib import Path
 from typing import Any
 
 from media_forge_pkg import __version__
-from media_forge_pkg.adapters import execute_image_waterfall, execute_video_waterfall, pull_video_result
+from media_forge_pkg.adapters import (
+    execute_image_waterfall,
+    execute_video_waterfall,
+    probe_provider,
+    pull_video_result,
+    select_candidates,
+)
 from media_forge_pkg.cards import CARD_SIZES, find_headless_browser, render_card
 from media_forge_pkg.composer import (
     AUDIO_BED_MOODS,
@@ -22,7 +28,13 @@ from media_forge_pkg.composer import (
     generate_ambient_bed,
     render_editorial_overlay,
 )
-from media_forge_pkg.config import CooldownStore, detect_magpie_bin, init_home_config, load_config
+from media_forge_pkg.config import (
+    CooldownStore,
+    detect_magpie_bin,
+    init_home_config,
+    load_config,
+    update_provider_state,
+)
 from media_forge_pkg.director import (
     BLUEPRINTS,
     CHANNEL_DEFAULTS,
@@ -152,6 +164,10 @@ def cmd_img_gen(args: argparse.Namespace) -> int:
         ref_images=refs,
         resolution=args.resolution,
         size=args.size,
+        min_res=args.min_res,
+        no_badge=args.no_badge,
+        transparent=args.transparent,
+        allow_unverified=args.allow_unverified,
         dry_run=args.dry_run,
     )
     if args.dry_run:
@@ -168,11 +184,14 @@ def cmd_img_gen(args: argparse.Namespace) -> int:
             "shot_id": args.shot,
             "provider": res.get("provider"),
             "tier": res.get("tier"),
+            "relay_id": res.get("relay_id"),
             "model": res.get("model"),
             "prompt": args.prompt,
             "source_refs": [str(r) for r in refs],
             "output_path": str(actual_path),
             "est_cost_usd": res.get("est_cost_usd", 0.0),
+            "real_cost_cny": res.get("real_cost_cny", 0.0),
+            "has_corner_badge": bool(res.get("has_corner_badge", False)),
             "status": "l1_passed" if l1["passed"] else "l1_flagged",
             "l1_qa": l1,
             "risk_notes": args.risk_notes or "",
@@ -205,6 +224,12 @@ def cmd_vid_submit(args: argparse.Namespace) -> int:
         first_frame=first_frame,
         seconds=args.seconds,
         size=args.size,
+        min_res=args.min_res,
+        no_badge=args.no_badge,
+        with_audio=args.with_audio,
+        require_i2v=(False if args.no_i2v else None),
+        require_t2v=(args.slot == "vid.t2v"),
+        allow_unverified=args.allow_unverified,
         dry_run=args.dry_run,
     )
     if args.dry_run:
@@ -226,12 +251,15 @@ def cmd_vid_submit(args: argparse.Namespace) -> int:
             "shot_id": args.shot,
             "provider": res.get("provider"),
             "tier": res.get("tier"),
+            "relay_id": res.get("relay_id"),
             "model": res.get("model"),
             "prompt": args.prompt,
             "source_refs": [str(first_frame)] if first_frame else [],
             "remote_task_id": res.get("remote_task_id"),
             "output_path": res.get("output_path"),
             "est_cost_usd": res.get("est_cost_usd", 0.0),
+            "real_cost_cny": res.get("real_cost_cny", 0.0),
+            "has_corner_badge": bool(res.get("has_corner_badge", False)),
             "status": res.get("status", "submitted"),
             "l1_qa": qa_res,
             "risk_notes": args.risk_notes or "",
@@ -398,6 +426,8 @@ def cmd_compose(args: argparse.Namespace) -> int:
         trim_specs=trims,
         brief_path=Path(args.brief).resolve() if args.brief else None,
         audio_mode=args.audio_mode,
+        manifest_path=Path(args.manifest).resolve() if args.manifest else None,
+        auto_badge=not args.no_auto_badge,
         dry_run=args.dry_run,
     )
     _emit(res)
@@ -546,6 +576,127 @@ def cmd_critique_record(args: argparse.Namespace) -> int:
     return 0 if res["review"]["verdict"] == "APPROVE" else 1
 
 
+def cmd_channels(args: argparse.Namespace) -> int:
+    cfg = load_config(home_dir=Path(args.home_dir) if args.home_dir else None)
+    cd = CooldownStore(cfg.home_dir)
+    specs = cfg.slot_chain(args.slot) if args.slot else cfg.all_providers()
+    rows: list[dict[str, Any]] = []
+    for sp in specs:
+        if not args.all and (not sp.enabled or sp.status == "broken"):
+            continue
+        cooling = cd.is_cooling(sp.name)
+        rows.append(
+            {
+                "name": sp.name,
+                "status": sp.status,
+                "funded": sp.funded,
+                "enabled": sp.enabled,
+                "tier": sp.tier,
+                "relay_id": sp.effective_relay_id,
+                "group": sp.group_name,
+                "protocol": sp.protocol,
+                "model": sp.model,
+                "cost_cny": sp.estimated_cost_cny(),
+                "quality": sp.quality_score,
+                "secret_ready": True if not sp.api_key_env else bool(sp.api_key),
+                "cooling": bool(cooling),
+                "capabilities": sp.capabilities,
+                "verified_at": sp.verified_at,
+                "probe_notes": sp.probe_notes,
+            }
+        )
+    if args.slot and args.preview_route:
+        elig, skipped = select_candidates(cfg, slot_or_provider=args.slot, cooldowns=cd, dry_run=True)
+        _emit({
+            "slot": args.slot,
+            "ranked_active": [s.name for s in elig],
+            "skipped": skipped,
+            "channels": rows,
+        })
+        return 0
+    _emit({"count": len(rows), "slots": cfg.raw.get("slots") or {}, "channels": rows})
+    return 0
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    cfg = load_config(home_dir=Path(args.home_dir) if args.home_dir else None)
+    mode = "live" if args.live else "preflight"
+    if args.all:
+        targets = [sp.name for sp in cfg.all_providers() if sp.enabled]
+    elif args.slot:
+        targets = [sp.name for sp in cfg.slot_chain(args.slot)]
+    elif args.provider:
+        targets = [args.provider]
+    else:
+        raise ValueError("Specify a provider name, --slot <slot>, or --all.")
+
+    results: list[dict[str, Any]] = []
+    spent_cny = 0.0
+    for pname in targets:
+        remaining = max(0.0, round(args.max_budget_cny - spent_cny, 4))
+        rep = probe_provider(
+            cfg,
+            pname,
+            mode=mode,
+            max_budget_cny=remaining,
+            save=not args.no_save,
+            poll_timeout_sec=args.poll_timeout,
+        )
+        spent_cny = round(spent_cny + float(rep.get("cost_cny") or 0.0), 4)
+        results.append(rep)
+
+    ok_count = sum(1 for r in results if r.get("ok"))
+    _emit({
+        "mode": mode,
+        "total": len(results),
+        "ok": ok_count,
+        "total_est_spend_cny": spent_cny,
+        "results": results,
+    })
+    return 0 if ok_count == len(results) else 1
+
+
+def _parse_bool_flag(val: str | None) -> bool | None:
+    if val is None:
+        return None
+    low = val.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Expected true/false, got '{val}'")
+
+
+def cmd_channel_set(args: argparse.Namespace) -> int:
+    cfg = load_config(home_dir=Path(args.home_dir) if args.home_dir else None)
+    cap_updates: dict[str, Any] = {}
+    if args.max_res is not None:
+        cap_updates["max_res"] = args.max_res
+    if args.has_corner_badge is not None:
+        cap_updates["has_corner_badge"] = _parse_bool_flag(args.has_corner_badge)
+    if args.supports_transparent is not None:
+        cap_updates["supports_transparent"] = _parse_bool_flag(args.supports_transparent)
+    updated = update_provider_state(
+        cfg,
+        args.provider,
+        status=args.status,
+        funded=_parse_bool_flag(args.funded),
+        enabled=_parse_bool_flag(args.enabled),
+        probe_notes=args.notes,
+        capability_updates=cap_updates or None,
+        save=True,
+    )
+    _emit({
+        "updated": updated.name,
+        "status": updated.status,
+        "funded": updated.funded,
+        "enabled": updated.enabled,
+        "capabilities": updated.capabilities,
+        "probe_notes": updated.probe_notes,
+    })
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="mf", description="media-forge: cross-agent AI image & video production CLI")
     p.add_argument("--home-dir", default=None, help="Override ~/.media-forge config directory")
@@ -586,6 +737,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ig.add_argument("--ref", action="append", default=[])
     p_ig.add_argument("--resolution", default=None)
     p_ig.add_argument("--size", default=None)
+    p_ig.add_argument("--min-res", type=int, default=None, help="Minimum pixel resolution capability (e.g. 2048, 4096)")
+    p_ig.add_argument("--transparent", action="store_true", help="Route only to channels supporting transparent PNG backgrounds")
+    p_ig.add_argument("--no-badge", action="store_true", help="Skip channels known to stamp corner watermarks/badges")
+    p_ig.add_argument("--allow-unverified", action="store_true", help="Allow unverified channels in slot routing")
     p_ig.add_argument("--out", default=None)
     p_ig.add_argument("--shot", default=None)
     p_ig.add_argument("--max-budget", type=float, default=None)
@@ -598,11 +753,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_vs = sub.add_parser("vid-submit", help="Generate/submit a video through the quota waterfall + QA contact sheet")
     p_vs.add_argument("workspace")
-    p_vs.add_argument("--slot", default="vid.i2v", help="Intent slot (vid.i2v, vid.cinema) or explicit provider name")
+    p_vs.add_argument("--slot", default="vid.i2v", help="Intent slot (vid.i2v, vid.cinema, vid.t2v) or explicit provider name")
     p_vs.add_argument("--prompt", required=True)
     p_vs.add_argument("--image", default=None, help="Optional first-frame reference image for I2V")
     p_vs.add_argument("--seconds", type=int, default=5)
     p_vs.add_argument("--size", default=None)
+    p_vs.add_argument("--min-res", type=int, default=None, help="Minimum video height capability (e.g. 1080 skips 720p pools)")
+    p_vs.add_argument("--no-badge", action="store_true", help="Skip channels that stamp platform corner badges (e.g. AI生成)")
+    p_vs.add_argument("--with-audio", action="store_true", help="Route only to channels supporting native audio generation")
+    p_vs.add_argument("--no-i2v", action="store_true", help="Do not require I2V capability")
+    p_vs.add_argument("--allow-unverified", action="store_true", help="Allow unverified channels in slot routing")
     p_vs.add_argument("--out", default=None)
     p_vs.add_argument("--shot", default=None)
     p_vs.add_argument("--max-budget", type=float, default=None)
@@ -708,6 +868,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--trims", nargs="*", default=None, help="Per-clip start:end trim specs in seconds (e.g. 0.2:4.2 or 'none')")
     p_cmp.add_argument("--brief", default=None, help="Optional creative_brief.json to enforce commercial L1 anti-PPT gate")
     p_cmp.add_argument("--audio-mode", default=None)
+    p_cmp.add_argument("--manifest", default=None, help="Optional manifest.json for automatic per-clip corner-badge stripping")
+    p_cmp.add_argument("--no-auto-badge", action="store_true", help="Disable automatic per-clip corner-badge stripping from manifest")
     p_cmp.add_argument("--out", required=True)
     p_cmp.add_argument("--dry-run", action="store_true")
     p_cmp.set_defaults(func=cmd_compose)
@@ -806,6 +968,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--action", action="append", default=[])
     p_cr.add_argument("--loop", type=int, default=1)
     p_cr.set_defaults(func=cmd_critique_record)
+
+    p_ch = sub.add_parser("channels", help="List configured media channels, capabilities, costs, and health status")
+    p_ch.add_argument("--slot", default=None, help="Filter by semantic intent slot (img.hero, img.batch, vid.i2v, vid.cinema, vid.t2v)")
+    p_ch.add_argument("--all", action="store_true", help="Include disabled and broken channels")
+    p_ch.add_argument("--preview-route", action="store_true", help="Show ranked active order and skip reasons for --slot")
+    p_ch.set_defaults(func=cmd_channels)
+
+    p_pr = sub.add_parser("probe", help="Two-tier channel verification: L0 preflight ($0) or L1 minimal live test")
+    p_pr.add_argument("provider", nargs="?", default=None, help="Explicit provider name to probe")
+    p_pr.add_argument("--slot", default=None, help="Probe all providers in a slot")
+    p_pr.add_argument("--all", action="store_true", help="Probe all enabled providers")
+    p_pr.add_argument("--preflight", action="store_true", help="L0 zero-cost auth & group model preflight (default)")
+    p_pr.add_argument("--live", action="store_true", help="L1 minimal real generation probe respecting --max-budget-cny")
+    p_pr.add_argument("--max-budget-cny", type=float, default=0.5, help="Hard total RMB cap for --live probes (default 0.5)")
+    p_pr.add_argument("--poll-timeout", type=int, default=240, help="Max seconds to poll async video live probes")
+    p_pr.add_argument("--no-save", action="store_true", help="Do not persist measured status/capabilities back to config.yaml")
+    p_pr.set_defaults(func=cmd_probe)
+
+    p_cs = sub.add_parser("channel-set", help="Update a channel's funded/enabled/status/capability flags in config.yaml")
+    p_cs.add_argument("provider")
+    p_cs.add_argument("--status", default=None, choices=["verified", "unverified", "standby_unfunded", "broken"])
+    p_cs.add_argument("--funded", default=None, help="true or false")
+    p_cs.add_argument("--enabled", default=None, help="true or false")
+    p_cs.add_argument("--max-res", type=int, default=None)
+    p_cs.add_argument("--has-corner-badge", default=None, help="true or false")
+    p_cs.add_argument("--supports-transparent", default=None, help="true or false")
+    p_cs.add_argument("--notes", default=None)
+    p_cs.set_defaults(func=cmd_channel_set)
 
     return p
 

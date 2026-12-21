@@ -12,10 +12,15 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from media_forge_pkg.adapters import _normalize_magpie_video_size, execute_image_waterfall, execute_video_waterfall
+from media_forge_pkg.adapters import (
+    _normalize_magpie_video_size,
+    execute_image_waterfall,
+    execute_video_waterfall,
+    probe_provider,
+)
 from media_forge_pkg.cards import render_card, render_card_html
 from media_forge_pkg.composer import compose_video
-from media_forge_pkg.config import CooldownStore, load_config
+from media_forge_pkg.config import CooldownStore, ForgeConfig, load_config, save_config
 from media_forge_pkg.director import PlaybookStore, create_creative_brief, prepare_critic_packet, record_critic_verdict
 from media_forge_pkg.manifest import GuardrailError, WorkspaceManifest
 from media_forge_pkg.post_ops import pack_image
@@ -298,6 +303,160 @@ class MediaForgeTests(unittest.TestCase):
             store.retire("asmr-cnc-closeup", reason="replaced_by_4k_pov")
             self.assertEqual(store.list_all(), {})
             self.assertIn("asmr-cnc-closeup", store.list_all(include_retired=True))
+
+    def test_v04_capability_routing_and_cross_relay_failover(self) -> None:
+        with TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            raw = {
+                "schema_version": 2,
+                "magpie": {"bin": "magpie", "gateway_url": "http://127.0.0.1:3425"},
+                "cooldown_minutes": {"rate_limit": 30, "error": 15, "balance": 180},
+                "slots": {
+                    "vid.cinema": ["free_kling_720", "relay_a_1080", "relay_a_1080_alt", "relay_b_1080", "standby_unfunded_1080"],
+                    "img.hero": ["img_opaque", "img_transparent"],
+                },
+                "providers": {
+                    "free_kling_720": {
+                        "protocol": "magpie_video", "model": "workbuddy/kling3", "tier": "T1_free_pool",
+                        "relay_id": "magpie-wb", "real_cost_cny": 0.0, "quality_score": 84,
+                        "status": "verified", "funded": True,
+                        "capabilities": {"max_res": 720, "supports_i2v": True, "has_corner_badge": True, "max_seconds": 10},
+                    },
+                    "relay_a_1080": {
+                        "protocol": "newapi_video", "base_url": "https://a.example", "model": "vidu-q4",
+                        "tier": "T3_specialist_video", "relay_id": "relay-a", "real_cost_cny": 1.12, "quality_score": 92,
+                        "status": "verified", "funded": True,
+                        "capabilities": {"max_res": 1080, "supports_i2v": True, "has_corner_badge": False, "max_seconds": 8},
+                    },
+                    "relay_a_1080_alt": {
+                        "protocol": "newapi_video", "base_url": "https://a.example", "model": "wan-1080p",
+                        "tier": "T3_specialist_video", "relay_id": "relay-a", "real_cost_cny": 1.50, "quality_score": 91,
+                        "status": "verified", "funded": True,
+                        "capabilities": {"max_res": 1080, "supports_i2v": True, "has_corner_badge": False, "max_seconds": 8},
+                    },
+                    "relay_b_1080": {
+                        "protocol": "openai_video", "base_url": "https://b.example", "model": "kling-v3",
+                        "tier": "T3_specialist_video", "relay_id": "relay-b", "real_cost_cny": 1.15, "quality_score": 90,
+                        "status": "verified", "funded": True,
+                        "capabilities": {"max_res": 1080, "supports_i2v": True, "has_corner_badge": False, "max_seconds": 10},
+                    },
+                    "standby_unfunded_1080": {
+                        "protocol": "newapi_video", "base_url": "https://c.example", "model": "seedance",
+                        "tier": "T3_specialist_video", "relay_id": "relay-c", "real_cost_cny": 0.50, "quality_score": 95,
+                        "status": "standby_unfunded", "funded": False,
+                        "capabilities": {"max_res": 1080, "supports_i2v": True, "has_corner_badge": False, "max_seconds": 10},
+                    },
+                    "img_opaque": {
+                        "protocol": "magpie_image", "model": "nb3", "tier": "T1_free_pool",
+                        "relay_id": "r1", "real_cost_cny": 0.0, "quality_score": 92,
+                        "status": "verified", "funded": True,
+                        "capabilities": {"max_res": 2048, "supports_transparent": False},
+                    },
+                    "img_transparent": {
+                        "protocol": "openai_images", "base_url": "https://img.example", "model": "gpt-image-2.6",
+                        "tier": "T2_paid_relay", "relay_id": "r2", "real_cost_cny": 0.12, "quality_score": 94,
+                        "status": "verified", "funded": True,
+                        "capabilities": {"max_res": 4096, "supports_transparent": True},
+                    },
+                },
+            }
+            cfg = ForgeConfig(home_dir=home, raw=raw, secrets={})
+            out_vid = Path(td) / "v.mp4"
+
+            # 1. --min-res 1080 --no-badge skips free_kling_720 and standby_unfunded_1080;
+            #    when relay_a_1080 fails, cross-relay diversity jumps to relay_b_1080 BEFORE relay_a_1080_alt!
+            tried: list[str] = []
+
+            def fake_vid_runner(spec):
+                tried.append(spec.name)
+                if spec.name == "relay_a_1080":
+                    raise RuntimeError("503 relay-a overloaded")
+                out_vid.write_bytes(b"mp4")
+                return {"status": "completed", "output_path": str(out_vid)}
+
+            res = execute_video_waterfall(
+                cfg, slot_or_provider="vid.cinema", prompt="macro pan", out_path=out_vid,
+                min_res=1080, no_badge=True, runner_fn=fake_vid_runner,
+            )
+            self.assertEqual(tried, ["relay_a_1080", "relay_b_1080"])
+            self.assertEqual(res["provider"], "relay_b_1080")
+            self.assertFalse(res["has_corner_badge"])
+
+            # 2. --transparent skips free opaque provider and selects img_transparent
+            res_img = execute_image_waterfall(
+                cfg, slot_or_provider="img.hero", prompt="icon", out_path=Path(td) / "i.png",
+                transparent=True, dry_run=True,
+            )
+            self.assertEqual(res_img["provider"], "img_transparent")
+            self.assertEqual(res_img["payload"].get("background"), "transparent")
+
+    def test_v04_two_tier_probe_and_config_persistence(self) -> None:
+        with TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            raw = {
+                "schema_version": 2,
+                "magpie": {"bin": "magpie", "gateway_url": "http://127.0.0.1:3425"},
+                "slots": {"img.hero": ["cheap_img", "expensive_img"]},
+                "providers": {
+                    "cheap_img": {
+                        "protocol": "openai_images", "base_url": "https://ok.example", "model": "gpt-image-2.6",
+                        "tier": "T2_paid_relay", "relay_id": "ok", "real_cost_cny": 0.08,
+                        "status": "unverified", "funded": True, "capabilities": {"max_res": 1024},
+                    },
+                    "expensive_img": {
+                        "protocol": "openai_images", "base_url": "https://ok.example", "model": "gpt-image-max",
+                        "tier": "T2_paid_relay", "relay_id": "ok", "real_cost_cny": 2.50,
+                        "status": "unverified", "funded": True, "capabilities": {"max_res": 4096},
+                    },
+                },
+            }
+            cfg = ForgeConfig(home_dir=home, raw=raw, secrets={})
+            save_config(cfg)
+
+            # L0 preflight ($0)
+            pre = probe_provider(cfg, "cheap_img", mode="preflight", preflight_fn=lambda sp: {"ok": True, "http_status": 200, "note": "synthetic ok"})
+            self.assertTrue(pre["ok"])
+            self.assertEqual(pre["cost_cny"], 0.0)
+
+            # L1 live budget guard refuses expensive_img
+            over = probe_provider(cfg, "expensive_img", mode="live", max_budget_cny=0.50)
+            self.assertFalse(over["ok"])
+            self.assertIn("over_budget", over["skipped"])
+
+            # L1 live probe measures real image resolution and persists status=verified to config.yaml
+            def fake_live(spec, out_path: Path):
+                _make_sample_image(out_path, size=(2048, 2048))
+                return {"output_path": str(out_path), "width": 2048, "height": 2048}
+
+            live = probe_provider(cfg, "cheap_img", mode="live", max_budget_cny=0.50, live_fn=fake_live)
+            self.assertTrue(live["ok"])
+            reloaded = load_config(home_dir=home, include_home=True)
+            sp = reloaded.get_provider("cheap_img")
+            self.assertEqual(sp.status, "verified")
+            self.assertEqual(sp.cap("max_res"), 2048)
+            self.assertTrue(bool(sp.verified_at))
+
+    def test_v04_compose_auto_badge_from_manifest(self) -> None:
+        with TemporaryDirectory() as td:
+            ws_dir = Path(td) / "ws"
+            ws = WorkspaceManifest(ws_dir, profile="foreign-trade")
+            ws.init_dirs()
+            badged_clip = ws_dir / "candidates" / "clip_kling.mp4"
+            clean_clip = ws_dir / "candidates" / "clip_vidu.mp4"
+            badged_clip.write_bytes(b"fake1")
+            clean_clip.write_bytes(b"fake2")
+            ws.record_job({"job_id": "v1", "output_path": str(badged_clip), "has_corner_badge": True})
+            ws.record_job({"job_id": "v2", "output_path": str(clean_clip), "has_corner_badge": False})
+
+            res = compose_video(
+                inputs=[badged_clip, clean_clip],
+                out_path=ws_dir / "deliverables" / "final.mp4",
+                manifest_path=ws_dir / "manifest.json",
+                auto_badge=True,
+                dry_run=True,
+            )
+            self.assertEqual(res["per_clip_strip_badge"], [True, False])
+            self.assertEqual(res["auto_badged_clips"], ["clip_kling.mp4"])
 
 
 if __name__ == "__main__":
