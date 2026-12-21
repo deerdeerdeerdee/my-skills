@@ -108,6 +108,8 @@ def resolve_route(
             if bool(wp.get("allow_headless_readonly_fallback")) and sys_browser and chosen_warm_profile:
                 warm_lock = str(wp.get("headless_lock_scope") or "resource:warm-chrome").strip() or "resource:warm-chrome"
                 auto_close = bool(wp.get("auto_close_window", True))
+                readonly_transport = str(wp.get("readonly_transport") or "uia_no_cdp").strip() or "uia_no_cdp"
+                isolated_name = str(wp.get("isolated_named_profile") or "agent-hands-warm").strip() or "agent-hands-warm"
                 return {
                     "capability": cap,
                     "mode": "headless",
@@ -119,6 +121,9 @@ def resolve_route(
                     "lock_scope": warm_lock,
                     "allow_foreground": True,
                     "readonly_only": True,
+                    "readonly_transport": readonly_transport,
+                    "cdp_attach_existing_profile": False,
+                    "isolated_named_profile": isolated_name,
                     "auto_close_window": auto_close,
                     "keep_tabs_on_block": False,
                     "detached": True,
@@ -127,9 +132,12 @@ def resolve_route(
                     "notes": (
                         "Opt-in Tier-3 read-only fallback after headless agent-browser and gw_fetch fail: "
                         "claim lock_scope, snapshot Chrome window_ids, launch allowlisted warm Chrome via "
-                        "`agent-hands open-warm`, bind ONLY the newly created window_id via cua-driver, "
+                        "`agent-hands open-warm`, read ONLY the newly created window_id via Windows UIA "
+                        "(`page(get_text/query_dom)` + `get_window_state`/`click(element_token)` — NEVER call "
+                        "`browser_prepare(existing_profile)` CDP attach, so Chrome never shows 'Allow remote debugging?'), "
                         "auto-dismiss cookie banners, and close ONLY that window_id via `agent-hands close-window` "
-                        "when done or on real CAPTCHA/login."
+                        "when done or on real CAPTCHA/login. For complex CDP writes needing persistent cookies with zero "
+                        f"Chrome prompt, use `browser_prepare(allow_launch=True, profile={{'mode':'isolated_named','name':'{isolated_name}'}})`."
                     ),
                 }
             pub = resolve_route("cap:web-public-batch", mode="headless", config=cfg, probe=pr)

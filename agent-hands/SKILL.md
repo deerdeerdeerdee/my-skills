@@ -62,6 +62,9 @@ agent-hands set-warm-policy --allow-headless-readonly --auto-close --lock-scope 
 
 - **Zero hard dependencies**: Missing `ego-browser`, `cua-driver`, or `agent-browser` never crashes routing; run `agent-hands doctor --json` for OS-specific install commands.
 - **Strict profile allowlist**: `open-warm` permits only profiles listed in `warm_profiles.allowed` and rejects any profile in `warm_profiles.forbidden`.
+- **Zero Chrome remote-debugging popups (`uia_no_cdp` vs. `isolated_named`)**:
+  - When reading an allowlisted everyday `Default` warm Chrome window opened by `open-warm`, use Windows UIA (`page(get_text/query_dom)` + `get_window_state` + `click(element_token)` for cookie banners/tabs) and **do NOT call `browser_prepare(existing_profile)` CDP attach** — this avoids Chrome 136+'s native "Allow remote debugging?" dialog and 30-min idle expiry completely.
+  - When complex CDP-level `browser_click`/`browser_type` automation with persistent cookies is truly required, launch a reusable driver-owned profile via `browser_prepare(allow_launch=True, profile={"mode":"isolated_named","name":"agent-hands-warm"})` (separate `--user-data-dir`, zero Chrome remote-debugging popup, never touches everyday `Default` profile).
 - **Auto-dismiss routine banners (NEVER escalate as human gates)**: Cookie/GDPR consent banners (`Accept all`, `Allow all`, `Agree`, `Alle akzeptieren`, `Tout accepter`, `すべて同意`, Google `consent.google.com`), region/currency popups, and newsletter overlays are NOT anti-bot challenges — click accept/close automatically and continue.
 - **Never bypass genuine security gates**: Stop only at genuine password login, 2FA, QR scan, payment, or interactive CAPTCHA/Turnstile/slider prompts and hand off cleanly (closing the temp window first in unattended runs).
 - **No repo pollution**: Never commit `~/.agent-hands/config.json`, Chrome cookies, or local executable paths into project repositories.

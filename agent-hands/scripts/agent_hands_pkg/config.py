@@ -59,6 +59,8 @@ def default_config(os_name: str | None = None) -> dict[str, Any]:
             "allow_headless_readonly_fallback": False,
             "headless_lock_scope": "resource:warm-chrome",
             "auto_close_window": True,
+            "readonly_transport": "uia_no_cdp",
+            "isolated_named_profile": "agent-hands-warm",
         },
         "headless": {
             "engine": "agent-browser",
