@@ -36,6 +36,67 @@ def _win_cmd_quote(val: str) -> str:
     return '"' + str(val).replace('"', '""') + '"'
 
 
+def _win_list_chromium_hwnds() -> list[int]:
+    """List visible top-level Chromium window HWNDs (excluding invisible helper windows)."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    found: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _enum_cb(hwnd: int, _lparam: int) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        if user32.GetWindowTextLengthW(hwnd) <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, buf, 256)
+        if (buf.value or "").startswith("Chrome_WidgetWin_"):
+            found.append(int(hwnd))
+        return True
+
+    user32.EnumWindows(_enum_cb, 0)
+    return found
+
+
+def _win_get_foreground_hwnd() -> int:
+    import ctypes
+
+    return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+
+
+def _win_send_to_bottom_and_restore(new_hwnds: list[int], prev_foreground_hwnd: int) -> dict[str, Any]:
+    """Push newly created Chromium HWNDs to HWND_BOTTOM (non-minimized) and restore previous foreground."""
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    hwnd_bottom = 1
+    swp_nosize = 0x0001
+    swp_nomove = 0x0002
+    swp_noactivate = 0x0010
+    flags = swp_nosize | swp_nomove | swp_noactivate
+
+    lowered: list[int] = []
+    for hwnd in new_hwnds:
+        if user32.IsWindow(hwnd):
+            if user32.SetWindowPos(hwnd, hwnd_bottom, 0, 0, 0, 0, flags):
+                lowered.append(int(hwnd))
+
+    restored_fg = False
+    if prev_foreground_hwnd and prev_foreground_hwnd not in new_hwnds and user32.IsWindow(prev_foreground_hwnd):
+        try:
+            restored_fg = bool(user32.SetForegroundWindow(prev_foreground_hwnd))
+        except Exception:
+            restored_fg = False
+
+    return {
+        "lowered_window_ids": lowered,
+        "restored_foreground": restored_fg,
+        "previous_foreground_hwnd": int(prev_foreground_hwnd or 0),
+    }
+
+
 def open_warm_window(
     urls: list[str],
     *,
@@ -43,10 +104,14 @@ def open_warm_window(
     config: dict[str, Any] | None = None,
     home_dir: Path | None = None,
     dry_run: bool = False,
+    background: bool = False,
     os_name: str | None = None,
     runner_fn: Callable[..., Any] | None = None,
     popen_fn: Callable[..., Any] | None = None,
     path_exists: Callable[[str], bool] | None = None,
+    win_list_fn: Callable[[], list[int]] | None = None,
+    win_fg_fn: Callable[[], int] | None = None,
+    win_lower_fn: Callable[[list[int], int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Open URLs in a new detached window of an allowlisted warm Chrome profile."""
     cfg = config or {}
@@ -77,6 +142,7 @@ def open_warm_window(
             "urls": clean_urls,
             "command": chrome_args,
             "detached": True,
+            "background": bool(background),
             "note": "Dry-run only; no window launched.",
         }
 
@@ -101,6 +167,18 @@ def open_warm_window(
             "stdin": subprocess.DEVNULL,
             "creationflags": _CREATE_NO_WINDOW,
         }
+        before_hwnds: set[int] = set()
+        prev_fg = 0
+        if background or win_list_fn is not None:
+            list_fn = win_list_fn or _win_list_chromium_hwnds
+            fg_fn = win_fg_fn or _win_get_foreground_hwnd
+            try:
+                before_hwnds = set(list_fn())
+                prev_fg = int(fg_fn() or 0)
+            except Exception:
+                before_hwnds = set()
+                prev_fg = 0
+
         r_create = run(
             ["schtasks", "/Create", "/TN", task_name, "/TR", str(cmd_file), "/SC", "ONCE", "/ST", "23:59", "/F"],
             **kwargs,
@@ -109,13 +187,37 @@ def open_warm_window(
             err = (getattr(r_create, "stderr", "") or getattr(r_create, "stdout", "")).strip()
             raise RuntimeError(f"schtasks /Create failed: {err}")
         r_run = run(["schtasks", "/Run", "/TN", task_name], **kwargs)
-        if runner_fn is None:
+
+        new_hwnds: list[int] = []
+        lower_info: dict[str, Any] = {}
+        if getattr(r_run, "returncode", 1) == 0 and (background or win_list_fn is not None):
+            list_fn = win_list_fn or _win_list_chromium_hwnds
+            lower_fn = win_lower_fn or _win_send_to_bottom_and_restore
+            max_polls = 30 if runner_fn is None else 2
+            for _ in range(max_polls):
+                if runner_fn is None:
+                    time.sleep(0.15)
+                try:
+                    cur = list_fn()
+                except Exception:
+                    cur = []
+                diff = [h for h in cur if h not in before_hwnds]
+                if diff:
+                    new_hwnds = diff
+                    if background:
+                        try:
+                            lower_info = lower_fn(new_hwnds, prev_fg)
+                        except Exception as exc:
+                            lower_info = {"error": str(exc)}
+                    break
+        elif runner_fn is None:
             time.sleep(2.5)
+
         run(["schtasks", "/Delete", "/TN", task_name, "/F"], **kwargs)
         if getattr(r_run, "returncode", 1) != 0:
             err = (getattr(r_run, "stderr", "") or getattr(r_run, "stdout", "")).strip()
             raise RuntimeError(f"schtasks /Run failed: {err}")
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "dry_run": False,
             "os": norm_os,
@@ -123,10 +225,20 @@ def open_warm_window(
             "executable": chrome_bin,
             "urls": clean_urls,
             "detached": True,
+            "background": bool(background),
             "launcher": "schtasks_escape",
             "task_name": task_name,
-            "note": "Detached warm Chrome window launched via one-shot schtasks; will not auto-close on idle. Bind via cua-driver list_windows.",
+            "note": (
+                "Detached warm Chrome window launched and pushed to HWND_BOTTOM (non-minimized) with foreground restored."
+                if background
+                else "Detached warm Chrome window launched via one-shot schtasks; will not auto-close on idle. Bind via cua-driver list_windows."
+            ),
         }
+        if new_hwnds:
+            out["new_window_ids"] = new_hwnds
+        if lower_info:
+            out["background_result"] = lower_info
+        return out
 
     popen = popen_fn or subprocess.Popen
     proc = popen(

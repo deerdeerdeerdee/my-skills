@@ -143,6 +143,7 @@ def _cmd_open_warm(args: argparse.Namespace) -> int:
             config=cfg,
             home_dir=home_dir,
             dry_run=bool(args.dry_run),
+            background=bool(args.background),
         )
     except (PermissionError, ValueError, FileNotFoundError, RuntimeError) as exc:
         _emit({"ok": False, "error": str(exc)}, args.json)
@@ -224,6 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_open = sub.add_parser("open-warm", help="Open URLs in a detached new window of an allowlisted warm Chrome profile")
     p_open.add_argument("--profile", default="", help="Allowlisted Chrome profile directory name")
     p_open.add_argument("--urls", nargs="+", required=True, help="One or more http/https URLs")
+    p_open.add_argument("--background", action="store_true", help="Push newly created window to HWND_BOTTOM (non-minimized) and restore previous foreground window")
     p_open.add_argument("--dry-run", action="store_true")
     p_open.add_argument("--home", default="", help="Override config home dir")
     p_open.add_argument("--json", action="store_true")

@@ -49,6 +49,7 @@ agent-hands profiles --json
 
 # 6. Launch a detached warm Chrome window (escapes Job Object on Windows; rejects forbidden profiles)
 agent-hands open-warm --profile Default --urls "https://example.com" --json
+agent-hands open-warm --profile Default --background --urls "https://example.com" --json  # push to HWND_BOTTOM + restore foreground + return new_window_ids
 agent-hands open-warm --profile Default --urls "https://example.com" --dry-run --json
 
 # 7. Close ONLY the exact newly created Chromium window_id (never touches user's sibling windows)

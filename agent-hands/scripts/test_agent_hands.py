@@ -207,6 +207,7 @@ class TestAgentHandsRouter(unittest.TestCase):
         self.assertEqual(r_opt["profile_dir"], "Default")
         self.assertEqual(r_opt["lock_scope"], "resource:warm-chrome")
         self.assertTrue(r_opt["readonly_only"])
+        self.assertTrue(r_opt["launch_background"])
         self.assertEqual(r_opt["readonly_transport"], "uia_no_cdp")
         self.assertFalse(r_opt["cdp_attach_existing_profile"])
         self.assertEqual(r_opt["isolated_named_profile"], "agent-hands-warm")
@@ -311,6 +312,43 @@ class TestAgentHandsLauncher(unittest.TestCase):
             self.assertEqual(len(cmd_files), 1)
             self.assertIn("--new-window", cmd_files[0].read_text(encoding="utf-8"))
 
+    def test_windows_schtasks_launch_background_lowers_only_new_hwnd(self) -> None:
+        calls: list[list[str]] = []
+        poll_seq = [[1001], [1001, 2002]]
+        lowered_calls: list[tuple[list[int], int]] = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="SUCCESS", stderr="")
+
+        def fake_list():
+            return poll_seq.pop(0) if poll_seq else [1001, 2002]
+
+        def fake_lower(hwnds, prev_fg):
+            lowered_calls.append((list(hwnds), prev_fg))
+            return {"lowered_window_ids": list(hwnds), "restored_foreground": True, "previous_foreground_hwnd": prev_fg}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res = open_warm_window(
+                ["https://example.com"],
+                profile_dir="Default",
+                config=self._cfg(),
+                home_dir=Path(tmp),
+                dry_run=False,
+                background=True,
+                os_name="windows",
+                runner_fn=fake_run,
+                path_exists=lambda _: True,
+                win_list_fn=fake_list,
+                win_fg_fn=lambda: 9999,
+                win_lower_fn=fake_lower,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["background"])
+            self.assertEqual(res["new_window_ids"], [2002])
+            self.assertEqual(lowered_calls, [([2002], 9999)])
+            self.assertTrue(res["background_result"]["restored_foreground"])
+
     def test_posix_setsid_launch_mocked(self) -> None:
         captured: dict = {}
 
@@ -386,9 +424,11 @@ class TestAgentHandsCLI(unittest.TestCase):
 
                 buf3 = io.StringIO()
                 with redirect_stdout(buf3):
-                    rc3 = cli.main(["open-warm", "--home", str(hdir), "--profile", "Default", "--urls", "https://example.com", "--dry-run", "--json"])
+                    rc3 = cli.main(["open-warm", "--home", str(hdir), "--profile", "Default", "--background", "--urls", "https://example.com", "--dry-run", "--json"])
                 self.assertEqual(rc3, 0)
-                self.assertTrue(json.loads(buf3.getvalue())["ok"])
+                out3 = json.loads(buf3.getvalue())
+                self.assertTrue(out3["ok"])
+                self.assertTrue(out3["background"])
 
                 buf4 = io.StringIO()
                 with redirect_stdout(buf4):

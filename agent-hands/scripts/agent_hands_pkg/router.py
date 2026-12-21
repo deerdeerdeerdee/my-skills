@@ -120,6 +120,7 @@ def resolve_route(
                     "profile_dir": chosen_warm_profile,
                     "lock_scope": warm_lock,
                     "allow_foreground": True,
+                    "launch_background": True,
                     "readonly_only": True,
                     "readonly_transport": readonly_transport,
                     "cdp_attach_existing_profile": False,
@@ -131,8 +132,9 @@ def resolve_route(
                     "fallback_chain": ["cap:human-gate-ondemand"],
                     "notes": (
                         "Opt-in Tier-3 read-only fallback after headless agent-browser and gw_fetch fail: "
-                        "claim lock_scope, snapshot Chrome window_ids, launch allowlisted warm Chrome via "
-                        "`agent-hands open-warm`, read ONLY the newly created window_id via Windows UIA "
+                        "claim lock_scope, launch allowlisted warm Chrome at HWND_BOTTOM via "
+                        "`agent-hands open-warm --profile <dir> --background --urls ...` (restores user's foreground "
+                        "window and returns `new_window_ids`), read ONLY the newly created window_id via Windows UIA "
                         "(`page(get_text/query_dom)` + `get_window_state`/`click(element_token)` — NEVER call "
                         "`browser_prepare(existing_profile)` CDP attach, so Chrome never shows 'Allow remote debugging?'), "
                         "auto-dismiss cookie banners, and close ONLY that window_id via `agent-hands close-window` "
