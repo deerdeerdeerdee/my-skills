@@ -212,6 +212,15 @@ class TestAgentHandsRouter(unittest.TestCase):
         self.assertFalse(r_opt["cdp_attach_existing_profile"])
         self.assertEqual(r_opt["isolated_named_profile"], "agent-hands-warm")
         self.assertTrue(r_opt["auto_close_window"])
+        contract = r_opt["operation_contract"]
+        self.assertEqual(contract["window_binding"], "exact_pid_window_id_only")
+        self.assertEqual(contract["read_mode"], "os_accessibility_uia_first")
+        self.assertFalse(contract["cdp_attach_everyday_profile"])
+        self.assertEqual(contract["cdp_isolated_profile_mode"], "persistent_named_isolated")
+        self.assertEqual(contract["routine_popups"], "auto_dismiss_cookie_gdpr_newsletter")
+        for forbidden_tool in ("get_window_state", "browser_prepare", "list_windows", "page(get_text", "get_accessibility_tree"):
+            self.assertNotIn(forbidden_tool, r_opt["notes"])
+            self.assertNotIn(forbidden_tool, r_int["notes"])
         self.assertFalse(r_opt["keep_tabs_on_block"])
         self.assertEqual(r_opt["on_captcha_policy"], "close_window_and_queue_ondemand")
 

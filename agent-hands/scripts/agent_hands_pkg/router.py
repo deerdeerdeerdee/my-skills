@@ -55,6 +55,8 @@ def resolve_route(
     im_fallback = str(im_cfg.get("fallback_provider") or "chrome-profile").strip().lower()
     ego_space_id = int(im_cfg.get("ego_space_id") or 1)
     im_chrome_profile = str(im_cfg.get("chrome_profile_dir") or default_profile).strip()
+    gui_cfg = cfg.get("desktop_gui") or {}
+    desktop_driver = str(gui_cfg.get("driver") or "cua-driver").strip() or "cua-driver"
 
     if cap == "cap:web-public-batch":
         if has_ab and sys_browser:
@@ -104,18 +106,19 @@ def resolve_route(
 
     if cap == "cap:web-trusted-warm":
         chosen_warm_profile = default_profile or (allowed_profiles[0] if allowed_profiles else "")
+        isolated_name = str(wp.get("isolated_named_profile") or "agent-hands-warm").strip() or "agent-hands-warm"
         if run_mode == "headless":
             if bool(wp.get("allow_headless_readonly_fallback")) and sys_browser and chosen_warm_profile:
                 warm_lock = str(wp.get("headless_lock_scope") or "resource:warm-chrome").strip() or "resource:warm-chrome"
                 auto_close = bool(wp.get("auto_close_window", True))
                 readonly_transport = str(wp.get("readonly_transport") or "uia_no_cdp").strip() or "uia_no_cdp"
-                isolated_name = str(wp.get("isolated_named_profile") or "agent-hands-warm").strip() or "agent-hands-warm"
                 return {
                     "capability": cap,
                     "mode": "headless",
                     "allowed": True,
                     "status": "ready" if has_cua else "degraded",
-                    "provider": "warm-chrome+cua-driver" if has_cua else "agent-browser",
+                    "provider": f"warm-chrome+{desktop_driver}" if has_cua else "agent-browser",
+                    "desktop_driver": desktop_driver if has_cua else "",
                     "executable": sys_browser,
                     "profile_dir": chosen_warm_profile,
                     "lock_scope": warm_lock,
@@ -129,17 +132,27 @@ def resolve_route(
                     "keep_tabs_on_block": False,
                     "detached": True,
                     "on_captcha_policy": "close_window_and_queue_ondemand",
+                    "operation_contract": {
+                        "window_binding": "exact_pid_window_id_only",
+                        "read_mode": "os_accessibility_uia_first",
+                        "cdp_attach_everyday_profile": False,
+                        "cdp_isolated_profile_mode": "persistent_named_isolated",
+                        "isolated_named_profile": isolated_name,
+                        "input_delivery": "background_first_escalate_foreground_only_on_refusal",
+                        "routine_popups": "auto_dismiss_cookie_gdpr_newsletter",
+                        "window_cleanup": "close_only_new_window_id_via_agent_hands",
+                    },
                     "fallback_chain": ["cap:human-gate-ondemand"],
                     "notes": (
-                        "Opt-in Tier-3 read-only fallback after headless agent-browser and gw_fetch fail: "
+                        "Opt-in Tier-3 read-only fallback after stateless agent-browser and web-gateway fail: "
                         "claim lock_scope, launch allowlisted warm Chrome at HWND_BOTTOM via "
                         "`agent-hands open-warm --profile <dir> --background --urls ...` (restores user's foreground "
-                        "window and returns `new_window_ids`), read ONLY the newly created window_id via Windows UIA "
-                        "(`page(get_text/query_dom)` + `get_window_state`/`click(element_token)` — NEVER call "
-                        "`browser_prepare(existing_profile)` CDP attach, so Chrome never shows 'Allow remote debugging?'), "
-                        "auto-dismiss cookie banners, and close ONLY that window_id via `agent-hands close-window` "
-                        "when done or on real CAPTCHA/login. For complex CDP writes needing persistent cookies with zero "
-                        f"Chrome prompt, use `browser_prepare(allow_launch=True, profile={{'mode':'isolated_named','name':'{isolated_name}'}})`."
+                        "window and returns `new_window_ids`), inspect your host's mounted Computer-Use / Desktop GUI "
+                        "MCP live tool schema and read ONLY that new window_id via OS accessibility/UIA primitives "
+                        "(NEVER attach CDP remote debugging to everyday Default Chrome), auto-dismiss routine Cookie "
+                        "banners, and close ONLY that window_id via `agent-hands close-window` on completion or real "
+                        "CAPTCHA/login. For complex CDP writes needing persistent cookies with zero Chrome prompt, "
+                        f"use a separate persistent named isolated profile ({isolated_name}) via the host GUI driver."
                     ),
                 }
             pub = resolve_route("cap:web-public-batch", mode="headless", config=cfg, probe=pr)
@@ -160,15 +173,30 @@ def resolve_route(
             "mode": "interactive",
             "allowed": True,
             "status": "ready" if (sys_browser and chosen_warm_profile) else "degraded",
-            "provider": "warm-chrome+cua-driver" if has_cua else "warm-chrome-manual",
+            "provider": f"warm-chrome+{desktop_driver}" if has_cua else "warm-chrome-manual",
+            "desktop_driver": desktop_driver if has_cua else "",
             "executable": sys_browser,
             "profile_dir": chosen_warm_profile,
             "lock_scope": "",
             "allow_foreground": True,
             "keep_tabs_on_block": True,
             "detached": True,
+            "operation_contract": {
+                "window_binding": "exact_pid_window_id_only",
+                "read_mode": "os_accessibility_uia_first",
+                "cdp_attach_everyday_profile": False,
+                "cdp_isolated_profile_mode": "persistent_named_isolated",
+                "isolated_named_profile": isolated_name,
+                "input_delivery": "background_first_escalate_foreground_only_on_refusal",
+                "routine_popups": "auto_dismiss_cookie_gdpr_newsletter",
+                "window_cleanup": "close_only_new_window_id_via_agent_hands",
+            },
             "fallback_chain": ["cap:human-gate-ondemand"],
-            "notes": "Launch via `agent-hands open-warm --profile <allowed> --urls ...`; attach cua-driver strictly by exact (pid, window_id).",
+            "notes": (
+                "Launch via `agent-hands open-warm --profile <allowed> --urls ...`; bind strictly by exact "
+                "(pid, window_id) via the host's mounted Computer-Use / Desktop GUI MCP using OS accessibility/UIA "
+                "primitives (avoid CDP remote-debugging attach on everyday Default profile)."
+            ),
         }
 
     if cap == "cap:web-account-im":
@@ -235,14 +263,19 @@ def resolve_route(
             "mode": "interactive",
             "allowed": True,
             "status": "ready" if has_cua else "degraded",
-            "provider": "cua-driver" if has_cua else "manual-user",
+            "provider": desktop_driver if has_cua else "manual-user",
+            "desktop_driver": desktop_driver if has_cua else "",
             "executable": "",
             "profile_dir": "",
             "lock_scope": "",
             "allow_foreground": True,
             "keep_tabs_on_block": False,
+            "operation_contract": {
+                "window_binding": "exact_pid_window_id_only",
+                "input_delivery": "background_first_escalate_foreground_only_on_refusal",
+            },
             "fallback_chain": ["manual-user"],
-            "notes": "Require exact (pid, window_id) via list_windows before binding any user window; never guess profiles.",
+            "notes": "Discover and bind the exact target (pid, window_id) via the host's mounted Computer-Use / Desktop GUI MCP; never guess profiles or sibling windows.",
         }
 
     # cap:human-gate-ondemand

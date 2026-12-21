@@ -231,7 +231,7 @@ def open_warm_window(
             "note": (
                 "Detached warm Chrome window launched and pushed to HWND_BOTTOM (non-minimized) with foreground restored."
                 if background
-                else "Detached warm Chrome window launched via one-shot schtasks; will not auto-close on idle. Bind via cua-driver list_windows."
+                else "Detached warm Chrome window launched via one-shot schtasks; will not auto-close on idle. Bind strictly by exact (pid, window_id) via the host's mounted Computer-Use MCP."
             ),
         }
         if new_hwnds:
@@ -319,5 +319,5 @@ def close_warm_window(
             "note": "Sent WM_CLOSE strictly to this single Chromium window_id; sibling windows remain untouched.",
         }
     raise RuntimeError(
-        f"close-window via native HWND is currently implemented on Windows; on {norm_os}, close via cua-driver."
+        f"close-window via native HWND is currently implemented on Windows; on {norm_os}, close ONLY that window via the host's mounted Computer-Use / Desktop GUI MCP."
     )

@@ -232,7 +232,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.set_defaults(func=_cmd_open_warm)
 
     p_close = sub.add_parser("close-window", help="Close ONLY one exact Chromium window_id (never touches sibling windows)")
-    p_close.add_argument("--window-id", type=int, required=True, help="Exact native window_id (HWND) returned by cua-driver list_windows")
+    p_close.add_argument("--window-id", type=int, required=True, help="Exact native window_id (HWND) from open-warm new_window_ids or the host Computer-Use MCP")
     p_close.add_argument("--dry-run", action="store_true")
     p_close.add_argument("--json", action="store_true")
     p_close.set_defaults(func=_cmd_close_window)

@@ -23,9 +23,9 @@ description: >-
 | Capability | Purpose | Interactive Mode | Headless / Scheduled Mode | Guardrail |
 | --- | --- | --- | --- | --- |
 | `cap:web-public-batch` | Public JS directories, Maps sweeps, simple web forms, site QA | `agent-browser` + real system Chrome (`--executable-path`) | Same (stateless, no profile) | Avoid Chrome-for-Testing on Turnstile/hCaptcha; never claim account locks |
-| `cap:web-trusted-warm` | Turnstile/hCaptcha-heavy sites, strict anti-bot portals | `agent-hands open-warm` (allowlisted Chrome profile) + `cua-driver` by exact `(pid, window_id)` | Default: `cap:web-public-batch` -> queue on-demand. Opt-in (`set-warm-policy --allow-headless-readonly`): Tier-3 read-only fallback after `agent-browser` + `gw_fetch` both fail, under `resource:warm-chrome` lease, closing ONLY the newly created `window_id` | Never touch forbidden profiles; never run logged-in writes in `Default`; auto-close temp window on completion or real CAPTCHA |
+| `cap:web-trusted-warm` | Turnstile/hCaptcha-heavy sites, strict anti-bot portals | `agent-hands open-warm` (allowlisted Chrome profile) + host Computer-Use MCP bound by exact `(pid, window_id)` | Default: `cap:web-public-batch` -> queue on-demand. Opt-in (`set-warm-policy --allow-headless-readonly`): Tier-3 read-only fallback after `agent-browser` + `gw_fetch` both fail, under `resource:warm-chrome` lease, closing ONLY the newly created `window_id` | Never touch forbidden profiles; never run logged-in writes in `Default`; auto-close temp window on completion or real CAPTCHA |
 | `cap:web-account-im` | Persistent logged-in accounts & IM (1688, WA, LinkedIn/IG/FB, mail) | Configured provider (`ego-lite` or dedicated `chrome-profile`) | Same (serialized) | Hold `resource:account-im`; never mix public forms or sweep CAPTCHAs here; when provider is `ego-lite` and live JS/Node API syntax is needed, run `ego-browser skill` directly |
-| `cap:desktop-active-assist` | User explicitly asks to operate their active window or native desktop app | `cua-driver` bound strictly to unique `(pid, window_id)` | **Denied (`allowed: false`)** | Never guess profiles/windows; headless jobs may never grab focus |
+| `cap:desktop-active-assist` | User explicitly asks to operate their active window or native desktop app | Host-mounted Computer-Use / Desktop GUI MCP bound strictly by unique `(pid, window_id)` | **Denied (`allowed: false`)** | Never guess profiles/windows; headless jobs may never grab focus |
 | `cap:human-gate-ondemand` | Genuine login, QR scan, 2FA, or interactive CAPTCHA | On-demand detached warm Chrome window (`<= max_tabs`), never auto-closes on idle | `queue-only` (`keep_tabs_on_block: false`) | Never leave overnight zombie verification tabs in shared spaces |
 
 ## Core CLI Commands (all support `--json`)
@@ -59,13 +59,20 @@ agent-hands close-window --window-id 123456 --json
 agent-hands set-warm-policy --allow-headless-readonly --auto-close --lock-scope resource:warm-chrome --json
 ```
 
+## Driver-Agnostic Computer-Use Contract (Decoupled from Internal Tool Names)
+
+Never hardcode driver-specific MCP tool names (e.g., individual legacy names vs. packed `apps`/`computer` names) inside business prompts or skills — Computer-Use drivers evolve rapidly and may be swapped across machines. Instead, follow `route.operation_contract` and map these **5 abstract primitives** to whichever Computer-Use / Desktop GUI MCP is currently mounted on the host (inspecting its live MCP tool schema or built-in guide at runtime):
+
+1. **Exact Window Binding (`window_binding: exact_pid_window_id_only`)**: Use the window-enumeration primitive (or `open-warm --background`'s returned `new_window_ids`) to lock ONLY the exact target `(pid, window_id)`. Never touch sibling user windows.
+2. **OS Accessibility / UIA Read (`read_mode: os_accessibility_uia_first`, `cdp_attach_everyday_profile: false`)**: When reading an allowlisted everyday `Default` warm Chrome window opened by `open-warm`, use the driver's OS accessibility/UIA text, DOM-link, and semantic-tree read primitives — **do NOT attach CDP remote debugging to the everyday `Default` profile** (avoids Chrome 136+'s native "Allow remote debugging?" dialog and 30-min idle expiry).
+3. **Background-First Semantic Actions (`input_delivery: background_first_escalate_foreground_only_on_refusal`)**: Dismiss routine banners and interact with controls via semantic element handles/refs in background mode first; escalate a single action to foreground only if the driver explicitly refuses background delivery.
+4. **Isolated Persistent CDP Lane (`cdp_isolated_profile_mode: persistent_named_isolated`)**: Only when complex CDP capabilities (Shadow DOM, virtual scroll, network capture, silent file upload, nested cross-origin iframes) are genuinely needed, launch a separate persistent named isolated profile (`isolated_named_profile`, e.g., `agent-hands-warm`) via the host Computer-Use driver — persistent cookies, zero Chrome remote-debugging popup, never touches everyday `Default`.
+5. **Deterministic Window Cleanup (`window_cleanup: close_only_new_window_id_via_agent_hands`)**: Close ONLY the newly created `window_id` via `agent-hands close-window --window-id <new_id>` (pure OS API, zero driver coupling).
+
 ## Safety & Degradation Rules
 
 - **Zero hard dependencies**: Missing `ego-browser`, `cua-driver`, or `agent-browser` never crashes routing; run `agent-hands doctor --json` for OS-specific install commands.
 - **Strict profile allowlist**: `open-warm` permits only profiles listed in `warm_profiles.allowed` and rejects any profile in `warm_profiles.forbidden`.
-- **Zero Chrome remote-debugging popups (`uia_no_cdp` vs. `isolated_named`)**:
-  - When reading an allowlisted everyday `Default` warm Chrome window opened by `open-warm`, use Windows UIA (`page(get_text/query_dom)` + `get_window_state` + `click(element_token)` for cookie banners/tabs) and **do NOT call `browser_prepare(existing_profile)` CDP attach** — this avoids Chrome 136+'s native "Allow remote debugging?" dialog and 30-min idle expiry completely.
-  - When complex CDP-level `browser_click`/`browser_type` automation with persistent cookies is truly required, launch a reusable driver-owned profile via `browser_prepare(allow_launch=True, profile={"mode":"isolated_named","name":"agent-hands-warm"})` (separate `--user-data-dir`, zero Chrome remote-debugging popup, never touches everyday `Default` profile).
 - **Auto-dismiss routine banners (NEVER escalate as human gates)**: Cookie/GDPR consent banners (`Accept all`, `Allow all`, `Agree`, `Alle akzeptieren`, `Tout accepter`, `すべて同意`, Google `consent.google.com`), region/currency popups, and newsletter overlays are NOT anti-bot challenges — click accept/close automatically and continue.
 - **Never bypass genuine security gates**: Stop only at genuine password login, 2FA, QR scan, payment, or interactive CAPTCHA/Turnstile/slider prompts and hand off cleanly (closing the temp window first in unattended runs).
 - **No repo pollution**: Never commit `~/.agent-hands/config.json`, Chrome cookies, or local executable paths into project repositories.
