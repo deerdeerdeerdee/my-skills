@@ -7,24 +7,31 @@ description: 当需要把视频、播客或一手官方资料里的实用做法�
 
 本技能是轻决策壳：筛选、快读验真、图文重构、跨流派综合和接线由 **Agent** 完成；防重看账本、环境体检、锚点与图片预算、Skill 防膨胀与接线检查交给 `knowledge-guard`（已全局安装时直接运行 `knowledge-guard` / `kguard`，或回退至 `uv run` [`scripts/knowledge_guard.py`](scripts/knowledge_guard.py)，随时用 `guide --json` 或 `<子命令> --help` 查参数）。
 
-## 五步闭环
+## 两阶段五步闭环（全视野吸收 → 独立深加工与双轨转化）
+
+严禁把 80% 精力全花在拉片写 L2，最后草草塞几行字进表格就收工。把“学习”与“转化”拆成两个同等重量的阶段，不以省时间、省 token 或“当前阶段暂未走到”为由提前阉割全链路业务知识：
 
 1. **摸清仓库现状与既有执行栈**：
    - 运行 `knowledge-guard doctor`（或 `uv run <本技能目录>/scripts/knowledge_guard.py doctor`）确认环境就绪。
    - **先看全仓再动笔**：通读当前仓库 `README.md`、`AGENTS.md`、项目自有技能（根目录 `.agents/skills/`）、自动化提示词（如 `prompts/`）及原生质检脚本。
-2. **细粒度筛清单 + 免费转写快读验真**（详见 [references/triage.md](references/triage.md)）：
-   - 优先用宿主视频工具或 `video2agent --json` 取元数据。B 站空间按 UID 分页，按 BV 号去重，**严禁整包盲目 `ingest`**，也**不要因为“主题已学过”就凭标题一刀切丢弃不同身份/流派的实战片**。
+2. **阶段一 · 全视野无损筛片与快读验真**（详见 [references/triage.md](references/triage.md)）：
+   - 优先用宿主视频工具或 `video2agent --json` 取元数据。B 站空间按 UID 分页，按 BV 号去重，**严禁整包盲目 `ingest`**，也**不要因为“主题已学过”或“当下主营赛道暂时用不上”就跳过硬核全链路实战片**。
    - 先跑 `knowledge-guard triage-ledger --root . --action filter --ids ...` 对照账本去重（需横向捞回暂缓条目时加 `--include-deferred`）。
-   - 分四档处置：**深度精学（`ingested`）**、**低成本转写快读验真（有新视角升格 `ingested`；真无新增记 `reviewed_no_delta` 且不凑冗余 L2）**、**暂缓备查（`deferred`，配 `--topic` 标签随时按主题捞回）**、**纯水片跳过（`skipped`，仅限鸡汤口号/软广/无关品类）**。
-3. **四层沉淀：L1 极简路由 + L1.5 跨流派策略表 + L2 图文 + L3 缓存**（详见 [references/source-doc.md](references/source-doc.md) & [references/text-sources.md](references/text-sources.md)）：
+   - 分四档处置：**深度精学（`ingested`）**、**低成本转写快读验真（有新视角升格 `ingested`；真无新增记 `reviewed_no_delta` 且不凑冗余 L2）**、**暂缓备查（`deferred`，仅限未完结连载缺下集、连续 5 条同质重录触发动态停手或明确非本行业内容，严禁把硬核选品/架构/财税/合规/商业模式片提前挂起）**、**纯水片跳过（`skipped`，仅限鸡汤口号/软广/无关品类）**。
+3. **四层沉淀：L1 极简路由 + L1.5 实战操作节与策略表 + L2 图文 + L3 缓存**（详见 [references/source-doc.md](references/source-doc.md) & [references/text-sources.md](references/text-sources.md)）：
    - **L1（日常执行外壳）**：`AGENTS.md`、核心工作流、`SKILL.md` 主文件与原生脚本只留**硬红线、主流程骨架与 1 跳路由指针**（严控体积 ≤14 KB、单行不超 700 字，杜绝把几十条细招压成“文字墙”拖笨模型）。
-   - **L1.5（按场景按需加载的多流派策略矩阵）**：落在对应项目技能的 `references/` 下，按业务问题（而非按博主）横向并排整理多位成功实践者的打法，标清**适用前提 / 核心动作 / 禁用边界 / 视角来源 / 实盘状态**，撞到具体场景才加载。
+   - **L1.5（跨流派策略矩阵 + 可执行独立操作节）**：落在对应项目技能的 `references/` 下，既按业务场景横向并排整理多派打法（**适用前提 / 核心动作 / 禁用边界 / 视角来源 / 实盘状态**），也要把方法论完整展开成**带步骤、公式、免费官源入口与可直接套用模板的独立操作节**，严禁把多篇长片硬压成表格里的一行口号。
    - **L2（Git 图文源文档层）**：每条 `ingested` 精学视频落到根目录 **`视频学习/<平台-作者或专题>/<视频ID>-<短标题>.md`** + `assets/<视频ID>/`，并在 `视频学习/README.md` 同时维护**按博主入口 + 按业务主题跨博主反查表**；`>= 8` 条系列按 **4–6 条/批**拆批产出。涉及法规/税费/平台政策须核一手官方原文，标 `[TEXT 源ID § 条款 @ YYYY-MM-DD]`。
    - **L3（原片临时缓存与可选冷备）**：本机 `~/.video2agent/` 原片按 **14–30 天 / 10–15 GB** 滚动清理（显式 `video2agent gc --sources --older-than-days 30 --max-gb 15 --dry-run --json` 留 `library.db` 索引）；云盘冷备纯属可选。
-4. **分清“红线冲突”与“同题多解”**（详见 [references/consumption-and-gates.md](references/consumption-and-gates.md)）：
-   - **红线/路线冲突（不可并存）**：撞上资金上限、合规红线、公司主体或品牌定位时，不擅自改旧规，发**五要素冲突决策卡**交人三选一（A 升级 / B 局部试跑 / C 维持原规记 `rejected_rule`）。
-   - **策略/打法分歧（可按条件并存）**：同一业务问题在不同客户/市场/阶段本就有多种成功解法，**不要互相覆盖或错杀为冲突**，而是写清适用前提与禁用边界，并入 L1.5 多流派场景策略矩阵，后续靠实盘反馈分高下。
-5. **技能演化质量、真实接线与收尾多检**（详见 [references/skill-authoring.md](references/skill-authoring.md) & [references/governance.md](references/governance.md)）：
+4. **阶段二 · 独立深加工与主动 Swarm 并行执行（写完 L2 后单开专门轮次，禁止草草收尾）**（详见 [references/consumption-and-gates.md](references/consumption-and-gates.md) & [references/governance.md](references/governance.md)）：
+   - **分清“红线冲突”与“同题多解”**：撞上资金上限、合规红线、公司主体或品牌定位的红线冲突，不擅自改旧规，发**五要素冲突决策卡**交人三选一（A 升级 / B 局部试跑 / C 维持原规记 `rejected_rule`）；同一问题的不同成功解法写入 L1.5 策略表并列共存，靠实盘数据分高下。
+   - **执行层穿透改造**：把有实操价值的新流程、模板、选品/调研模型真正改写进工作流、项目技能 `references/`（展开为带步骤与模板的独立操作节）、实战模板目录与自动化 `prompts/`。
+   - **主动发现机会 + 并行引擎轰鸣（严禁只靠复述视频下空洞结论）**：
+     - 读完视频后必须主动反问：**“假如我是老板本人看完这批视频，我马上会去深挖什么市场/产品、查哪几套一手数据、核哪些红线与竞品价、启动哪些全流程方案调研？”**
+     - 凡涉及多品类、多市场、多专题的深度调研（如年度十大出口品拆解、多国关税/认证/竞品街价/供应链底价核验、新渠道或商业创意全链路方案），**禁止只写一张“视频摘要拍脑袋打分表”敷衍交差**；必须直接拉起**并行多 Agent 工作流（`run_workflow` / 子代理扇出 / 多模型并发调度）**，放开时间和算力真正联网查一手贸易数据、目标国合规与反倾销原文、中国同行海外现网地板价、1688 供给价带、真实海外买家画像与全流程踩坑点，并过反方证伪，产出**带实证数据和来源链接、可供老板直接 Review 拍板的完整深度研究报告**。
+     - **第一轨 · 主营提效轨**：直接优化当前现役赛道与日常获客、回复、报价、履约闭环；
+     - **第二轨 · 全域业务探索与行动轨**：除主营提效外，所有与本业务相关的新赛道全流程深研、多市场实证调研、商业模式与新创意实验、全链路硬知识/财税合规/通用模板资产建设，均在该轨主动立项并行推进（不花钱、不外发、不碰红线的动作直接干出实证成品，再交老板审阅）。
+5. **技能演化质量、真实接线与收尾四检**（详见 [references/skill-authoring.md](references/skill-authoring.md) & [references/governance.md](references/governance.md)）：
    - **防僵尸技能 & 防膨胀**：新建或优化项目技能必须落 `.agents/skills/<name>/` 加 `.gitignore` 白名单、写清负边界、细招下沉 `references/` 且在 `SKILL.md` 全挂 1 跳触发条件、并在 `AGENTS.md` 路由表与对应自动化 `prompts/` 完成真实接线；达到 L1/L2 级大改须调用 `skill-creator`（默认 `auto` 模式）跑 A/B 验收。
-   - **零黑话与四栏交账**：严格用大白话短句写业务文档；收尾必须先对照实时项目状态、任务看板与执行栈（`prompts/` + 技能 + 脚本），按**「已顺手落地 / 当下查漏补缺与探索小实验 / 已备好待触发 / 需人拍板」**四栏交账。
+   - **零黑话与四栏交账**：严格用大白话短句写业务文档；收尾必须先对照实时项目状态、任务看板与执行栈（`prompts/` + 技能 + 脚本），按**「已顺手落地 / 当下查漏补缺与探索小实验（显式涵盖主营提效轨 + 全域业务探索轨） / 已备好待触发 / 需人拍板」**四栏交账。
    - **收尾四检**：跑通 `check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`、`check-skill --path .agents/skills --repo-root . --strict-tracking --strict-quality --strict-wiring`、`check-handoff --report <复盘报告> --repo-root . --strict` 与本仓原生校验脚本。
