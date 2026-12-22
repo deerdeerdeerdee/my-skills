@@ -23,15 +23,15 @@ description: 当需要把视频、播客或一手官方资料里的实用做法�
    - **L1.5（跨流派策略矩阵 + 可执行独立操作节）**：落在对应项目技能的 `references/` 下，既按业务场景横向并排整理多派打法（**适用前提 / 核心动作 / 禁用边界 / 视角来源 / 实盘状态**），也要把方法论完整展开成**带步骤、公式、免费官源入口与可直接套用模板的独立操作节**，严禁把多篇长片硬压成表格里的一行口号。
    - **L2（Git 图文源文档层）**：每条 `ingested` 精学视频落到根目录 **`视频学习/<平台-作者或专题>/<视频ID>-<短标题>.md`** + `assets/<视频ID>/`，并在 `视频学习/README.md` 同时维护**按博主入口 + 按业务主题跨博主反查表**；`>= 8` 条系列按 **4–6 条/批**拆批产出。涉及法规/税费/平台政策须核一手官方原文，标 `[TEXT 源ID § 条款 @ YYYY-MM-DD]`。
    - **L3（原片临时缓存与可选冷备）**：本机 `~/.video2agent/` 原片按 **14–30 天 / 10–15 GB** 滚动清理（显式 `video2agent gc --sources --older-than-days 30 --max-gb 15 --dry-run --json` 留 `library.db` 索引）；云盘冷备纯属可选。
-4. **阶段二 · 独立深加工与主动 Swarm 并行执行（写完 L2 后单开专门轮次，禁止草草收尾）**（详见 [references/consumption-and-gates.md](references/consumption-and-gates.md) & [references/governance.md](references/governance.md)）：
+4. **阶段二 · 独立深加工与全领域外部 Swarm 并行执行（写完 L2 后单开专门轮次，禁止草草收尾）**（详见 [references/post-learning-swarm-matrix.md](references/post-learning-swarm-matrix.md)、[references/consumption-and-gates.md](references/consumption-and-gates.md) & [references/governance.md](references/governance.md)）：
    - **分清“红线冲突”与“同题多解”**：撞上资金上限、合规红线、公司主体或品牌定位的红线冲突，不擅自改旧规，发**五要素冲突决策卡**交人三选一（A 升级 / B 局部试跑 / C 维持原规记 `rejected_rule`）；同一问题的不同成功解法写入 L1.5 策略表并列共存，靠实盘数据分高下。
    - **执行层穿透改造**：把有实操价值的新流程、模板、选品/调研模型真正改写进工作流、项目技能 `references/`（展开为带步骤与模板的独立操作节）、实战模板目录与自动化 `prompts/`。
-   - **主动发现机会 + 并行引擎轰鸣（严禁只靠复述视频下空洞结论）**：
-     - 读完视频后必须主动反问：**“假如我是老板本人看完这批视频，我马上会去深挖什么市场/产品、查哪几套一手数据、核哪些红线与竞品价、启动哪些全流程方案调研？”**
-     - 凡涉及多品类、多市场、多专题的深度调研（如年度十大出口品拆解、多国关税/认证/竞品街价/供应链底价核验、新渠道或商业创意全链路方案），**禁止只写一张“视频摘要拍脑袋打分表”敷衍交差**；必须直接拉起**并行多 Agent 工作流（`run_workflow` / 子代理扇出 / 多模型并发调度）**，放开时间和算力真正联网查一手贸易数据、目标国合规与反倾销原文、中国同行海外现网地板价、1688 供给价带、真实海外买家画像与全流程踩坑点，并过反方证伪，产出**带实证数据和来源链接、可供老板直接 Review 拍板的完整深度研究报告**。
+   - **全领域 5 大类扫描 + 优先外部多 Agent 调度器跑 Swarm（严禁只盯单一维度，严禁在交互窗口空烧主订阅额度）**：
+     - 读完视频后必须对照 [references/post-learning-swarm-matrix.md](references/post-learning-swarm-matrix.md) 的 **5 大类触发矩阵**（①选品/市场、②获客/流量新渠道、③转化物料/手册、④业务脚本/风控审计、⑤财税合规底表）逐类自检，凡命中的领域均主动立项产出带一手数据与来源链接的可审阅实证成品，绝不等用户点名才动。
+     - **Swarm 算力路由优先外置**：当仓库配有自研多 Agent 编排调度器（如 `agent-scheduler once add` + `multi_agent_pipeline.py`）时，优先将大扇出 Worker 派给低成本并发池（如 `dsh`），异模型红队盲审/反方证伪派给 `codex`/`claude`（`forbid_runner="dsh"` 且全文读盘防截断），静默后台跑完后由主会话法医级复核；仅在无外部调度器或极短只读查证时才轻量使用宿主内置子代理。
      - **第一轨 · 主营提效轨**：直接优化当前现役赛道与日常获客、回复、报价、履约闭环；
-     - **第二轨 · 全域业务探索与行动轨**：除主营提效外，所有与本业务相关的新赛道全流程深研、多市场实证调研、商业模式与新创意实验、全链路硬知识/财税合规/通用模板资产建设，均在该轨主动立项并行推进（不花钱、不外发、不碰红线的动作直接干出实证成品，再交老板审阅）。
+     - **第二轨 · 全域业务探索与行动轨**：除主营提效外，所有与本业务相关的新赛道全流程深研、多市场实证调研、新渠道与转化物料实证、脚本审计、财税合规底表与新创意实验，均在该轨放开外部并发算力推进（不花钱、不外发、不碰红线的动作直接干出实证成品，再交老板审阅）。
 5. **技能演化质量、真实接线与收尾四检**（详见 [references/skill-authoring.md](references/skill-authoring.md) & [references/governance.md](references/governance.md)）：
    - **防僵尸技能 & 防膨胀**：新建或优化项目技能必须落 `.agents/skills/<name>/` 加 `.gitignore` 白名单、写清负边界、细招下沉 `references/` 且在 `SKILL.md` 全挂 1 跳触发条件、并在 `AGENTS.md` 路由表与对应自动化 `prompts/` 完成真实接线；达到 L1/L2 级大改须调用 `skill-creator`（默认 `auto` 模式）跑 A/B 验收。
    - **零黑话与四栏交账**：严格用大白话短句写业务文档；收尾必须先对照实时项目状态、任务看板与执行栈（`prompts/` + 技能 + 脚本），按**「已顺手落地 / 当下查漏补缺与探索小实验（显式涵盖主营提效轨 + 全域业务探索轨） / 已备好待触发 / 需人拍板」**四栏交账。
-   - **收尾四检**：跑通 `check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`、`check-skill --path .agents/skills --repo-root . --strict-tracking --strict-quality --strict-wiring`、`check-handoff --report <复盘报告> --repo-root . --strict` 与本仓原生校验脚本。
+   - **收尾四检**：跑通 `check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`、`check-skill --path .agents/skills --repo-root . --strict-tracking --strict-quality --strict-wiring`、`check-handoff --report <复盘报告> --repo-root . --strict --require-deep` 与本仓原生校验脚本。

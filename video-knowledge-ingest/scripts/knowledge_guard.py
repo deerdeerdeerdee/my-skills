@@ -2220,6 +2220,18 @@ _HANDOFF_BUCKET_SPECS: list[tuple[str, str, re.Pattern[str]]] = [
     ("signoff", "需人拍板 / Owner Sign-Off", re.compile(r"需(?:老板|人)拍板|Owner\s+Sign-Off", re.IGNORECASE)),
 ]
 _NO_ACTIVE_GAP_RE = re.compile(r"(?:NO_ACTIVE_GAP_REASON|本轮无现阶段动作原因)\s*[:：]\s*(.+)")
+_DEEP_CORE_TRACK_RE = re.compile(
+    r"(?:主营提效轨|核心主业轨|Core\s+Track|Primary\s+Track)",
+    re.IGNORECASE,
+)
+_DEEP_EXPLORE_TRACK_RE = re.compile(
+    r"(?:全域[^\s，。；：]*探索(?:与行动)?轨|全领域探索轨|Exploration\s+Track|Broad\s+Exploration)",
+    re.IGNORECASE,
+)
+_DEEP_SWARM_OR_SCOPE_RE = re.compile(
+    r"(?:Swarm|agent-scheduler|multi_agent_pipeline|run_workflow|异模型|红队|并行|多\s*Agent|5\s*大类|全领域|SINGLE_DOMAIN_REASON|单域说明)",
+    re.IGNORECASE,
+)
 _LAZY_EXCUSE_RE = re.compile(
     r"^(?:纯知识归仓|纯存档|仅作笔记|仅归档|只写文档|docs\s*only|archive\s*only|just\s*learning|none|无|暂无|n/?a)[。.\s!！]*$",
     re.IGNORECASE,
@@ -2284,8 +2296,10 @@ def _render_handoff_template(lang: str) -> str:
             "### Post-Learning Review & Action Handoff (YYYY-MM-DD)\n\n"
             "- **Live Status Grounding**: Cite current project status, open bottlenecks, and active queues.\n"
             "- **Execution Stack Audit**: Checked `prompts/`, project `SKILL.md`s, and scripts -> list updated files or exact paths verified aligned.\n"
-            "- **Already Applied**: <Repo docs, L2 sources, skill/prompt/script updates completed this pass>\n"
-            "- **Gap Fixes & Low-Cost Experiments**: <1-N concrete checks/fixes/zero-cost experiments advancing live goals; or `NO_ACTIVE_GAP_REASON: <12+ chars grounded reason>` if none apply>\n"
+            "- **Already Applied**: <Repo docs, L2 sources, L1.5 playbooks, skill/prompt/script updates completed this pass>\n"
+            "- **Gap Fixes & Low-Cost Experiments**:\n"
+            "  - **Core Track**: <Concrete checks/fixes/materials advancing live active tracks, linked to verified repo files>\n"
+            "  - **Exploration Track**: <Multi-domain deep research / new channels / tax-compliance baselines / creative experiments run via external `agent-scheduler` / `multi_agent_pipeline` Swarm + cross-model Red-Team, linked to verified deliverables; or `NO_ACTIVE_GAP_REASON: <12+ chars grounded reason>` if none apply>\n"
             "- **Staged for Trigger**: <Playbooks reserved for future milestones (post-sample / shipping / scale)>\n"
             "- **Owner Sign-Off Needed**: <Explicit decisions, money, outbound sends, or `0 items`>\n"
         )
@@ -2293,8 +2307,10 @@ def _render_handoff_template(lang: str) -> str:
         "### 本轮学习收口与业务推进（YYYY-MM-DD）\n\n"
         "- **现状对标**：引用当前 `项目状态.md`、在途队列与真实卡点。\n"
         "- **执行栈核查**：已核对 `prompts/`、项目 `SKILL.md` 与校验脚本 -> 写明具体同步文件或核查结论。\n"
-        "- **已顺手落地**：<本轮完成的 L2 图文、手册、项目技能、提示词与脚本改动>\n"
-        "- **当下查漏补缺与探索小实验**：<至少 1 项对照今日现状可执行、不碰红线的查漏或探索动作；如确无现阶段动作，须写 `本轮无现阶段动作原因：<结合现状说明，至少12字>` >\n"
+        "- **已顺手落地**：<本轮完成的 L2 图文、L1.5 独立操作节、手册、项目技能、提示词与脚本改动>\n"
+        "- **当下查漏补缺与探索小实验**：\n"
+        "  - **主营提效轨**：<针对现役赛道落地的实证成品、物料、脚本审计或查漏动作，附仓内文件链接>\n"
+        "  - **全域探索与行动轨**：<对照 5 大类矩阵、优先经 `agent-scheduler` / `multi_agent_pipeline.py` 派发外部 Swarm（低成本 `dsh` 并发 + 异模型红队盲审）产出的实证报告/底表/渠道名单，附仓内文件链接；如确无现阶段动作，须写 `本轮无现阶段动作原因：<结合现状说明，至少12字>` >\n"
         "- **已备好待触发**：<等后续接单、出货或放量节点才启用的预案>\n"
         "- **需老板拍板**：<需决策的红线/资金/外发项，无则写 `0 项`>\n"
     )
@@ -2387,6 +2403,7 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
             "detail": f"Missing required 4-bucket section(s): {', '.join(missing_buckets)}",
         })
 
+    has_valid_no_gap_reason = False
     if "active_push" in buckets:
         active_block = buckets["active_push"]
         reason_match = _NO_ACTIVE_GAP_RE.search(active_block)
@@ -2399,6 +2416,8 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
                     "location": location_label,
                     "detail": "`NO_ACTIVE_GAP_REASON` / `本轮无现阶段动作原因` must explain in >=12 non-space chars why no live-status action applies right now (rejecting doc-only excuses).",
                 })
+            else:
+                has_valid_no_gap_reason = True
         else:
             # Strip the leading bucket heading label to inspect substantive payload.
             first_line, *rest_lines = active_block.splitlines()
@@ -2417,6 +2436,7 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
                     "detail": "Gap Fixes & Low-Cost Experiments bucket cannot be empty or doc-only; add concrete checks/experiments or provide a grounded `NO_ACTIVE_GAP_REASON: ...`.",
                 })
 
+    verified_non_l2_deliverables: list[str] = []
     if args.repo_root:
         repo_root = Path(args.repo_root).resolve()
         search_roots: list[Path] = []
@@ -2431,7 +2451,13 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
             rel_target = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
             if not rel_target:
                 continue
-            if not any((base / rel_target).exists() for base in search_roots):
+            resolved_path: Path | None = None
+            for base in search_roots:
+                cand = (base / rel_target).resolve()
+                if cand.exists():
+                    resolved_path = cand
+                    break
+            if resolved_path is None:
                 item = {
                     "code": "UNVERIFIED_FILE_REF",
                     "location": location_label,
@@ -2441,6 +2467,34 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
                     errors.append(item)
                 else:
                     warnings.append(item)
+            else:
+                try:
+                    rel_from_root = resolved_path.relative_to(repo_root).as_posix()
+                except ValueError:
+                    rel_from_root = rel_target.replace("\\", "/")
+                if not _is_learning_artifact_path(rel_from_root):
+                    verified_non_l2_deliverables.append(rel_from_root)
+
+    if getattr(args, "require_deep", False) and not has_valid_no_gap_reason:
+        scope_text = buckets.get("active_push", "") or check_text
+        if not (_DEEP_CORE_TRACK_RE.search(scope_text) and _DEEP_EXPLORE_TRACK_RE.search(scope_text)):
+            errors.append({
+                "code": "MISSING_DUAL_TRACK_COVERAGE",
+                "location": location_label,
+                "detail": "--require-deep requires explicit dual-track actions (`主营提效轨` + `全域探索与行动轨`, or `Core Track` + `Exploration Track`) in the Gap Fixes & Experiments bucket.",
+            })
+        if not _DEEP_SWARM_OR_SCOPE_RE.search(check_text):
+            errors.append({
+                "code": "MISSING_SWARM_OR_MULTIDOMAIN_SIGNAL",
+                "location": location_label,
+                "detail": "--require-deep requires documenting multi-domain scan / Swarm execution (`Swarm` / `agent-scheduler` / `multi_agent_pipeline` / `异模型` / `红队` / `5 大类`) or an explicit `SINGLE_DOMAIN_REASON` / `单域说明`.",
+            })
+        if args.repo_root and not verified_non_l2_deliverables:
+            errors.append({
+                "code": "MISSING_VERIFIABLE_DELIVERABLE",
+                "location": location_label,
+                "detail": "--require-deep with --repo-root requires at least one verified local Markdown link to a non-L2 deliverable/artifact outside `视频学习/`.",
+            })
 
     ok = len(errors) == 0
     remedies = [f"{e['location']}: {e['detail']}" for e in errors]
@@ -2702,6 +2756,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--section", help="Substring of Markdown heading to isolate the target closure section")
     p_ho.add_argument("--repo-root", help="Optional repository root to verify relative Markdown links")
     p_ho.add_argument("--strict", action="store_true", help="Treat broken local links as ERROR instead of WARN")
+    p_ho.add_argument(
+        "--require-deep",
+        action="store_true",
+        help="Enforce dual-track coverage, multi-domain/Swarm execution signal, and >=1 verified non-L2 deliverable link",
+    )
     p_ho.add_argument("--emit-template", choices=["zh", "en"], help="Print a compliant 4-bucket handoff template and exit")
     p_ho.add_argument("--json", action="store_true", help="Emit JSON output")
     p_ho.set_defaults(func=cmd_check_handoff)

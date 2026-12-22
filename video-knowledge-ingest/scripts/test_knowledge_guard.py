@@ -829,6 +829,65 @@ class TestKnowledgeGuard(unittest.TestCase):
         ])
         self.assertEqual(rc_valid, 0, msg=f"Expected grounded NO_ACTIVE_GAP_REASON pass, got: {d_valid}")
 
+    def test_check_handoff_require_deep_enforces_dual_track_and_deliverable(self) -> None:
+        repo = self.tmp / "deep_handoff_repo"
+        (repo / "项目管理").mkdir(parents=True)
+        (repo / "视频学习" / "抖音-样例").mkdir(parents=True)
+        (repo / "外贸SOHO" / "研究").mkdir(parents=True)
+        (repo / "视频学习" / "抖音-样例" / "v1.md").write_text("# L2\n", encoding="utf-8")
+        (repo / "外贸SOHO" / "研究" / "实证报告.md").write_text("# Report\n", encoding="utf-8")
+
+        shallow_review = repo / "项目管理" / "浅层交账.md"
+        shallow_review.write_text(
+            "### 浅层复盘\n"
+            "- **现状对标**：当前在途报价 `1` 单、蓄水池 `20/50`。\n"
+            "- **执行栈核查**：已核对 `prompts/`、`SKILL.md` -> 已同步。\n"
+            "- **已顺手落地**：仅写 L2 [v1.md](../视频学习/抖音-样例/v1.md)。\n"
+            "- **当下查漏补缺与探索小实验**：继续按现役流程发信，后续再看。\n"
+            "- **已备好待触发**：接单后启用。\n"
+            "- **需老板拍板**：0 项。\n",
+            encoding="utf-8",
+        )
+        rc_fail, d_fail = self._run_json([
+            "check-handoff", "--report", str(shallow_review), "--section", "浅层复盘",
+            "--repo-root", str(repo), "--strict", "--require-deep",
+        ])
+        self.assertEqual(rc_fail, 1)
+        fail_codes = {e["code"] for e in d_fail["errors"]}
+        self.assertEqual(
+            fail_codes,
+            {
+                "MISSING_DUAL_TRACK_COVERAGE",
+                "MISSING_SWARM_OR_MULTIDOMAIN_SIGNAL",
+                "MISSING_VERIFIABLE_DELIVERABLE",
+            },
+        )
+
+        deep_review = repo / "项目管理" / "深度交账.md"
+        deep_review.write_text(
+            "### 深度复盘\n"
+            "- **现状对标**：当前 6 条现役赛道在途、蓄水池 `20/50`。\n"
+            "- **执行栈核查**：已核对 `prompts/`、`SKILL.md` 与校验脚本 -> 已同步。\n"
+            "- **已顺手落地**：完成 L2 [v1.md](../视频学习/抖音-样例/v1.md) 与 [实证报告.md](../外贸SOHO/研究/实证报告.md)。\n"
+            "- **当下查漏补缺与探索小实验**：\n"
+            "  - **主营提效轨**：经 `agent-scheduler` 派发 `dsh` Swarm 产出 6 赛道样品单与代码审计。\n"
+            "  - **全域探索与行动轨**：按 5 大类触发矩阵跑完外部并行 Swarm + 异模型红队盲审，产出 [实证报告.md](../外贸SOHO/研究/实证报告.md)。\n"
+            "- **已备好待触发**：收定金后启用合同与退税模块。\n"
+            "- **需老板拍板**：0 项。\n",
+            encoding="utf-8",
+        )
+        rc_pass, d_pass = self._run_json([
+            "check-handoff", "--report", str(deep_review), "--section", "深度复盘",
+            "--repo-root", str(repo), "--strict", "--require-deep",
+        ])
+        self.assertEqual(rc_pass, 0, msg=f"Expected --require-deep pass, got: {d_pass}")
+        self.assertEqual(d_pass["errors"], [])
+
+        rc_tpl, d_tpl = self._run_json(["check-handoff", "--emit-template", "zh"])
+        self.assertEqual(rc_tpl, 0)
+        self.assertIn("主营提效轨", d_tpl["template"])
+        self.assertIn("全域探索与行动轨", d_tpl["template"])
+
     def test_hook_stop_loop_safe_and_dual_host(self) -> None:
         from unittest import mock
 
