@@ -207,6 +207,7 @@ class TestAgentHandsRouter(unittest.TestCase):
         self.assertEqual(r_opt["profile_dir"], "Default")
         self.assertEqual(r_opt["lock_scope"], "resource:warm-chrome")
         self.assertTrue(r_opt["readonly_only"])
+        self.assertFalse(r_opt["allow_foreground"])
         self.assertTrue(r_opt["launch_background"])
         self.assertEqual(r_opt["readonly_transport"], "uia_no_cdp")
         self.assertFalse(r_opt["cdp_attach_existing_profile"])
@@ -215,6 +216,7 @@ class TestAgentHandsRouter(unittest.TestCase):
         contract = r_opt["operation_contract"]
         self.assertEqual(contract["window_binding"], "exact_pid_window_id_only")
         self.assertEqual(contract["read_mode"], "os_accessibility_uia_first")
+        self.assertEqual(contract["input_delivery"], "background_only_never_escalate_foreground")
         self.assertFalse(contract["cdp_attach_everyday_profile"])
         self.assertEqual(contract["cdp_isolated_profile_mode"], "persistent_named_isolated")
         self.assertEqual(contract["routine_popups"], "auto_dismiss_cookie_gdpr_newsletter")
@@ -233,6 +235,8 @@ class TestAgentHandsRouter(unittest.TestCase):
         )
         self.assertEqual(r_ego["provider"], "ego-lite")
         self.assertEqual(r_ego["lock_scope"], "resource:account-im")
+        self.assertTrue(r_ego["allow_agent_open_tabs"])
+        self.assertEqual(r_ego["warm_background_fallback"], "cap:web-trusted-warm")
         self.assertFalse(r_ego["allow_public_webforms"])
 
         r_fb = resolve_route(
@@ -252,6 +256,21 @@ class TestAgentHandsRouter(unittest.TestCase):
         r_int = resolve_route("cap:desktop-active-assist", mode="interactive", config=self._cfg(), probe={"cli_tools": {"cua-driver": "/mock/cua"}})
         self.assertTrue(r_int["allowed"])
         self.assertEqual(r_int["provider"], "cua-driver")
+
+    def test_desktop_background_observe_allowed_non_foreground_in_headless(self) -> None:
+        r_hl = resolve_route("cap:desktop-background-observe", mode="headless", config=self._cfg(), probe={"cli_tools": {"cua-driver": "/mock/cua"}})
+        self.assertTrue(r_hl["allowed"])
+        self.assertEqual(r_hl["status"], "ready")
+        self.assertEqual(r_hl["provider"], "cua-driver")
+        self.assertFalse(r_hl["allow_foreground"])
+        self.assertTrue(r_hl["background_only"])
+        self.assertFalse(r_hl["steal_focus"])
+        self.assertEqual(r_hl["operation_contract"]["input_delivery"], "background_only_never_escalate_foreground")
+
+        r_deg = resolve_route("cap:desktop-background-observe", mode="headless", config=self._cfg(), probe={"cli_tools": {}})
+        self.assertTrue(r_deg["allowed"])
+        self.assertEqual(r_deg["status"], "degraded")
+        self.assertEqual(r_deg["provider"], "none")
 
     def test_human_gate_ondemand_queue_only_headless(self) -> None:
         r_hl = resolve_route("cap:human-gate-ondemand", mode="headless", config=self._cfg(), probe={})

@@ -122,7 +122,7 @@ def resolve_route(
                     "executable": sys_browser,
                     "profile_dir": chosen_warm_profile,
                     "lock_scope": warm_lock,
-                    "allow_foreground": True,
+                    "allow_foreground": False,
                     "launch_background": True,
                     "readonly_only": True,
                     "readonly_transport": readonly_transport,
@@ -138,7 +138,7 @@ def resolve_route(
                         "cdp_attach_everyday_profile": False,
                         "cdp_isolated_profile_mode": "persistent_named_isolated",
                         "isolated_named_profile": isolated_name,
-                        "input_delivery": "background_first_escalate_foreground_only_on_refusal",
+                        "input_delivery": "background_only_never_escalate_foreground",
                         "routine_popups": "auto_dismiss_cookie_gdpr_newsletter",
                         "window_cleanup": "close_only_new_window_id_via_agent_hands",
                     },
@@ -217,10 +217,12 @@ def resolve_route(
                 "profile_dir": "",
                 "lock_scope": lock_scope,
                 "allow_foreground": False,
+                "allow_agent_open_tabs": True,
                 "allow_public_webforms": False,
                 "keep_tabs_on_block": False if run_mode == "headless" else True,
-                "fallback_chain": ["chrome-profile"],
-                "notes": "Reserved strictly for logged-in accounts and persistent IM. Never mix public webforms or sweep CAPTCHAs here.",
+                "warm_background_fallback": "cap:web-trusted-warm",
+                "fallback_chain": ["warm-chrome-background", "chrome-profile"],
+                "notes": "Reserved strictly for logged-in accounts and persistent IM. Agents may freely open/restore tabs as needed (closing only temporary tabs opened in this run). Never mix public webforms or sweep CAPTCHAs here.",
             }
         return {
             "capability": cap,
@@ -232,13 +234,46 @@ def resolve_route(
             "profile_dir": im_chrome_profile,
             "lock_scope": lock_scope,
             "allow_foreground": run_mode == "interactive",
+            "allow_agent_open_tabs": True,
             "allow_public_webforms": False,
             "keep_tabs_on_block": False if run_mode == "headless" else True,
-            "fallback_chain": [],
+            "warm_background_fallback": "cap:web-trusted-warm",
+            "fallback_chain": ["warm-chrome-background"],
             "notes": (
                 "ego-browser not installed; degraded automatically to chrome-profile."
                 if degraded
                 else "Using dedicated Chrome profile for persistent accounts and IM."
+            ),
+        }
+
+    if cap == "cap:desktop-background-observe":
+        return {
+            "capability": cap,
+            "mode": run_mode,
+            "allowed": True,
+            "status": "ready" if has_cua else "degraded",
+            "provider": desktop_driver if has_cua else "none",
+            "desktop_driver": desktop_driver if has_cua else "",
+            "executable": "",
+            "profile_dir": "",
+            "lock_scope": "",
+            "allow_foreground": False,
+            "background_only": True,
+            "steal_focus": False,
+            "keep_tabs_on_block": False,
+            "operation_contract": {
+                "window_binding": "exact_pid_window_id_only",
+                "read_mode": "os_accessibility_uia_first",
+                "input_delivery": "background_only_never_escalate_foreground",
+                "forbidden_actions": "foreground_focus_steal_or_unsolicited_mouse_move",
+            },
+            "fallback_chain": ["cap:web-trusted-warm", "cap:web-account-im"],
+            "notes": (
+                "Non-focus-stealing background Computer Use via host Computer-Use / Desktop GUI MCP: "
+                "read UIA accessibility trees, inspect background Chrome windows (opened via `open-warm --background`) "
+                "or visible native IM windows, and send background-only semantic actions without moving the user's cursor "
+                "or switching foreground focus. If a target control refuses background delivery, stop cleanly or fall back "
+                "to browser — never escalate to foreground in headless runs."
             ),
         }
 
