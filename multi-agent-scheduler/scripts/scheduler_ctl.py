@@ -538,6 +538,82 @@ def _load_registry_and_config(sdir: Path) -> tuple[dict[str, Any], dict[str, Any
     return reg, cfg
 
 
+_DYNAMIC_PREFIX_PLACEHOLDER_RE = re.compile(
+    r"\{\{\s*(?:INPUT_PACKET_PATH|OUTPUT_JSON_PATH|RUN_ID|DATE|TIME|UTC|NOW|BEIJING_TIME)\s*\}\}",
+    re.IGNORECASE,
+)
+_LOW_COST_SWEEP_ID_RE = re.compile(r"(?:sweep|scrape|qualif|webform|crawler|harvester)", re.IGNORECASE)
+
+
+def _is_high_frequency_cron(cron_expr: str) -> bool:
+    """Return True when cron triggers hourly or more often."""
+    raw = (cron_expr or "").strip()
+    if raw.upper().startswith("CRON_TZ="):
+        parts = raw.split(None, 1)
+        raw = parts[1].strip() if len(parts) == 2 else ""
+    fields = raw.split()
+    if len(fields) < 5:
+        return False
+    minute_f, hour_f = fields[0], fields[1]
+    if minute_f.startswith("*/") or "," in minute_f:
+        return True
+    if hour_f == "*" or hour_f.startswith("*/"):
+        return True
+    return False
+
+
+def lint_task_cache_and_cost(
+    task_entry: dict[str, Any],
+    prompt_text: str,
+) -> list[dict[str, str]]:
+    """Return non-blocking cache-friendliness and cost-efficiency hints for task creation & doctor."""
+    hints: list[dict[str, str]] = []
+    tid = str(task_entry.get("id") or "")
+    cron = str(task_entry.get("cron") or "")
+    precheck = str(task_entry.get("precheck_cmd") or "").strip()
+    def_prof = str(task_entry.get("default_profile") or "").strip().lower()
+    esc_prof = str(task_entry.get("escalation_profile") or "").strip().lower()
+
+    top_lines = "\n".join((prompt_text or "").splitlines()[:10])
+    if _DYNAMIC_PREFIX_PLACEHOLDER_RE.search(top_lines):
+        hints.append(
+            {
+                "code": "dynamic_prefix_placeholder",
+                "task_id": tid,
+                "message": "Dynamic placeholder found in top 10 lines of prompt; move dynamic paths/timestamps to the tail to maximize cross-run prefix cache hits (DeepSeek/Codex/Claude).",
+            }
+        )
+    if _is_high_frequency_cron(cron) and not precheck:
+        hints.append(
+            {
+                "code": "high_freq_missing_precheck",
+                "task_id": tid,
+                "message": "High-frequency schedule has no --precheck-cmd; add a 0-Token Python/shell precheck to skip empty queues or unchanged state.",
+            }
+        )
+    prompt_bytes = len((prompt_text or "").encode("utf-8"))
+    if prompt_bytes > 12288:
+        hints.append(
+            {
+                "code": "oversized_prompt_body",
+                "task_id": tid,
+                "message": f"Prompt body is {prompt_bytes // 1024} KB (>12 KB); offload reference rules into lazy-loaded skill references/ to cut Turn-1 cold-start tokens.",
+            }
+        )
+    if (
+        (def_prof == "deep-work" or _LOW_COST_SWEEP_ID_RE.search(tid))
+        and esc_prof == "escalation-pro"
+    ):
+        hints.append(
+            {
+                "code": "heavy_escalation_on_sweep",
+                "task_id": tid,
+                "message": "Low-cost sweep/batch task escalates directly to 'escalation-pro'; consider routing escalation to mid-tier ('all-agy') to avoid burning flagship quota on scraping/CAPTCHA blocks.",
+            }
+        )
+    return hints
+
+
 def add_task(
     *,
     task_id: str,
@@ -605,7 +681,8 @@ def add_task(
     automations.append(entry)
     reg["automations"] = automations
     _write_json_atomic(sdir / "registry.json", reg)
-    return {"ok": True, "task": entry, "state_dir": str(sdir)}
+    hints = lint_task_cache_and_cost(entry, content)
+    return {"ok": True, "task": entry, "state_dir": str(sdir), "cost_cache_hints": hints}
 
 
 def set_task_enabled(task_id: str, enabled: bool, *, state_dir: Path) -> dict[str, Any]:
@@ -2286,9 +2363,10 @@ def build_runner_invocation(
     if runner == "codex":
         bypass_sandbox = bool(prof.get("bypass_sandbox", True))
         disable_node_repl = bool(prof.get("disable_node_repl", True))
+        disable_memories = bool(prof.get("disable_memories", True))
         approve_for_me = bool(prof.get("approve_for_me", True))
         model = str(prof.get("model") or "").strip()
-        effort = str(prof.get("reasoning_effort") or prof.get("effort") or "high").strip()
+        effort = str(prof.get("reasoning_effort") or prof.get("effort") or "medium").strip()
         cmd = [binary, "exec", "--json"]
         if bypass_sandbox:
             cmd.append("--dangerously-bypass-approvals-and-sandbox")
@@ -2298,6 +2376,8 @@ def build_runner_invocation(
             cmd.extend(["-s", "workspace-write"])
         if disable_node_repl:
             cmd.extend(["-c", "mcp_servers.node_repl.enabled=false"])
+        if disable_memories:
+            cmd.extend(["--disable", "memories"])
         if model:
             cmd.extend(["-m", model])
         if effort:
@@ -2309,7 +2389,7 @@ def build_runner_invocation(
         return cmd, prompt, "codex resume --last"
     if runner == "claude":
         model = str(prof.get("model") or "").strip()
-        effort = str(prof.get("effort") or "max").strip()
+        effort = str(prof.get("effort") or "medium").strip()
         perm_mode = str(prof.get("permission_mode") or "bypassPermissions").strip()
         allowed_tools = str(prof.get("allowed_tools") or "Read,Write,Edit,Glob,Grep").strip()
         cmd = [binary, "-p", "--output-format", "json", "--session-id", sid]
@@ -3069,12 +3149,20 @@ def execute_task(
             "review_item": rev,
         }
 
-    prompt_body = (state_dir / entry["prompt_file"]).read_text(encoding="utf-8-sig")
-    priority_block = _format_priority_prompt_block(due_priority, state_dir)
+    prompt_body = (state_dir / entry["prompt_file"]).read_text(encoding="utf-8-sig").rstrip()
+    priority_block = _format_priority_prompt_block(due_priority, state_dir).strip()
+    # Static-first / dynamic-last layout: keeps byte-0 static instructions identical
+    # across runs so DeepSeek, Codex, and Claude prefix caches hit reliably.
+    dynamic_tail = [
+        f"[TIME CONTEXT] UTC={to_utc_iso(ref)} | Operator={format_operator_time(ref, op_tz)} | Cron={entry['cron']}"
+    ]
+    if priority_block:
+        dynamic_tail.append(priority_block)
     prompt = (
-        f"[TIME CONTEXT] UTC={to_utc_iso(ref)} | Operator={format_operator_time(ref, op_tz)} | Cron={entry['cron']}\n"
         "[HUMAN HANDOFF] If context, inputs, or layout approval are missing, emit `NEEDS_HUMAN_INPUT: <short title>` instead of waiting interactively.\n\n"
-        f"{priority_block}{prompt_body}"
+        f"{prompt_body}\n\n"
+        + "\n\n".join(dynamic_tail)
+        + "\n"
     )
 
     exec_fn = runner_fn or _default_subprocess_runner
@@ -3624,6 +3712,19 @@ def build_doctor_report(
         with _open_db(state_dir) as conn:
             open_reviews = int(conn.execute("SELECT COUNT(*) FROM review_items WHERE status = 'open'").fetchone()[0])
 
+    cost_cache_hints: list[dict[str, str]] = []
+    for entry in reg.get("automations", []):
+        if not isinstance(entry, dict):
+            continue
+        p_rel = str(entry.get("prompt_file") or "").strip()
+        p_txt = ""
+        if p_rel and (state_dir / p_rel).is_file():
+            try:
+                p_txt = (state_dir / p_rel).read_text(encoding="utf-8-sig", errors="replace")
+            except OSError:
+                p_txt = ""
+        cost_cache_hints.extend(lint_task_cache_and_cost(entry, p_txt))
+
     plat = _target_platform(platform)
     rep: dict[str, Any] = {
         "ok": True,
@@ -3637,6 +3738,7 @@ def build_doctor_report(
         "open_review_items": open_reviews,
         "pending_priority_items": len(list_priority_items(state_dir, include_closed=False)),
         "runners": runners,
+        "cost_cache_hints": cost_cache_hints,
     }
     if plat == "windows":
         saved_py = str(cfg.get("scheduler_python") or "").strip()

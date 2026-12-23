@@ -141,18 +141,20 @@ def build_l2_review_prompt(
     anomaly_flags: list[str],
     l1_result: dict[str, Any],
 ) -> str:
+    # Static instructions first, dynamic audit payload last for cross-audit prefix caching.
     return (
-        f"[L2 READ-ONLY QUALITY AUDIT] Task={task_id}\n"
+        "[L2 READ-ONLY QUALITY AUDIT]\n"
         "Strict rule: Do NOT modify files, databases, or send external messages.\n"
-        f"L1 Anomaly Flags: {json.dumps(anomaly_flags, ensure_ascii=False)}\n"
-        f"L1 Result: {json.dumps(l1_result, ensure_ascii=False)}\n"
-        f"Input Summary: {input_summary[:2000]}\n"
-        f"Output Summary: {output_summary[:3500]}\n\n"
         "Decide exactly one verdict and reply ONLY with strict JSON:\n"
         '- "PASS": output is valid and grounded despite anomaly warning.\n'
         '- "ESCALATE_RERUN": output quality/evidence is weak or suspicious; re-run using escalation profile.\n'
         '- "BLOCK_NOTIFY": dangerous error or irreconcilable hallucination; block ingestion and alert operator.\n'
-        'Format: {"verdict": "PASS|ESCALATE_RERUN|BLOCK_NOTIFY", "reason": "<one crisp sentence>"}'
+        'Format: {"verdict": "PASS|ESCALATE_RERUN|BLOCK_NOTIFY", "reason": "<one crisp sentence>"}\n\n'
+        f"Task: {task_id}\n"
+        f"L1 Anomaly Flags: {json.dumps(anomaly_flags, ensure_ascii=False)}\n"
+        f"L1 Result: {json.dumps(l1_result, ensure_ascii=False)}\n"
+        f"Input Summary: {input_summary[:2000]}\n"
+        f"Output Summary: {output_summary[:3500]}"
     )
 
 
@@ -360,12 +362,13 @@ def run_with_quality_gate(
     active_res = exec_res
     active_profile = prof_name
 
-    # L1 retry once on same profile if failed
+    # L1 retry once on same profile if failed (append correction at tail to preserve static prefix cache)
     if not l1.get("ok"):
         retried = True
         retry_prompt = (
+            f"{prompt.rstrip()}\n\n"
             f"[L1 CORRECTION REQUIRED] Previous output failed deterministic verification: "
-            f"{json.dumps(l1.get('hard_fails') or [], ensure_ascii=False)}. Fix all errors.\n\n{prompt}"
+            f"{json.dumps(l1.get('hard_fails') or [], ensure_ascii=False)}. Fix all errors."
         )
         retry_res = execute_profile_targets(
             global_dir=gdir,
@@ -384,13 +387,14 @@ def run_with_quality_gate(
             active_res = retry_res
             l1 = _run_verify()
 
-    # Escalate if L1 still fails
+    # Escalate if L1 still fails (append notice at tail to preserve static prefix cache)
     if not l1.get("ok") and esc_profile and esc_profile != prof_name:
         escalated = True
         active_profile = esc_profile
         esc_prompt = (
+            f"{prompt.rstrip()}\n\n"
             f"[ESCALATED RECOVERY] Lower tier profile {prof_name!r} failed verification: "
-            f"{json.dumps(l1.get('hard_fails') or [], ensure_ascii=False)}.\n\n{prompt}"
+            f"{json.dumps(l1.get('hard_fails') or [], ensure_ascii=False)}."
         )
         esc_res = execute_profile_targets(
             global_dir=gdir,
@@ -456,7 +460,7 @@ def run_with_quality_gate(
                 global_dir=gdir,
                 global_cfg=global_cfg,
                 profile_name=esc_profile,
-                prompt=f"[L2 ESCALATED RERUN] Reason: {l2_reason}\n\n{prompt}",
+                prompt=f"{prompt.rstrip()}\n\n[L2 ESCALATED RERUN] Reason: {l2_reason}",
                 repo_root=repo_root,
                 state_dir=state_dir,
                 timeout_s=timeout_s,

@@ -2727,6 +2727,108 @@ class TestV23LifecycleAndOneshot(unittest.TestCase):
         self.assertIn("addEventListener('scroll'", html)
         self.assertIn("addEventListener('resize'", html)
 
+    def test_system_level_prefix_cache_static_first_and_codex_disable_memories(self) -> None:
+        # 1) L2 review prompt puts static instructions before dynamic payload
+        p_a = quality_gate.build_l2_review_prompt(
+            "task-a",
+            input_summary="in-a",
+            output_summary="out-a",
+            anomaly_flags=["flag_a"],
+            l1_result={"ok": True, "score": 85},
+        )
+        p_b = quality_gate.build_l2_review_prompt(
+            "task-b",
+            input_summary="in-b",
+            output_summary="out-b",
+            anomaly_flags=["flag_b"],
+            l1_result={"ok": True, "score": 70},
+        )
+        self.assertTrue(p_a.startswith("[L2 READ-ONLY QUALITY AUDIT]"))
+        static_a = p_a.split("\nTask: ", 1)[0]
+        static_b = p_b.split("\nTask: ", 1)[0]
+        self.assertEqual(static_a, static_b)
+
+        # 2) Headless codex command disables personal interactive memories by default
+        cmd, _, _ = ctl.build_runner_invocation(
+            "codex",
+            "codex",
+            "hello",
+            Path.cwd(),
+            profile_cfg={"model": "group/codex-astra", "reasoning_effort": "medium"},
+        )
+        self.assertIn("--disable", cmd)
+        self.assertEqual(cmd[cmd.index("--disable") + 1], "memories")
+
+        # 3) execute_task puts static prompt body ahead of dynamic [TIME CONTEXT]
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            sdir = Path(ctl.init_workspace(repo_root=repo)["state_dir"])
+            ctl.add_task(
+                task_id="cache-demo",
+                name="Cache Demo",
+                cron="CRON_TZ=UTC 0 9 * * *",
+                prompt_text="STATIC RULES BODY",
+                repo_root=repo,
+                state_dir=sdir,
+            )
+            seen_prompts: list[str] = []
+
+            def fake_runner(cmd, stdin_text, cwd, timeout_s):
+                seen_prompts.append(stdin_text)
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"status":"ok"}', stderr="")
+
+            ctl.execute_task(
+                task_id="cache-demo",
+                repo_root=repo,
+                state_dir=sdir,
+                now_utc=dt.datetime(2026, 12, 23, 9, 0, tzinfo=dt.timezone.utc),
+                runner_fn=fake_runner,
+                use_global_routing=False,
+            )
+            self.assertEqual(len(seen_prompts), 1)
+            self.assertLess(seen_prompts[0].index("STATIC RULES BODY"), seen_prompts[0].index("[TIME CONTEXT]"))
+
+        # 4) Non-blocking cache & cost lint hints on add_task and build_doctor_report
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            sdir = Path(ctl.init_workspace(repo_root=repo)["state_dir"])
+            noisy = ctl.add_task(
+                task_id="prospect-sweep-demo",
+                name="Sweep Demo",
+                cron="CRON_TZ=UTC */15 * * * *",
+                prompt_text="Read {{INPUT_PACKET_PATH}} now.\n" + ("x" * 13000),
+                default_profile="deep-work",
+                escalation_profile="escalation-pro",
+                repo_root=repo,
+                state_dir=sdir,
+            )
+            codes = {h["code"] for h in noisy["cost_cache_hints"]}
+            self.assertEqual(
+                codes,
+                {
+                    "dynamic_prefix_placeholder",
+                    "high_freq_missing_precheck",
+                    "oversized_prompt_body",
+                    "heavy_escalation_on_sweep",
+                },
+            )
+            clean = ctl.add_task(
+                task_id="daily-summary",
+                name="Daily Summary",
+                cron="CRON_TZ=UTC 0 9 * * *",
+                prompt_text="Static rules first.\n\nDetails follow cleanly.",
+                precheck_cmd="python -c 'print(1)'",
+                default_profile="deep-work",
+                escalation_profile="all-agy",
+                repo_root=repo,
+                state_dir=sdir,
+            )
+            self.assertEqual(clean["cost_cache_hints"], [])
+            doc = ctl.build_doctor_report(repo_root=repo, state_dir=sdir)
+            self.assertGreaterEqual(len(doc["cost_cache_hints"]), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

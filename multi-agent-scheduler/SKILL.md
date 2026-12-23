@@ -113,6 +113,18 @@ uv run scripts/scheduler_ctl.py export-plugin --dest ~/.gemini/config/plugins/mu
 - **Magpie expiry-proof two-layer routing**: Keep Magpie on `routing: "drain"` + `freeOnly: true` (preserving Prompt Cache hits across multi-account rotation; remove permanently exhausted accounts) and point `agent-scheduler`'s `dsh_default` Priority 1 to Magpie's virtual routing group `auto/deepseek-v4.1-flash` with paid low-cost relays at Priority 2/3 so time-limited promos expire with zero downtime.
 - **Pre-migration benchmark gate**: Before moving production schedules to alternate runners: (1) verify repo `.agents/skills/` are mirrored into `.claude/skills/` for Claude Code (`codex`/`dsh` share `~/.agents/skills/`); (2) run a read-only full-stack smoke test (`AGENTS.md` + skill + `web-gateway` + browser probe) and inspect actual relay billing for Prompt Cache discounts; (3) when benchmarking under a harness-held workspace lease (e.g. `resource:space1`), explicitly declare lease ownership in the prompt so rule-abiding runners do not self-block; (4) keep open-ended unfamiliar buyer-facing DOM sends on frontier models (`codex`/`claude`/`agy`) rather than `v4.1-flash`.
 
+## New-Task Cache & Cost Design Pre-Flight (Agent Guidance)
+
+Runtime safeguards (`execute_task` tail-appending `[TIME CONTEXT]` & priority blocks, tail-appended L1/L2 retries, headless `codex exec --disable memories`) are only a safety net. Before creating any new scheduled or `once` task, review and advise the user on 5 points:
+
+1. **0-Token precheck**: Hourly/faster crons must attach `--precheck-cmd` returning `{"skip": true}` on empty queues or unchanged hashes.
+2. **Lean 3-tier escalation**: Never route scraping, sweeping, or CAPTCHA-prone tasks to flagship escalation—use a mid-tier low-cost fallback.
+3. **Static-first & slim context**: Keep top of prompts 100% static (no inline dates/IDs/dynamic JSON), body `<= 12 KB`, and deep tactics in `references/`.
+4. **Decouple >5m I/O from 5m-TTL / high-cost models**: Run slow browser/scraping on low-cost runners (`DeepSeek` / low-rate `Sol`), and hand compact fact packets to short (`1–3` turn) frontier review.
+5. **Block vs. retry separation**: Route deterministic blockers (missing files/CAPTCHAs) straight to human/QA gate (`0` auto-retries); cap transient retries at `<= 2` with cooldown.
+
+`agent-scheduler add` and `doctor` emit non-blocking `cost_cache_hints` to surface these checks during task creation.
+
 ## Verification
 
 Run the built-in self-test suite after edits to scheduler logic:
