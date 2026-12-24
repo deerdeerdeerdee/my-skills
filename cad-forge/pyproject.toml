@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cad-forge"
+version = "0.1.0"
+description = "Cross-agent lightweight 2D/3D parametric CAD & dual-audience visualization CLI (Build123d/OpenCASCADE + ezdxf + trimesh + headless Three.js PBR studio & static web preview packer) for Antigravity, Claude Code, Codex, DeepSeek Harness, and headless schedulers."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.urls]
+Repository = "https://github.com/deerdeerdeerdee/my-skills"
+
+[project.scripts]
+cad-forge = "cad_forge_ctl:main"
+cadf = "cad_forge_ctl:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = [
+  "scripts/cad_forge_ctl.py",
+]
+
+[tool.hatch.build.targets.wheel.sources]
+"scripts" = ""
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "pyproject.toml",
+  "README.md",
+  "SKILL.md",
+  "references",
+  "scripts/cad_forge_ctl.py",
+  "scripts/test_cad_forge.py",
+]
