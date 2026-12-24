@@ -2829,6 +2829,45 @@ class TestV23LifecycleAndOneshot(unittest.TestCase):
             doc = ctl.build_doctor_report(repo_root=repo, state_dir=sdir)
             self.assertGreaterEqual(len(doc["cost_cache_hints"]), 4)
 
+    def test_inspect_repo_live_and_web_console_live_api(self) -> None:
+        from agent_scheduler_pkg import repo_adapter, web_console
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            gdir = root / "global"
+            gdir.mkdir()
+            sdir = Path(ctl.init_workspace(repo_root=repo)["state_dir"])
+            ctl.add_task(
+                task_id="demo-radar",
+                name="Demo Radar",
+                cron="CRON_TZ=Asia/Shanghai 5,15,25,35,45,55 8-23 * * *",
+                prompt_text="Static prompt body.",
+                repo_root=repo,
+                state_dir=sdir,
+            )
+            now_dt = dt.datetime(2026, 12, 24, 6, 40, 0, tzinfo=dt.timezone.utc)  # 14:40 BJ
+            meta = {"slug": "demo", "path": str(repo), "adapter": "standard", "state_rel": ".agent-scheduler"}
+            live = repo_adapter.inspect_repo_live(
+                meta,
+                {"profiles": {}},
+                gdir,
+                now_utc=now_dt,
+                upcoming_hours=2.0,
+            )
+            self.assertTrue(live["ok"])
+            self.assertEqual(len(live["upcoming"]), 1)
+            self.assertEqual(live["upcoming"][0]["task_id"], "demo-radar")
+            self.assertEqual(live["upcoming"][0]["in_sec"], 300)
+            self.assertIn("demo-radar", live["next_by_task"])
+
+            # Verify console_ui.html contains the live panel & auto-refresh hooks
+            tpl = web_console._read_console_template()
+            self.assertIn("live-monitor-card", tpl)
+            self.assertIn("/api/live", tpl)
+            self.assertIn("实时执行与排期倒计时", tpl)
+
 
 if __name__ == "__main__":
     unittest.main()

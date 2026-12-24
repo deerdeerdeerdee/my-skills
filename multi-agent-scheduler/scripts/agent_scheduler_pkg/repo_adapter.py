@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import datetime as dt
 import json
 import os
@@ -10,7 +11,13 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from typing import Any, Callable
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment]
 
 from .config_store import (
     cleanup_task_global_refs,
@@ -22,6 +29,682 @@ from .config_store import (
 )
 from .oneshot_store import list_repo_oneshot_jobs
 from .runner_engine import get_task_breaker, list_active_provider_slots, run_subprocess_tree
+
+
+CRON_TZ_PREFIX_RE = re.compile(r"^\s*(?:CRON_TZ|TZ)=([A-Za-z0-9_/+.-]+)\s+(.+?)\s*$")
+
+
+def _parse_utc_iso_dt(raw: str | None) -> dt.datetime | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _to_utc_iso_str(ts: dt.datetime) -> str:
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=dt.timezone.utc)
+    return ts.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _to_tz_dt(utc_dt: dt.datetime, tz_name: str = "Asia/Shanghai") -> dt.datetime:
+    base = utc_dt.replace(tzinfo=dt.timezone.utc) if utc_dt.tzinfo is None else utc_dt.astimezone(dt.timezone.utc)
+    if ZoneInfo is not None:
+        try:
+            return base.astimezone(ZoneInfo(tz_name))
+        except Exception:
+            pass
+    if tz_name in {"Asia/Shanghai", "Asia/Chongqing", "PRC"}:
+        return base.astimezone(dt.timezone(dt.timedelta(hours=8)))
+    return base
+
+
+def _format_beijing_dt(utc_dt: dt.datetime | None, *, include_seconds: bool = False) -> str:
+    if utc_dt is None:
+        return ""
+    bj = _to_tz_dt(utc_dt, "Asia/Shanghai")
+    fmt = "%Y-%m-%d %H:%M:%S" if include_seconds else "%Y-%m-%d %H:%M"
+    return f"{bj.strftime(fmt)} 北京时间"
+
+
+def _format_duration_zh(seconds: float | int | None) -> str:
+    if seconds is None:
+        return "—"
+    sec = max(0, int(round(float(seconds))))
+    if sec < 60:
+        return f"{sec}秒"
+    mins, rem_s = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}分{rem_s}秒" if rem_s else f"{mins}分"
+    hours, rem_m = divmod(mins, 60)
+    if hours < 24:
+        return f"{hours}小时{rem_m}分" if rem_m else f"{hours}小时"
+    days, rem_h = divmod(hours, 24)
+    return f"{days}天{rem_h}小时" if rem_h else f"{days}天"
+
+
+def _get_host_boot_utc() -> dt.datetime | None:
+    try:
+        if sys.platform == "win32":
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetTickCount64.restype = ctypes.c_uint64
+            ticks_ms = int(kernel32.GetTickCount64())
+            if ticks_ms >= 0:
+                boot_epoch = time.time() - (ticks_ms / 1000.0)
+                return dt.datetime.fromtimestamp(boot_epoch, tz=dt.timezone.utc).replace(microsecond=0)
+        else:
+            pstat = Path("/proc/stat")
+            if pstat.is_file():
+                for line in pstat.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("btime "):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            return dt.datetime.fromtimestamp(int(parts[1]), tz=dt.timezone.utc)
+    except Exception:
+        return None
+    return None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    pid_int = int(pid or 0)
+    if pid_int <= 0:
+        return False
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid_int)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return int(exit_code.value) == 259
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _parse_cron_field_vals(token: str, min_val: int, max_val: int, *, is_dow: bool = False) -> set[int]:
+    values: set[int] = set()
+    for part in token.split(","):
+        item = part.strip()
+        if not item:
+            raise ValueError(f"Empty cron part in {token!r}")
+        step = 1
+        if "/" in item:
+            base, step_raw = item.split("/", 1)
+            step = int(step_raw)
+            if step <= 0:
+                raise ValueError(f"Invalid cron step {step_raw!r}")
+        else:
+            base = item
+        if base == "*":
+            lo, hi = min_val, max_val
+        elif "-" in base:
+            lo_s, hi_s = base.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+        else:
+            val = int(base)
+            lo, hi = val, val
+        for num in range(lo, hi + 1, step):
+            if is_dow and num == 7:
+                values.add(0)
+            elif min_val <= num <= max_val:
+                values.add(num)
+            else:
+                raise ValueError(f"Cron value {num} out of bounds")
+    return values
+
+
+def _next_cron_run_utc(
+    cron_expr: str,
+    now_utc: dt.datetime,
+    *,
+    default_tz: str = "Asia/Shanghai",
+    max_horizon_hours: int = 168,
+) -> dict[str, Any] | None:
+    raw = (cron_expr or "").strip()
+    if not raw:
+        return None
+    tz_name = default_tz
+    expr = raw
+    m = CRON_TZ_PREFIX_RE.match(raw)
+    if m:
+        tz_name = m.group(1).strip()
+        expr = m.group(2).strip()
+    parts = expr.split()
+    if len(parts) != 5:
+        return None
+    try:
+        minutes = _parse_cron_field_vals(parts[0], 0, 59)
+        hours = _parse_cron_field_vals(parts[1], 0, 23)
+        doms = _parse_cron_field_vals(parts[2], 1, 31)
+        months = _parse_cron_field_vals(parts[3], 1, 12)
+        dows = _parse_cron_field_vals(parts[4], 0, 7, is_dow=True)
+    except ValueError:
+        return None
+    dom_wild = parts[2].strip() == "*"
+    dow_wild = parts[4].strip() == "*"
+
+    ref_utc = now_utc.replace(tzinfo=dt.timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(dt.timezone.utc)
+    cand_utc = ref_utc.replace(second=0, microsecond=0) + dt.timedelta(minutes=1)
+    end_utc = ref_utc + dt.timedelta(hours=max(1, int(max_horizon_hours)))
+
+    while cand_utc <= end_utc:
+        local_dt = _to_tz_dt(cand_utc, tz_name)
+        cron_dow = (local_dt.weekday() + 1) % 7
+        dom_ok = local_dt.day in doms
+        dow_ok = cron_dow in dows
+        day_ok = (dom_ok or dow_ok) if (not dom_wild and not dow_wild) else (dom_ok and dow_ok)
+        if local_dt.month not in months or not day_ok or local_dt.hour not in hours:
+            cand_utc += dt.timedelta(minutes=max(1, 60 - local_dt.minute))
+            continue
+        if local_dt.minute in minutes:
+            in_sec = max(0, int(round((cand_utc - ref_utc).total_seconds())))
+            return {
+                "next_run_utc": _to_utc_iso_str(cand_utc),
+                "next_run_beijing": _format_beijing_dt(cand_utc),
+                "in_sec": in_sec,
+                "in_label": _format_duration_zh(in_sec),
+            }
+        cand_utc += dt.timedelta(minutes=1)
+    return None
+
+
+def _load_duration_stats(
+    global_dir: str | Path | None,
+    repo_slug: str,
+    db_path: Path,
+    adapter: str,
+) -> dict[str, dict[str, Any]]:
+    stats: dict[str, dict[str, Any]] = {}
+    if global_dir:
+        hdb = Path(global_dir) / "provider-health.db"
+        if hdb.is_file():
+            try:
+                conn = sqlite3.connect(str(hdb), timeout=3.0)
+                conn.row_factory = sqlite3.Row
+                try:
+                    has_tbl = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_runs'"
+                    ).fetchone()
+                    if has_tbl:
+                        rows = conn.execute(
+                            """
+                            SELECT task_id,
+                                   COUNT(*) AS n,
+                                   AVG(elapsed_sec) AS avg_sec,
+                                   MAX(elapsed_sec) AS max_sec
+                            FROM (
+                                SELECT task_id, elapsed_sec,
+                                       ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY created_at_utc DESC) AS rn
+                                FROM audit_runs
+                                WHERE elapsed_sec > 0 AND (repo_slug = ? OR ? = '')
+                            )
+                            WHERE rn <= 30
+                            GROUP BY task_id
+                            """,
+                            (repo_slug, repo_slug),
+                        ).fetchall()
+                        for r in rows:
+                            tid = str(r["task_id"] or "").strip()
+                            if tid and r["avg_sec"]:
+                                stats[tid] = {
+                                    "samples": int(r["n"] or 0),
+                                    "avg_sec": round(float(r["avg_sec"]), 1),
+                                    "max_sec": round(float(r["max_sec"] or r["avg_sec"]), 1),
+                                }
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                pass
+    if db_path.is_file():
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=3.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                table = "automation_runs" if adapter == "pengbridge" else "slot_leases"
+                has_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                ).fetchone()
+                if has_tbl:
+                    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                    if "started_at_utc" in cols and "finished_at_utc" in cols:
+                        zt_filter = "AND zero_token = 0" if "zero_token" in cols else ""
+                        rows = conn.execute(
+                            f"""
+                            SELECT task_id,
+                                   COUNT(*) AS n,
+                                   AVG((julianday(finished_at_utc) - julianday(started_at_utc)) * 86400.0) AS avg_sec,
+                                   MAX((julianday(finished_at_utc) - julianday(started_at_utc)) * 86400.0) AS max_sec
+                            FROM {table}
+                            WHERE status = 'succeeded' {zt_filter}
+                              AND started_at_utc != '' AND finished_at_utc != ''
+                              AND (julianday(finished_at_utc) - julianday(started_at_utc)) * 86400.0 >= 2.0
+                            GROUP BY task_id
+                            """
+                        ).fetchall()
+                        for r in rows:
+                            tid = str(r["task_id"] or "").strip()
+                            if tid and r["avg_sec"] and tid not in stats:
+                                stats[tid] = {
+                                    "samples": int(r["n"] or 0),
+                                    "avg_sec": round(float(r["avg_sec"]), 1),
+                                    "max_sec": round(float(r["max_sec"] or r["avg_sec"]), 1),
+                                }
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+    return stats
+
+
+def _estimate_live_eta(
+    *,
+    elapsed_sec: int,
+    avg_sec: float | None,
+    cap_remaining_sec: int | None,
+    ref_utc: dt.datetime,
+) -> dict[str, Any]:
+    if avg_sec is not None and avg_sec >= 5.0:
+        if elapsed_sec < avg_sec:
+            rem = max(5, int(round(avg_sec - elapsed_sec)))
+            eta_dt = ref_utc + dt.timedelta(seconds=rem)
+            pct = min(95, max(5, int(round((elapsed_sec / avg_sec) * 100))))
+            return {
+                "eta_remaining_sec": rem,
+                "eta_utc": _to_utc_iso_str(eta_dt),
+                "eta_beijing": _format_beijing_dt(eta_dt),
+                "eta_label": f"约剩 {_format_duration_zh(rem)}（预计 {_to_tz_dt(eta_dt).strftime('%H:%M')}）",
+                "overtime": False,
+                "progress_pct": pct,
+                "eta_source": "history_avg",
+            }
+        over_s = int(round(elapsed_sec - avg_sec))
+        cap_note = ""
+        eta_utc = ""
+        eta_bj = ""
+        if cap_remaining_sec is not None and cap_remaining_sec > 0:
+            cap_dt = ref_utc + dt.timedelta(seconds=cap_remaining_sec)
+            eta_utc = _to_utc_iso_str(cap_dt)
+            eta_bj = _format_beijing_dt(cap_dt)
+            cap_note = f" · 上限 {_to_tz_dt(cap_dt).strftime('%H:%M')}"
+        return {
+            "eta_remaining_sec": cap_remaining_sec,
+            "eta_utc": eta_utc,
+            "eta_beijing": eta_bj,
+            "eta_label": f"已超均值 +{_format_duration_zh(over_s)}{cap_note}",
+            "overtime": True,
+            "progress_pct": 95,
+            "eta_source": "overtime_cap",
+        }
+    if cap_remaining_sec is not None and cap_remaining_sec > 0:
+        cap_dt = ref_utc + dt.timedelta(seconds=cap_remaining_sec)
+        total_cap = max(1, elapsed_sec + cap_remaining_sec)
+        pct = min(95, max(5, int(round((elapsed_sec / total_cap) * 100))))
+        return {
+            "eta_remaining_sec": cap_remaining_sec,
+            "eta_utc": _to_utc_iso_str(cap_dt),
+            "eta_beijing": _format_beijing_dt(cap_dt),
+            "eta_label": f"暂无均值 · 最晚约 {_to_tz_dt(cap_dt).strftime('%H:%M')}",
+            "overtime": False,
+            "progress_pct": pct,
+            "eta_source": "lease_cap",
+        }
+    return {
+        "eta_remaining_sec": None,
+        "eta_utc": "",
+        "eta_beijing": "",
+        "eta_label": "执行中（暂无历史均值）",
+        "overtime": False,
+        "progress_pct": None,
+        "eta_source": "unknown",
+    }
+
+
+def _row_running_is_stale(
+    rd: dict[str, Any],
+    *,
+    ref_utc: dt.datetime,
+    cur_boot: dt.datetime | None,
+    pid_checker: Callable[[int], bool],
+) -> bool:
+    owner_pid = int(rd.get("owner_pid") or 0)
+    if cur_boot is not None:
+        stored_boot = _parse_utc_iso_dt(rd.get("host_boot_utc"))
+        if stored_boot is not None:
+            if (cur_boot - stored_boot).total_seconds() > 30:
+                return True
+        else:
+            started = _parse_utc_iso_dt(rd.get("started_at_utc"))
+            if owner_pid <= 0 and started is not None and ref_utc >= cur_boot and (cur_boot - started).total_seconds() > 10:
+                return True
+    if owner_pid > 0 and not pid_checker(owner_pid):
+        return True
+    exp = _parse_utc_iso_dt(rd.get("lease_expires_utc"))
+    if exp is not None and exp <= ref_utc:
+        return True
+    return False
+
+
+def inspect_repo_live(
+    repo_meta: dict[str, Any],
+    global_cfg: dict[str, Any],
+    global_dir: str | Path | None = None,
+    *,
+    now_utc: dt.datetime | None = None,
+    upcoming_hours: float = 2.0,
+    recent_limit: int = 8,
+    boot_utc: dt.datetime | None = None,
+    pid_checker: Callable[[int], bool] | None = None,
+) -> dict[str, Any]:
+    """Read-only 0-Token live monitor: running tasks with ETA, upcoming countdown queue, recent runs, and locks."""
+    slug = str(repo_meta.get("slug") or "")
+    adapter, repo_root, paths = _repo_paths(repo_meta)
+    ref_utc = now_utc or utc_now()
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=dt.timezone.utc)
+    else:
+        ref_utc = ref_utc.astimezone(dt.timezone.utc)
+    cur_boot = boot_utc if boot_utc is not None else _get_host_boot_utc()
+    checker = pid_checker or _is_pid_alive
+    horizon_h = max(0.5, min(168.0, float(upcoming_hours or 2.0)))
+
+    reg = read_json(paths["registry"], {"automations": []})
+    cfg = read_json(paths["config"], {"paused_all": False, "disabled_tasks": []})
+    paused_all = bool(cfg.get("paused_all", False))
+    disabled = set(str(x) for x in (cfg.get("disabled_tasks") or []))
+    op_tz = str((reg.get("governance") or {}).get("operator_timezone") or "Asia/Shanghai")
+
+    task_meta: dict[str, dict[str, Any]] = {}
+    for entry in reg.get("automations") or []:
+        if isinstance(entry, dict) and entry.get("id"):
+            task_meta[str(entry["id"]).strip()] = entry
+
+    duration_stats = _load_duration_stats(global_dir, slug, paths["db"], adapter)
+
+    active_slots_all: list[dict[str, Any]] = []
+    active_slot_by_task: dict[str, dict[str, Any]] = {}
+    try:
+        active_slots_all = list_active_provider_slots(global_dir)
+        for sl in active_slots_all:
+            owner = str(sl.get("owner") or "")
+            if owner.startswith(f"{slug}:"):
+                active_slot_by_task[owner.split(":", 1)[1]] = sl
+    except Exception:
+        pass
+
+    active_leases: list[dict[str, Any]] = []
+    lease_by_owner: dict[str, list[str]] = {}
+    running_items: list[dict[str, Any]] = []
+    recent_items: list[dict[str, Any]] = []
+
+    db_path = paths["db"]
+    if db_path.is_file():
+        conn = sqlite3.connect(str(db_path), timeout=4.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            # Shared work_leases (pengbridge)
+            has_wl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_leases'"
+            ).fetchone()
+            if has_wl:
+                for lrow in conn.execute("SELECT * FROM work_leases ORDER BY claimed_at_utc DESC").fetchall():
+                    ld = dict(lrow)
+                    lexp = _parse_utc_iso_dt(ld.get("expires_at_utc"))
+                    lpid = int(ld.get("pid") or 0)
+                    if lexp is None or lexp <= ref_utc:
+                        continue
+                    if lpid > 0 and not checker(lpid):
+                        continue
+                    owner = str(ld.get("owner") or "")
+                    scope = str(ld.get("scope_key") or "")
+                    active_leases.append(
+                        {
+                            "scope_key": scope,
+                            "owner": owner,
+                            "purpose": str(ld.get("purpose") or ""),
+                            "pid": lpid,
+                            "expires_at_utc": str(ld.get("expires_at_utc") or ""),
+                            "expires_at_beijing": _format_beijing_dt(lexp),
+                        }
+                    )
+                    if owner:
+                        lease_by_owner.setdefault(owner, []).append(scope)
+
+            table = "automation_runs" if adapter == "pengbridge" else "slot_leases"
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone()
+            if has_tbl:
+                for rrow in conn.execute(
+                    f"SELECT * FROM {table} WHERE status = 'running' ORDER BY started_at_utc ASC"
+                ).fetchall():
+                    rd = dict(rrow)
+                    if _row_running_is_stale(rd, ref_utc=ref_utc, cur_boot=cur_boot, pid_checker=checker):
+                        continue
+                    tid = str(rd.get("task_id") or "")
+                    if tid.startswith("outreach-slot:"):
+                        continue
+                    started_dt = _parse_utc_iso_dt(rd.get("started_at_utc"))
+                    exp_dt = _parse_utc_iso_dt(rd.get("lease_expires_utc"))
+                    elapsed_s = max(0, int(round((ref_utc - started_dt).total_seconds()))) if started_dt else 0
+                    cap_rem_s = max(0, int(round((exp_dt - ref_utc).total_seconds()))) if exp_dt else None
+                    dstat = duration_stats.get(tid) or {}
+                    avg_s = dstat.get("avg_sec")
+                    eta = _estimate_live_eta(
+                        elapsed_sec=elapsed_s,
+                        avg_sec=avg_s,
+                        cap_remaining_sec=cap_rem_s,
+                        ref_utc=ref_utc,
+                    )
+                    rid = str(rd.get("run_id") or "")
+                    slot_info = active_slot_by_task.get(tid)
+                    meta = task_meta.get(tid) or {}
+                    running_items.append(
+                        {
+                            "id": rid,
+                            "task_id": tid,
+                            "display_name": str(meta.get("display_name") or tid),
+                            "kind": "cron",
+                            "slot_key": str(rd.get("slot_key") or ""),
+                            "started_at_utc": str(rd.get("started_at_utc") or ""),
+                            "started_at_beijing": _format_beijing_dt(started_dt, include_seconds=True) if started_dt else "",
+                            "elapsed_sec": elapsed_s,
+                            "elapsed_label": _format_duration_zh(elapsed_s),
+                            "avg_duration_sec": avg_s,
+                            "avg_duration_label": _format_duration_zh(avg_s) if avg_s else "—",
+                            "avg_samples": int(dstat.get("samples") or 0),
+                            "owner_pid": int(rd.get("owner_pid") or 0),
+                            "runner": str(rd.get("runner") or ""),
+                            "provider_key": str((slot_info or {}).get("provider_key") or ""),
+                            "held_leases": list(lease_by_owner.get(f"cron:{rid}", [])),
+                            **eta,
+                        }
+                    )
+
+                cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                order_col = "COALESCE(NULLIF(finished_at_utc, ''), started_at_utc)" if "finished_at_utc" in cols else "started_at_utc"
+                for frow in conn.execute(
+                    f"SELECT * FROM {table} WHERE status != 'running' AND task_id NOT LIKE 'outreach-slot:%' ORDER BY {order_col} DESC LIMIT ?",
+                    (max(1, int(recent_limit)) * 2,),
+                ).fetchall():
+                    fd = dict(frow)
+                    tid = str(fd.get("task_id") or "")
+                    meta = task_meta.get(tid) or {}
+                    s_dt = _parse_utc_iso_dt(fd.get("started_at_utc"))
+                    f_dt = _parse_utc_iso_dt(fd.get("finished_at_utc"))
+                    dur_s = None
+                    if s_dt and f_dt and f_dt >= s_dt:
+                        diff = round((f_dt - s_dt).total_seconds(), 1)
+                        if diff > 0 or bool(fd.get("zero_token")):
+                            dur_s = diff
+                    recent_items.append(
+                        {
+                            "id": str(fd.get("run_id") or ""),
+                            "task_id": tid,
+                            "display_name": str(meta.get("display_name") or tid),
+                            "kind": "cron",
+                            "status": str(fd.get("status") or ""),
+                            "runner": str(fd.get("runner") or ("0-token" if fd.get("zero_token") else "")),
+                            "finished_at_utc": str(fd.get("finished_at_utc") or fd.get("started_at_utc") or ""),
+                            "beijing_time": _format_beijing_dt(f_dt or s_dt) if (f_dt or s_dt) else str(fd.get("beijing_time") or ""),
+                            "duration_sec": dur_s,
+                            "duration_label": _format_duration_zh(dur_s) if dur_s is not None else "—",
+                            "summary": str(fd.get("summary") or "")[:180],
+                        }
+                    )
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+    # Oneshot jobs (running, pending, recent)
+    upcoming_items: list[dict[str, Any]] = []
+    oneshot_jobs = list_repo_oneshot_jobs(repo_meta, include_finished=True, reap_dead=False)
+    window_sec = int(horizon_h * 3600)
+    for oj in oneshot_jobs:
+        jst = str(oj.get("status") or "")
+        jid = str(oj.get("id") or "")
+        jtitle = str(oj.get("title") or jid)
+        payload = oj.get("payload") if isinstance(oj.get("payload"), dict) else {}
+        if jst == "running":
+            jpid = int(oj.get("pid") or 0)
+            if jpid > 0 and not checker(jpid):
+                continue
+            s_dt = _parse_utc_iso_dt(oj.get("started_at_utc"))
+            elapsed_s = max(0, int(round((ref_utc - s_dt).total_seconds()))) if s_dt else 0
+            timeout_s = int(payload.get("timeout_sec") or 0) or None
+            cap_rem_s = max(0, timeout_s - elapsed_s) if timeout_s else None
+            eta = _estimate_live_eta(
+                elapsed_sec=elapsed_s,
+                avg_sec=None,
+                cap_remaining_sec=cap_rem_s,
+                ref_utc=ref_utc,
+            )
+            running_items.append(
+                {
+                    "id": jid,
+                    "task_id": jid,
+                    "display_name": jtitle,
+                    "kind": "oneshot",
+                    "slot_key": str(oj.get("kind") or "oneshot"),
+                    "started_at_utc": str(oj.get("started_at_utc") or ""),
+                    "started_at_beijing": _format_beijing_dt(s_dt, include_seconds=True) if s_dt else "",
+                    "elapsed_sec": elapsed_s,
+                    "elapsed_label": _format_duration_zh(elapsed_s),
+                    "avg_duration_sec": None,
+                    "avg_duration_label": f"超时上限 {_format_duration_zh(timeout_s)}" if timeout_s else "—",
+                    "avg_samples": 0,
+                    "owner_pid": jpid,
+                    "runner": str(payload.get("runner") or oj.get("kind") or "oneshot"),
+                    "provider_key": "",
+                    "held_leases": list(lease_by_owner.get(f"oneshot:{jid}", [])),
+                    **eta,
+                }
+            )
+        elif jst == "pending":
+            due_dt = _parse_utc_iso_dt(oj.get("run_at_utc"))
+            if due_dt is not None:
+                in_sec = max(0, int(round((due_dt - ref_utc).total_seconds())))
+                upcoming_items.append(
+                    {
+                        "task_id": jid,
+                        "display_name": jtitle,
+                        "kind": "oneshot",
+                        "next_run_utc": _to_utc_iso_str(due_dt),
+                        "next_run_beijing": _format_beijing_dt(due_dt),
+                        "in_sec": in_sec,
+                        "in_label": "即将触发" if in_sec == 0 else _format_duration_zh(in_sec),
+                        "within_window": in_sec <= window_sec,
+                        "avg_duration_sec": None,
+                        "avg_duration_label": "一次性",
+                    }
+                )
+        elif jst in {"succeeded", "failed", "cancelled"}:
+            s_dt = _parse_utc_iso_dt(oj.get("started_at_utc"))
+            f_dt = _parse_utc_iso_dt(oj.get("finished_at_utc"))
+            dur_s = round((f_dt - s_dt).total_seconds(), 1) if (s_dt and f_dt and f_dt >= s_dt) else None
+            recent_items.append(
+                {
+                    "id": jid,
+                    "task_id": jid,
+                    "display_name": jtitle,
+                    "kind": "oneshot",
+                    "status": jst,
+                    "runner": str(oj.get("kind") or "oneshot"),
+                    "finished_at_utc": str(oj.get("finished_at_utc") or oj.get("started_at_utc") or ""),
+                    "beijing_time": _format_beijing_dt(f_dt or s_dt) if (f_dt or s_dt) else "",
+                    "duration_sec": dur_s,
+                    "duration_label": _format_duration_zh(dur_s) if dur_s is not None else "—",
+                    "summary": str(oj.get("result_summary") or "")[:180],
+                }
+            )
+
+    # Upcoming cron runs
+    next_by_task: dict[str, dict[str, Any]] = {}
+    if not paused_all:
+        for tid, entry in task_meta.items():
+            if tid in disabled:
+                continue
+            cron_expr = str(entry.get("cron") or "").strip()
+            if not cron_expr:
+                continue
+            nxt = _next_cron_run_utc(cron_expr, ref_utc, default_tz=op_tz, max_horizon_hours=168)
+            if not nxt:
+                continue
+            dstat = duration_stats.get(tid) or {}
+            avg_s = dstat.get("avg_sec")
+            item = {
+                "task_id": tid,
+                "display_name": str(entry.get("display_name") or tid),
+                "kind": "cron",
+                "next_run_utc": nxt["next_run_utc"],
+                "next_run_beijing": nxt["next_run_beijing"],
+                "in_sec": int(nxt["in_sec"]),
+                "in_label": nxt["in_label"],
+                "within_window": int(nxt["in_sec"]) <= window_sec,
+                "avg_duration_sec": avg_s,
+                "avg_duration_label": _format_duration_zh(avg_s) if avg_s else "—",
+            }
+            next_by_task[tid] = item
+            if item["within_window"]:
+                upcoming_items.append(item)
+
+    upcoming_items.sort(key=lambda x: (int(x.get("in_sec", 999999999)), str(x.get("task_id") or "")))
+    recent_items.sort(key=lambda x: str(x.get("finished_at_utc") or ""), reverse=True)
+    recent_items = recent_items[: max(1, int(recent_limit))]
+
+    return {
+        "ok": True,
+        "repo_slug": slug,
+        "generated_at_utc": _to_utc_iso_str(ref_utc),
+        "generated_at_beijing": _format_beijing_dt(ref_utc, include_seconds=True),
+        "paused_all": paused_all,
+        "upcoming_hours": horizon_h,
+        "running": running_items,
+        "upcoming": upcoming_items,
+        "next_by_task": next_by_task,
+        "recent": recent_items,
+        "active_leases": active_leases,
+        "active_slots": active_slots_all,
+    }
 
 
 def _parse_simple_cron(expr: str) -> None:

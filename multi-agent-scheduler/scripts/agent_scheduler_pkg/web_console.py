@@ -54,6 +54,7 @@ from .repo_adapter import (
     bulk_toggle_repo_tasks,
     edit_repo_task,
     inspect_repo,
+    inspect_repo_live,
     restore_repo_task,
     retire_repo_task,
     set_repo_paused,
@@ -624,6 +625,11 @@ class ConsoleContext:
         )
         all_snaps = list_config_snapshots(self.global_dir)
         op_tz = str((repo_snap or {}).get("operator_timezone") or "Asia/Shanghai")
+        live_snap = (
+            inspect_repo_live(repos[chosen_slug], cfg, self.global_dir, upcoming_hours=2.0, recent_limit=8)
+            if chosen_slug
+            else None
+        )
         return {
             "ok": True,
             "global_dir": str(self.global_dir),
@@ -639,12 +645,28 @@ class ConsoleContext:
             "repos": repos,
             "selected_repo": chosen_slug,
             "repo_snapshot": repo_snap,
+            "live": live_snap,
             "scorecard": build_profile_scorecard(self.global_dir, repo_slug=chosen_slug, days=7),
             "audit_runs": list_audit_runs(self.global_dir, repo_slug=chosen_slug, limit=20, offset=0),
             "audit_runs_total": count_audit_runs(self.global_dir, repo_slug=chosen_slug),
             "snapshots": all_snaps[:10],
             "snapshots_total": len(all_snaps),
         }
+
+    def build_live_payload(self, selected_slug: str = "", upcoming_hours: float = 2.0) -> dict[str, Any]:
+        cfg = load_global_config(self.global_dir, create_if_missing=False)
+        repos = cfg.get("repos") or {}
+        chosen_slug = selected_slug if selected_slug in repos else (next(iter(repos), "") if repos else "")
+        if not chosen_slug:
+            return {"ok": True, "selected_repo": "", "live": None}
+        live_snap = inspect_repo_live(
+            repos[chosen_slug],
+            cfg,
+            self.global_dir,
+            upcoming_hours=upcoming_hours,
+            recent_limit=8,
+        )
+        return {"ok": True, "selected_repo": chosen_slug, "live": live_snap}
 
 
 def _make_handler(ctx: ConsoleContext):
@@ -711,6 +733,14 @@ def _make_handler(ctx: ConsoleContext):
                 if parsed.path == "/api/state":
                     slug = (query.get("repo") or [""])[0].strip()
                     self._send_json(200, ctx.build_state_payload(slug))
+                    return
+                if parsed.path == "/api/live":
+                    slug = (query.get("repo") or [""])[0].strip()
+                    try:
+                        hrs = float((query.get("hours") or ["2"])[0] or "2")
+                    except ValueError:
+                        hrs = 2.0
+                    self._send_json(200, ctx.build_live_payload(slug, upcoming_hours=hrs))
                     return
                 if parsed.path == "/api/audit/runs":
                     slug = (query.get("repo") or [""])[0].strip()

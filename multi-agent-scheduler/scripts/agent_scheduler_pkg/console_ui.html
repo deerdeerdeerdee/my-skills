@@ -417,6 +417,90 @@
     }
     .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); animation: pulse-dot 1.4s ease-in-out infinite; }
     @keyframes pulse-dot { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+    .top-live-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; border: 1px solid var(--border); background: var(--surface-alt);
+      color: var(--ink-2); cursor: pointer; white-space: nowrap; transition: border-color 120ms ease-out, background 120ms ease-out;
+    }
+    .top-live-pill:hover { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
+    .top-live-pill.busy { background: var(--ok-soft); border-color: var(--ok-border); color: #047857; }
+    .live-panel { border-color: #cbd5e1; }
+    .live-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+    .live-col-title {
+      font-size: 12px; font-weight: 650; color: var(--ink-2); margin: 0 0 8px;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .live-run-list { display: flex; flex-direction: column; gap: 8px; }
+    .live-run-card {
+      border: 1px solid var(--ok-border); background: var(--surface-alt); border-radius: 9px;
+      padding: 10px 12px;
+    }
+    .live-run-card.overtime { border-color: var(--warn-border); background: #fffbeb; }
+    .live-run-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+    .live-run-name { font-weight: 650; font-size: 13px; color: var(--ink); line-height: 1.35; }
+    .live-run-meta {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+      margin-top: 4px; font-size: 11.5px; color: var(--muted);
+    }
+    .live-progress {
+      height: 5px; border-radius: 999px; background: #e2e8f0; overflow: hidden; margin: 8px 0 6px;
+    }
+    .live-progress-bar {
+      height: 100%; border-radius: 999px; background: var(--ok); transition: width 300ms ease-out;
+    }
+    .live-progress-bar.overtime { background: var(--warn); }
+    .live-progress-bar.indet {
+      width: 38% !important; background: var(--accent); animation: live-indet 1.8s ease-in-out infinite;
+    }
+    @keyframes live-indet {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(300%); }
+    }
+    .live-run-foot {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+      font-size: 12px; color: var(--ink-2);
+    }
+    .live-empty {
+      padding: 16px 14px; border-radius: 9px; border: 1px dashed var(--border);
+      background: var(--surface-alt); color: var(--muted); font-size: 12.5px; line-height: 1.5;
+    }
+    .live-upcoming-list {
+      border: 1px solid var(--border); border-radius: 9px; overflow: hidden; background: var(--surface);
+    }
+    .live-up-row {
+      display: grid; grid-template-columns: 74px 72px minmax(0, 1fr) auto; gap: 8px; align-items: center;
+      padding: 7px 10px; border-bottom: 1px solid var(--border); font-size: 12px;
+    }
+    .live-up-row:last-child { border-bottom: 0; }
+    .live-up-row:hover { background: var(--surface-alt); }
+    .live-up-time { font-family: var(--mono); font-weight: 600; color: var(--ink); white-space: nowrap; }
+    .live-up-cd {
+      font-family: var(--mono); font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 5px;
+      background: var(--accent-soft); color: var(--accent); text-align: center; white-space: nowrap;
+    }
+    .live-up-cd.soon { background: var(--ok-soft); color: #047857; }
+    .live-up-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+    .live-recent-strip {
+      margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);
+    }
+    .live-recent-row {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+      padding: 5px 0; border-bottom: 1px solid #f1f5f9; font-size: 12px;
+    }
+    .live-recent-row:last-child { border-bottom: 0; }
+    .live-lease-bar {
+      display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; font-size: 11.5px;
+    }
+    .live-lease-chip {
+      display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 6px;
+      background: var(--warn-soft); border: 1px solid var(--warn-border); color: var(--warn);
+    }
+    .next-chip {
+      font-size: 11px; color: var(--muted); font-family: var(--mono); margin-left: 6px; white-space: nowrap;
+    }
+    @media (max-width: 960px) {
+      .live-grid { grid-template-columns: 1fr; }
+    }
     .group-chip {
       display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 11px; font-weight: 500;
       background: var(--surface-subtle); color: var(--ink-2); border: 1px solid var(--border); margin-left: 6px;
@@ -509,6 +593,7 @@
         </span>
       </div>
 
+      <button class="top-live-pill" id="top-live-pill" type="button" title="点击查看实时执行与排期倒计时">检查中…</button>
       <button class="btn btn-warn" id="btn-pause-repo" type="button">暂停本仓</button>
       <button class="btn" id="btn-quick-rollback" type="button">回滚配置</button>
       <button class="btn" id="btn-refresh" type="button">刷新</button>
@@ -525,6 +610,27 @@
 
   <main>
     <section id="tab-overview" class="tab-panel active">
+      <div class="card live-panel" id="live-monitor-card">
+        <div class="card-hd">
+          <div class="actions-row">
+            <h2 style="margin-right:4px;">实时执行与排期倒计时</h2>
+            <span class="muted mono" id="live-updated-at" style="font-size:11.5px;"></span>
+          </div>
+          <div class="actions-row">
+            <div class="seg" id="live-hours-seg" role="group" aria-label="未来排期窗口">
+              <button type="button" data-lhours="2" class="active">未来 2 小时</button>
+              <button type="button" data-lhours="6">6 小时</button>
+              <button type="button" data-lhours="24">24 小时</button>
+            </div>
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer;">
+              <input type="checkbox" id="live-auto-refresh" checked> 自动刷新(10s)
+            </label>
+            <button class="btn btn-sm" id="btn-refresh-live" type="button">刷新</button>
+          </div>
+        </div>
+        <div id="live-monitor-body"></div>
+      </div>
+
       <div class="kpi-grid" id="kpi-grid"></div>
       <div class="card" id="breakers-card">
         <div class="card-hd">
@@ -709,6 +815,11 @@
       smokeBusy: false,
       auditRuns: { page: 1, pageSize: 20, status: '', q: '', rows: [], total: 0 },
       snapshots: { page: 1, pageSize: 10, rows: [], total: 0 },
+      live: null,
+      liveFetchedAtMs: 0,
+      liveHours: 2,
+      liveAutoRefresh: true,
+      liveBusy: false,
     };
     const SYSTEM_PROFILES = new Set(['all-agy', 'escalation-pro']);
     const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'off'];
@@ -1117,6 +1228,10 @@
       const q = STATE.selectedRepo ? `?repo=${encodeURIComponent(STATE.selectedRepo)}` : '';
       STATE.data = await apiGet(`/api/state${q}`);
       if (!STATE.selectedRepo && STATE.data.selected_repo) STATE.selectedRepo = STATE.data.selected_repo;
+      if (STATE.data.live) {
+        STATE.live = STATE.data.live;
+        STATE.liveFetchedAtMs = Date.now();
+      }
       if (STATE.auditRuns.page === 1 && !STATE.auditRuns.status && !STATE.auditRuns.q) {
         STATE.auditRuns.rows = STATE.data.audit_runs || [];
         STATE.auditRuns.total = Number(STATE.data.audit_runs_total ?? STATE.auditRuns.rows.length);
@@ -1130,6 +1245,218 @@
         await loadSnapshotsPage(STATE.snapshots.page, false);
       }
       renderAll();
+      if (STATE.liveHours !== 2) {
+        refreshLive(true).catch(() => {});
+      }
+    }
+
+    function fmtDurZh(secRaw) {
+      if (secRaw == null || Number.isNaN(Number(secRaw))) return '—';
+      const sec = Math.max(0, Math.round(Number(secRaw)));
+      if (sec < 60) return `${sec}秒`;
+      const mins = Math.floor(sec / 60);
+      const remS = sec % 60;
+      if (mins < 60) return remS ? `${mins}分${remS}秒` : `${mins}分`;
+      const hrs = Math.floor(mins / 60);
+      const remM = mins % 60;
+      if (hrs < 24) return remM ? `${hrs}小时${remM}分` : `${hrs}小时`;
+      const days = Math.floor(hrs / 24);
+      const remH = hrs % 24;
+      return remH ? `${days}天${remH}小时` : `${days}天`;
+    }
+
+    function fmtClockShort(bjStr) {
+      const s = String(bjStr || '').replace(' 北京时间', '').trim();
+      if (s.length >= 16) return s.slice(5, 16);
+      return s || '—';
+    }
+
+    async function refreshLive(silent = false) {
+      if (STATE.liveBusy) return;
+      STATE.liveBusy = true;
+      try {
+        const qs = new URLSearchParams();
+        if (STATE.selectedRepo) qs.set('repo', STATE.selectedRepo);
+        qs.set('hours', String(STATE.liveHours || 2));
+        const res = await apiGet(`/api/live?${qs.toString()}`);
+        STATE.live = res.live || null;
+        STATE.liveFetchedAtMs = Date.now();
+        if (STATE.data) STATE.data.live = STATE.live;
+        renderLivePanel();
+      } catch (err) {
+        if (!silent) showToast(`刷新实时进度失败: ${err.message}`, true);
+      } finally {
+        STATE.liveBusy = false;
+      }
+    }
+
+    function renderLivePanel() {
+      const live = STATE.live || STATE.data?.live || null;
+      const body = document.getElementById('live-monitor-body');
+      const upd = document.getElementById('live-updated-at');
+      const pill = document.getElementById('top-live-pill');
+      if (!body) return;
+
+      document.querySelectorAll('#live-hours-seg button[data-lhours]').forEach(b => {
+        b.classList.toggle('active', Number(b.dataset.lhours) === Number(STATE.liveHours));
+      });
+
+      if (!live) {
+        if (upd) upd.textContent = '';
+        if (pill) { pill.className = 'top-live-pill'; pill.textContent = '未注册项目'; }
+        body.innerHTML = '<div class="live-empty">请先在右上角注册项目仓库，实时执行状态会自动展示在这里。</div>';
+        return;
+      }
+
+      const deltaSec = Math.max(0, Math.floor((Date.now() - (STATE.liveFetchedAtMs || Date.now())) / 1000));
+      const running = live.running || [];
+      const upcoming = live.upcoming || [];
+      const recent = live.recent || [];
+      const leases = live.active_leases || [];
+
+      if (upd) {
+        const ts = String(live.generated_at_beijing || '').replace(' 北京时间', '');
+        upd.textContent = ts ? `更新于 ${ts.slice(11, 19) || ts}` : '';
+      }
+
+      if (pill) {
+        if (live.paused_all) {
+          pill.className = 'top-live-pill';
+          pill.innerHTML = '已暂停';
+        } else if (running.length) {
+          pill.className = 'top-live-pill busy';
+          pill.innerHTML = `<span class="live-dot"></span>${running.length} 个执行中`;
+        } else {
+          const nxt = upcoming[0];
+          const nxtIn = nxt ? Math.max(0, Number(nxt.in_sec || 0) - deltaSec) : null;
+          pill.className = 'top-live-pill';
+          pill.textContent = nxt ? `空闲 · ${fmtDurZh(nxtIn)}后下一拍` : '当前空闲';
+        }
+      }
+
+      const runHtml = !running.length
+        ? `<div class="live-empty">${live.paused_all ? '全局调度已暂停。' : '当前空闲，没有正在运行的后台任务。'}${upcoming[0] ? `<div style="margin-top:4px;color:var(--ink-2);">下一个任务：<code>${esc(upcoming[0].task_id)}</code>（${esc(fmtClockShort(upcoming[0].next_run_beijing))} · ${esc(fmtDurZh(Math.max(0, Number(upcoming[0].in_sec || 0) - deltaSec)))}后）</div>` : ''}</div>`
+        : `<div class="live-run-list">` + running.map(item => {
+            const elapsedNow = Math.max(0, Number(item.elapsed_sec || 0) + deltaSec);
+            const avgS = item.avg_duration_sec ? Number(item.avg_duration_sec) : null;
+            let pct = item.progress_pct;
+            let overtime = Boolean(item.overtime);
+            let etaText = item.eta_label || '执行中';
+            if (avgS && avgS >= 5) {
+              if (elapsedNow < avgS) {
+                const rem = Math.max(1, Math.round(avgS - elapsedNow));
+                pct = Math.min(95, Math.max(5, Math.round((elapsedNow / avgS) * 100)));
+                overtime = false;
+                const etaHm = item.eta_beijing ? String(item.eta_beijing).replace(' 北京时间', '').slice(11, 16) : '';
+                etaText = `约剩 ${fmtDurZh(rem)}${etaHm ? `（预计 ${etaHm}）` : ''}`;
+              } else {
+                const over = Math.round(elapsedNow - avgS);
+                pct = 95;
+                overtime = true;
+                const capHm = item.eta_beijing ? String(item.eta_beijing).replace(' 北京时间', '').slice(11, 16) : '';
+                etaText = `已超均值 +${fmtDurZh(over)}${capHm ? ` · 上限 ${capHm}` : ''}`;
+              }
+            }
+            const kindTag = item.kind === 'oneshot'
+              ? '<span class="pill pill-warn">一次性</span>'
+              : '<span class="pill pill-ok">定时</span>';
+            const provTag = item.provider_key
+              ? `<span class="group-chip mono">${esc(item.provider_key)}</span>`
+              : (item.runner ? `<span class="group-chip mono">${esc(item.runner)}</span>` : '');
+            const lockTag = (item.held_leases || []).length
+              ? `<span class="sunset-badge">占锁 ${esc(item.held_leases.join(', '))}</span>`
+              : '';
+            const oneshotBtns = item.kind === 'oneshot'
+              ? `<div class="actions-row">
+                   <button type="button" class="btn btn-sm" data-oneshot-logs="${esc(item.id)}">看日志</button>
+                   <button type="button" class="btn btn-sm btn-danger" data-oneshot-cancel="${esc(item.id)}">取消</button>
+                 </div>`
+              : '';
+            const barCls = pct == null ? 'live-progress-bar indet' : (overtime ? 'live-progress-bar overtime' : 'live-progress-bar');
+            const barStyle = pct == null ? '' : `width:${pct}%`;
+            return `<div class="live-run-card ${overtime ? 'overtime' : ''}">
+              <div class="live-run-top">
+                <div style="min-width:0;">
+                  <div class="live-run-name">${kindTag} ${esc(item.display_name || item.task_id)}${provTag}${lockTag}</div>
+                  <div class="live-run-meta mono">
+                    <code>${esc(item.task_id)}</code>
+                    <span>开始 ${esc(String(item.started_at_beijing || '').replace(' 北京时间', '').slice(11, 19) || '—')}</span>
+                    ${item.owner_pid ? `<span>PID ${esc(item.owner_pid)}</span>` : ''}
+                    ${avgS ? `<span>均值 ${esc(fmtDurZh(avgS))} (${item.avg_samples || 0}次)</span>` : ''}
+                  </div>
+                </div>
+                ${oneshotBtns}
+              </div>
+              <div class="live-progress"><div class="${barCls}" style="${barStyle}"></div></div>
+              <div class="live-run-foot">
+                <span>已跑 <strong class="mono">${esc(fmtDurZh(elapsedNow))}</strong></span>
+                <span style="color:${overtime ? 'var(--warn)' : 'var(--ink-2)'};font-weight:500;">${esc(etaText)}</span>
+              </div>
+            </div>`;
+          }).join('') + `</div>`;
+
+      const leaseHtml = leases.length
+        ? `<div class="live-lease-bar">` + leases.map(ls =>
+            `<span class="live-lease-chip mono" title="${esc(ls.purpose || ls.owner)}">🔒 ${esc(ls.scope_key)} · 至 ${esc(String(ls.expires_at_beijing || '').replace(' 北京时间', '').slice(11, 16))}</span>`
+          ).join('') + `</div>`
+        : '';
+
+      const upHtml = !upcoming.length
+        ? `<div class="live-empty">未来 ${esc(STATE.liveHours)} 小时内暂无待执行任务。</div>`
+        : `<div class="live-upcoming-list">` + upcoming.slice(0, 14).map(u => {
+            const remS = Math.max(0, Number(u.in_sec || 0) - deltaSec);
+            const soon = remS <= 600;
+            const timeStr = fmtClockShort(u.next_run_beijing);
+            const kindChip = u.kind === 'oneshot'
+              ? '<span class="pill pill-warn" style="margin-right:4px;">一次性</span>'
+              : '';
+            const avgTxt = u.avg_duration_sec ? `~${fmtDurZh(u.avg_duration_sec)}` : (u.kind === 'oneshot' ? '单次' : '—');
+            return `<div class="live-up-row">
+              <span class="live-up-time">${esc(timeStr)}</span>
+              <span class="live-up-cd ${soon ? 'soon' : ''}">${remS === 0 ? '即将触发' : `${esc(fmtDurZh(remS))}后`}</span>
+              <span class="live-up-name" title="${esc(u.task_id)} · ${esc(u.display_name)}">${kindChip}<strong>${esc(u.display_name || u.task_id)}</strong></span>
+              <span class="muted mono" style="font-size:11px;white-space:nowrap;">${esc(avgTxt)}</span>
+            </div>`;
+          }).join('') + `</div>`;
+
+      const recentHtml = recent.length
+        ? `<div class="live-recent-strip">
+            <div class="live-col-title"><span>最近刚完成（${Math.min(6, recent.length)} 条）</span></div>
+            ${recent.slice(0, 6).map(r => {
+              const stCls = r.status === 'succeeded' ? 'pill-ok' : (r.status === 'failed' ? 'pill-bad' : (r.status === 'interrupted' ? 'pill-warn' : 'pill-neutral'));
+              const hhmm = String(r.beijing_time || '').replace(' 北京时间', '').slice(11, 16) || '—';
+              const dur = r.duration_label && r.duration_label !== '—' ? `耗时 ${r.duration_label}` : '';
+              return `<div class="live-recent-row">
+                <span class="mono muted">${esc(hhmm)}</span>
+                <span class="pill ${stCls}">${esc(r.status)}</span>
+                <code style="font-size:11.5px;">${esc(r.task_id)}</code>
+                ${r.runner ? `<span class="muted mono">${esc(r.runner)}</span>` : ''}
+                ${dur ? `<span class="mono" style="color:var(--ink-2);">${esc(dur)}</span>` : ''}
+                <span class="muted" style="flex:1;min-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.summary || '')}</span>
+              </div>`;
+            }).join('')}
+          </div>`
+        : '';
+
+      body.innerHTML = `
+        <div class="live-grid">
+          <div>
+            <div class="live-col-title">
+              <span>正在执行（${running.length}）</span>
+              ${running.length ? '<span class="live-badge" style="margin-left:0;"><span class="live-dot"></span>实时追踪</span>' : ''}
+            </div>
+            ${runHtml}
+            ${leaseHtml}
+          </div>
+          <div>
+            <div class="live-col-title">
+              <span>即将执行（未来 ${esc(STATE.liveHours)} 小时 + 待执行一次性，共 ${upcoming.length}）</span>
+            </div>
+            ${upHtml}
+          </div>
+        </div>
+        ${recentHtml}
+      `;
     }
 
     async function loadAuditRunsPage(page = 1, reRender = true) {
@@ -1202,6 +1529,7 @@
       }
 
       renderOverview();
+      renderLivePanel();
       renderTasks();
       renderRouting();
       renderAudit();
@@ -1459,8 +1787,15 @@
         const harnessLine = hInfo
           ? `<div style="margin-top:4px;color:var(--ink);">Harness：角色 <code>${esc(hInfo.role_tier || '-')}</code>${hInfo.batch_cap ? ` · 批限 <code>${esc(hInfo.batch_cap)}</code>` : ''}${hInfo.prompt_style ? ` · Prompt <code>${esc(hInfo.prompt_style)}</code>` : ''}${(hInfo.prefetches || []).length ? ` · 预抓 <code>${esc((hInfo.prefetches || []).join(','))}</code>` : ''}</div>`
           : '';
-        const liveBadge = t.active_slot
-          ? `<span class="live-badge" title="正在占用 ${esc(t.active_slot.provider_key || '')} 执行中"><span class="live-dot"></span>运行中</span>`
+        const liveRunningMap = new Map(((STATE.live || STATE.data?.live)?.running || []).map(x => [x.task_id, x]));
+        const liveNextMap = ((STATE.live || STATE.data?.live)?.next_by_task) || {};
+        const runNowItem = liveRunningMap.get(t.id);
+        const nextItem = liveNextMap[t.id];
+        const liveBadge = (runNowItem || t.active_slot)
+          ? `<span class="live-badge" title="${esc(runNowItem ? `已跑 ${runNowItem.elapsed_label} · ${runNowItem.eta_label}` : `正在占用 ${t.active_slot?.provider_key || ''} 执行中`)}"><span class="live-dot"></span>${runNowItem ? `运行中 ${esc(runNowItem.elapsed_label)}` : '运行中'}</span>`
+          : '';
+        const nextChip = (t.enabled && nextItem && !runNowItem)
+          ? `<span class="next-chip" title="下次预计触发：${esc(nextItem.next_run_beijing)}">下次 ${esc(fmtClockShort(nextItem.next_run_beijing))}</span>`
           : '';
         const sunsetBadge = t.pending_sunset
           ? `<span class="sunset-badge" title="一次性任务 ${esc(t.pending_sunset.job_id || '')} 到点自动暂停">日落：${esc((t.pending_sunset.run_at_beijing || '').replace(' 北京时间', ''))} 停用</span>`
@@ -1471,7 +1806,7 @@
         return `<tr data-task-row="${esc(t.id)}" class="${t.enabled ? '' : 'row-disabled'}">
           <td style="text-align:center;"><input type="checkbox" data-task-select="${esc(t.id)}" ${STATE.selectedTasks.has(t.id) ? 'checked' : ''} aria-label="选择 ${esc(t.id)}"></td>
           <td>
-            <div><span style="font-weight:600;">${esc(t.display_name)}</span>${grpBadge}${liveBadge}${sunsetBadge}${schedText ? `<span class="muted" style="margin-left:8px;">${esc(schedText)}</span>` : ''}</div>
+            <div><span style="font-weight:600;">${esc(t.display_name)}</span>${grpBadge}${liveBadge}${sunsetBadge}${nextChip}${schedText ? `<span class="muted" style="margin-left:8px;">${esc(schedText)}</span>` : ''}</div>
             <details class="task-details">
               <summary>${esc(purposeText || '查看技术标识与表达式')}</summary>
               <div class="task-detail-full mono">
@@ -3015,6 +3350,34 @@
         } catch (err) { showToast(err.message, true); }
       }
     });
+
+    // Live monitor panel controls & auto-refresh timers
+    document.getElementById('live-hours-seg')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-lhours]');
+      if (!btn) return;
+      STATE.liveHours = Number(btn.dataset.lhours) || 2;
+      refreshLive(false);
+    });
+    document.getElementById('live-auto-refresh')?.addEventListener('change', (e) => {
+      STATE.liveAutoRefresh = Boolean(e.target.checked);
+    });
+    document.getElementById('btn-refresh-live')?.addEventListener('click', () => {
+      refreshLive(false);
+    });
+    document.getElementById('top-live-pill')?.addEventListener('click', () => {
+      document.querySelector('.nav-tabs button[data-tab="overview"]')?.click();
+      document.getElementById('live-monitor-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+
+    setInterval(() => {
+      if (document.hidden || !STATE.liveAutoRefresh || !STATE.data) return;
+      refreshLive(true);
+    }, 10000);
+
+    setInterval(() => {
+      if (document.hidden || !STATE.live) return;
+      renderLivePanel();
+    }, 1000);
 
     refreshState().catch(err => showToast(`加载控制台失败: ${err.message}`, true));
   </script>
