@@ -21,6 +21,7 @@ Use this shell CLI skill only when:
 
 - Bilibili uploads: use `find(creator:"<UID or space URL>")`. Pass only the same creator and returned `next_cursor` as `cursor` for subsequent pages. Keep keyword and date filters local. Stop on completion, blocked access, missing or repeated cursor, or the requested count. Report partial coverage and preserve the cursor for resumption. Listing alone never warrants ingest.
 - One indexed video: use `read(video_id:"<id>", queries:["term1","term2"])` for up to eight distinct terms. Retry only `unsearched_queries` in smaller batches. Check timestamps and frames before citing a match. Use `find(scope:"library", query:"<term>")` across videos.
+- Local video preview (0.8.2+): pass an absolute local path as `video_id` to `frames` without ingesting first; omit times for a 10-frame overview (`count` 2–16) or pass `at`/`start`/`end` (ranges/time lists auto-sheet unless `sheet:false`), then reuse the returned `video_id`.
 
 ## Cross-OS Setup & Pre-flight
 
@@ -55,11 +56,11 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 | | `video2agent overview <video_id> --json` | `--state` | Metadata, chapters, segment/OCR counts, capabilities (`--state` checks indexed evidence, media availability, and FPS without fetching or decoding media; DSH: `outline(detail="state")`) |
 | | `video2agent digest <video_id> --compact --json` | `--max-chars`, `--max-ocr`, `--frames` | Compact transcript + OCR + contact-sheet digest |
 | | `video2agent transcript <video_id> --compact --json` | `--start`, `--end`, `--max-chars` | Read timestamped transcript (`next_start_ms` paginates) |
-| | `video2agent search "<query>" --json` | `--video`, `--modalities transcript,ocr`, `--queries q1 q2`, `--compact` | Search inside indexed videos with synonym variants |
+| | `video2agent search "<query>" --json` | `--video`, `--modalities transcript,ocr`, `--queries q1 q2`, `--compact` | Search inside indexed videos with synonym variants (0.8.2+ matches phrases split across adjacent cues and includes `end_timecode` in `--compact`) |
 | | `video2agent compare <id1> <id2> --compact --json` | `--aspects a,b`, `--per-video`, `--max-chars` | Compare 2–10 videos side-by-side |
 | **Evidence & Visuals** | `video2agent evidence <video_id> --at <time> --json` | `--images 0\|1\|2`, `--max-images`, `--detail {overview,read,zoom}`, `--ocr-tiles` | Retrieve exact transcript + on-demand OCR + frame(s) at timestamp |
 | | `video2agent ocr-window <video_id> --start <s> --end <e> --json` | `--fps 1..4`, `--max 1..15`, `--tiles` | Dense OCR across a changing-text window (slides, tables, UI) |
-| | `video2agent frames <video_id> --json` | `--at`, `--start`, `--end`, `--sheet`, `--windows`, `--crop`, `--out` | Extract exact frame or labelled montage sheet |
+| | `video2agent frames <video_id_or_path> --json` | `--at`, `--start`, `--end`, `--count`, `--sheet` / `--no-sheet`, `--windows`, `--crop`, `--out` | Extract exact frame or labelled montage sheet (0.8.2+: pass an absolute local video path directly without ingesting; omit times for a whole-video overview, auto-sheets local ranges/time lists) |
 | | `video2agent map <video_id> --json` | `--types`, `--start`, `--end`, `--limit` | Visual segment map |
 | | `video2agent candidates <video_id> --json` | `--query`, `--limit`, `--images` | Candidate shots for a query |
 | | `video2agent perceive <video_id> --brief --json` | `--start`, `--end`, `--fps`, `--roi x,y,w,h`, `--events`, `--track x,y`, `--compare <VID_B>` | Motion/cut/change numeric map (>10m requires window); `--events` inspects brief visual peaks + sound onsets within 8s (optional `--track x,y` point follow, single video only); `moments[].crop` feeds `frames --crop`; `--roi` focuses small UI regions; `--compare` diffs before/after recordings |
@@ -74,6 +75,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 2. **Short vs. long video reading**:
    - Clips under ~6 minutes: call `video2agent transcript <id> --compact --json` directly.
    - Longer videos: call `video2agent digest <id> --compact --json` first, then paginate `transcript` with `--start` / `--end` or search with `--queries`.
+   - Partial captions & gaps (0.8.3+): watch for `PARTIAL_CAPTIONS_RETAINED` warnings when captions cover `<35%`; treat `TRANSCRIPT_EMPTY_RANGE` as missing caption/transcript text, never as proof of silence—widen the range or inspect frames.
 3. **`ingest` does NOT run full-video frame OCR**: On-screen text outside burned-in subtitle bands (`hardsub_ocr`) is read on demand unless `ocr-index` / `ocr-window` is used. Whenever a video shows tables, slides, chat logs, or UI screens, explicitly inspect with `evidence --at <t> --json` or `ocr-window --start <s> --end <e> --json`.
 4. **Read frames visually when needed**: Use `frames <id> --at <t> --out <scratch_path>` (or `--sheet`) and view the exported image with `read_file` if OCR confidence is low (`OCR_LOW_CONFIDENCE`).
 5. **Respect ASR noise**: Preserve raw ASR quotes in evidence notes and normalize proper nouns/brand names separately so speech errors and ASR mishearings stay distinguishable.
