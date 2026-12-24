@@ -1,6 +1,6 @@
 {
-  "version": "2.0",
-  "calibrated_from": "cross-host-audit-2026-12-15",
+  "version": "2.1",
+  "calibrated_from": "keenable-integration-2026-12-23",
   "budgets": {
     "deepseek_monthly_rmb_cap": 20.0,
     "deepseek_warn_ratio": 0.8,
@@ -11,11 +11,13 @@
     "firecrawl_search_cost_credits": 2.0,
     "firecrawl_scrape_cost_credits": 1.0,
     "firecrawl_map_cost_credits": 1.0,
+    "keenable_monthly_allowance": 100000,
     "tavily_monthly_allowance": 1000,
     "brightdata_monthly_allowance": 5000,
     "exa_monthly_allowance": 500,
     "exa_starting_usd": 20.0,
     "allow_paid_overage": {
+      "keenable": false,
       "tavily": false,
       "firecrawl": false,
       "brightdata": false,
@@ -44,21 +46,21 @@
     "searxng_min_results": 3
   },
   "search_routes": {
-    "general": ["searxng", "tavily", "firecrawl_search", "deepseek"],
-    "google_serp": ["searxng", "tavily", "firecrawl_search", "deepseek"],
-    "lookalike": ["exa_similar", "tavily", "deepseek"],
-    "company_verify": ["searxng", "deepseek", "tavily"],
-    "zh_supply": ["deepseek", "searxng", "tavily"],
-    "it_docs": ["searxng", "tavily", "deepseek"],
-    "news": ["searxng", "tavily", "deepseek"]
+    "general": ["keenable", "searxng", "tavily", "firecrawl_search", "deepseek"],
+    "google_serp": ["keenable", "searxng", "tavily", "firecrawl_search", "deepseek"],
+    "lookalike": ["exa_similar", "keenable", "tavily", "deepseek"],
+    "company_verify": ["keenable", "searxng", "deepseek", "tavily"],
+    "zh_supply": ["deepseek", "searxng", "keenable", "tavily"],
+    "it_docs": ["keenable", "searxng", "tavily", "deepseek"],
+    "news": ["keenable", "searxng", "tavily", "deepseek"]
   },
   "maps_routes": {
     "default": ["browser_handoff"]
   },
   "fetch_routes": {
-    "auto": ["python_l1", "jina_l2", "brightdata_fetch", "deepseek_fetch", "firecrawl_scrape"],
-    "markdown": ["python_l1", "jina_l2", "brightdata_fetch", "deepseek_fetch", "firecrawl_scrape"],
-    "contacts": ["python_l1", "jina_l2", "brightdata_fetch"],
-    "directory": ["python_l1", "jina_l2", "brightdata_fetch"]
+    "auto": ["python_l1", "jina_l2", "keenable_fetch", "brightdata_fetch", "deepseek_fetch", "firecrawl_scrape"],
+    "markdown": ["python_l1", "jina_l2", "keenable_fetch", "brightdata_fetch", "deepseek_fetch", "firecrawl_scrape"],
+    "contacts": ["python_l1", "jina_l2", "keenable_fetch", "brightdata_fetch"],
+    "directory": ["python_l1", "jina_l2", "keenable_fetch", "brightdata_fetch"]
   }
 }

@@ -26,8 +26,8 @@ Provide one machine-wide complementary search, HTML/PDF-to-Markdown fetch, compr
 - **Native-First, Gateway-as-Specialist-and-Fallback**: When the active host exposes a working, quality-sufficient native search (e.g., official subscription or company-funded relay), try native search once first (`Try-Native-Once`). Fall back immediately to `gw_search` in the same turn if native search fails, is unsupported, or returns thin/ungrounded results.
 - **Three Cost Pools**:
   1. **Pool A (`¥0` personal marginal cost)**: Host subscription/company-funded native search, SQLite cache, local SearXNG, `python_l1`, `jina_l2`.
-  2. **Pool B (Personal recurring free pools, hard-capped)**: Tavily (`1,000/mo`), Firecrawl v2 (`1,000/mo` with `200` reserve floor), Bright Data (`5,000/mo` shared), Exa (reserved strictly for `lookalike` semantic similarity).
-  3. **Pool C (Personal cash floor)**: DeepSeek Search/Fetch (`¥0.005/call`, `¥20/mo` hard cap). Paid overage on Tavily/Exa/Firecrawl/BrightData is blocked by default; HTTP `401`/`402`/`432` exhausts the provider family until the next UTC month reset.
+  2. **Pool B (Personal recurring free pools, hard-capped)**: Keenable (`100,000/mo` shared across search + fetch), Tavily (`1,000/mo`), Firecrawl v2 (`1,000/mo` with `200` reserve floor), Bright Data (`5,000/mo` shared), Exa (reserved strictly for `lookalike` semantic similarity).
+  3. **Pool C (Personal cash floor)**: DeepSeek Search/Fetch (`¥0.005/call`, `¥20/mo` hard cap). Paid overage on Keenable/Tavily/Exa/Firecrawl/BrightData is blocked by default; HTTP `401`/`402`/`432` exhausts the provider family until the next UTC month reset.
 
 ## 2. Quick Bootstrap & Operations
 
@@ -36,7 +36,7 @@ Provide one machine-wide complementary search, HTML/PDF-to-Markdown fetch, compr
    uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirectory=agent-web-gateway"
    uv tool upgrade agent-web-gateway
    ```
-2. **Initialize `~/.web-gateway/`** (copies ONLY the 6 gateway keys when `--from-env` is passed):
+2. **Initialize `~/.web-gateway/`** (copies ONLY the 7 gateway keys when `--from-env` is passed):
    ```bash
    web-gateway init --with-searxng
    ```
@@ -59,8 +59,8 @@ Provide one machine-wide complementary search, HTML/PDF-to-Markdown fetch, compr
 
 ## 3. Tool Routing & Guardrails (`gw_*`)
 
-- **Search (`gw_search`)**: Defaults to `intent="general"`, `market=""`, `detail="compact"`, with true upstream `recency` (`day|week|month|year`) and `bypass_cache`. `general` routes `searxng -> tavily -> firecrawl_search (v2) -> deepseek`; `lookalike` routes `exa_similar -> tavily -> deepseek`; `zh_supply` routes `deepseek -> searxng -> tavily`; `it_docs` and `news` query dedicated SearXNG categories first. Use `detail="research"` to keep full DeepSeek summaries, dates, authority/rerank scores, and optional `need_content=true`.
-- **Fetch (`gw_fetch`)**: Routes `python_l1 -> jina_l2 -> brightdata_fetch -> deepseek_fetch -> firecrawl_scrape (v2)` with bounded response sizes, SSRF protection (allowing TUN Fake-IP `198.18.0.0/15`), and binary/garbled rejection.
+- **Search (`gw_search`)**: Defaults to `intent="general"`, `market=""`, `detail="compact"`, with true upstream `recency` (`day|week|month|year`) and `bypass_cache`. `general` routes `keenable -> searxng -> tavily -> firecrawl_search (v2) -> deepseek` (when `KEENABLE_API_KEY` is unset, transparently starts at `searxng`); `lookalike` routes `exa_similar -> keenable -> tavily -> deepseek`; `zh_supply` routes `deepseek -> searxng -> keenable -> tavily`; `it_docs` and `news` prefer Keenable then dedicated SearXNG categories. Use `detail="research"` to keep full DeepSeek/Keenable summaries, dates, authority/rerank scores, and optional `need_content=true`.
+- **Fetch (`gw_fetch`)**: Routes `python_l1 -> jina_l2 -> keenable_fetch -> brightdata_fetch -> deepseek_fetch -> firecrawl_scrape (v2)` with bounded response sizes, SSRF protection (allowing TUN Fake-IP `198.18.0.0/15`), and binary/garbled rejection.
 - **Two-Stage PDF Handling**: Text PDFs (`<= 10 MB`, `<= 40` pages) are extracted cleanly via `pypdf` into compressed Markdown. Scanned or chart-heavy PDFs (`is_likely_scanned: true`) return a handoff signal: re-fetch with `save_pdf=true` and delegate the saved file to an isolated read-only multimodal subagent instead of polluting the main conversation context.
 - **Three-Class Error Attribution**: Target page errors (`400`/`403`/`404`/`410`/`422`, DNS dead, challenge shells) never trip upstream provider circuit breakers; transient provider errors (`429`/`5xx`/timeout) trigger 10-minute cooldown after 3 consecutive failures; quota exhaustion (`401`/`402`/`432`) disables the provider family until next UTC month reset.
 - **Full CLI, config layout, SearXNG proxy split & provider onboarding**: Read [references/setup-and-routing.md](references/setup-and-routing.md).

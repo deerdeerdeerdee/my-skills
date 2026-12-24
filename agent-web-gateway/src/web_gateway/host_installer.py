@@ -60,6 +60,7 @@ def init_gateway_home(
     example_body = (
         "# Agent Web Gateway credentials (never commit to Git)\n"
         "# Recurring free pools ($0, no credit card):\n"
+        "KEENABLE_API_KEY=\n"
         "TAVILY_API_KEY=\n"
         "FIRECRAWL_API_KEY=\n"
         "FIRECRAWL_CREDITS_REMAINING=1000\n"

@@ -5,6 +5,8 @@ from typing import Any
 
 # Provider family mapping so sibling adapters share one account-level quota pool
 PROVIDER_FAMILY: dict[str, str] = {
+    "keenable": "keenable",
+    "keenable_fetch": "keenable",
     "tavily": "tavily",
     "exa": "exa",
     "exa_similar": "exa",
@@ -18,6 +20,7 @@ PROVIDER_FAMILY: dict[str, str] = {
 }
 
 FAMILY_PROVIDERS: dict[str, tuple[str, ...]] = {
+    "keenable": ("keenable", "keenable_fetch"),
     "tavily": ("tavily",),
     "exa": ("exa", "exa_similar"),
     "brightdata": ("brightdata_fetch",),
@@ -158,6 +161,7 @@ def compute_family_remaining(
         }
 
     default_allowances = {
+        "keenable": float(budgets.get("keenable_monthly_allowance", 100000)),
         "tavily": float(budgets.get("tavily_monthly_allowance", 1000)),
         "brightdata": float(budgets.get("brightdata_monthly_allowance", 5000)),
         "exa": float(budgets.get("exa_monthly_allowance", 500)),

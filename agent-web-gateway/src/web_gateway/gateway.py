@@ -13,6 +13,7 @@ from .adapters.fetch import (
     fetch_firecrawl_branding_v2,
     fetch_firecrawl_scrape_v2,
     fetch_jina_l2,
+    fetch_keenable,
     fetch_python_l1,
     map_firecrawl_v2,
     map_local_zero_cost,
@@ -21,6 +22,7 @@ from .adapters.search import (
     search_deepseek,
     search_exa,
     search_firecrawl_v2,
+    search_keenable,
     search_searxng,
     search_tavily,
 )
@@ -311,7 +313,7 @@ class WebGateway:
         skip_cache = bool(bypass_cache or fresh)
 
         routes_cfg = self.config.get("search_routes") or {}
-        route = list(routes_cfg.get(safe_intent) or routes_cfg.get("general") or ["searxng", "tavily", "firecrawl_search", "deepseek"])
+        route = list(routes_cfg.get(safe_intent) or routes_cfg.get("general") or ["searxng", "keenable", "tavily", "firecrawl_search", "deepseek"])
 
         key_parts: dict[str, Any] = {
             "q": q_clean.lower(),
@@ -359,6 +361,18 @@ class WebGateway:
                     config=self.config,
                     http_call=self._http_call,
                     tcp_probe_fn=self._tcp_probe_fn,
+                )
+            elif provider == "keenable":
+                out = search_keenable(
+                    q_clean,
+                    intent=safe_intent,
+                    limit=safe_limit,
+                    recency=safe_recency,
+                    detail=safe_detail,
+                    now_dt=self._now_fn(),
+                    creds=self.creds,
+                    config=self.config,
+                    http_call=self._http_call,
                 )
             elif provider == "tavily":
                 out = search_tavily(
@@ -581,6 +595,8 @@ class WebGateway:
                 raw_out = fetch_python_l1(norm_url, config=self.config, http_call=self._http_call, save_pdf=save_pdf, pdf_dir=pdf_dir)
             elif provider == "jina_l2":
                 raw_out = fetch_jina_l2(norm_url, config=self.config, http_call=self._http_call)
+            elif provider == "keenable_fetch":
+                raw_out = fetch_keenable(norm_url, creds=self.creds, config=self.config, http_call=self._http_call, force_refresh=force_refresh)
             elif provider == "brightdata_fetch":
                 raw_out = self._bd_client.fetch(norm_url, creds=self.creds, config=self.config, http_call=self._http_call)
             elif provider == "deepseek_fetch":
@@ -624,7 +640,7 @@ class WebGateway:
                 st = int(raw_out.get("status") or 0)
                 is_dns_dead = is_dns_dead_error(err_msg)
                 if (provider == "python_l1" and (st in (404, 410) or (st == 0 and is_dns_dead))) or (
-                    provider in ("jina_l2", "brightdata_fetch") and is_dns_dead
+                    provider in ("jina_l2", "keenable_fetch", "brightdata_fetch") and is_dns_dead
                 ):
                     self._record_usage(provider, fail=True)
                     dead_flag = f"http_{st}" if st in (404, 410) else "dns_error"
@@ -986,7 +1002,7 @@ class WebGateway:
         breakers, cache_count, db_bytes = self.storage.health_snapshot()
 
         families: dict[str, dict[str, Any]] = {}
-        for fam in ("tavily", "firecrawl", "brightdata", "exa", "deepseek"):
+        for fam in ("keenable", "tavily", "firecrawl", "brightdata", "exa", "deepseek"):
             families[fam] = compute_family_remaining(
                 fam,
                 config=self.config,
@@ -1031,6 +1047,7 @@ def format_summary_line(status: dict[str, Any], config: dict[str, Any]) -> str:
     if not status.get("exists"):
         return ""
     fams = status.get("budgets") or {}
+    keen = fams.get("keenable") or {}
     bd = fams.get("brightdata") or {}
     tav = fams.get("tavily") or {}
     exa = fams.get("exa") or {}
@@ -1040,6 +1057,7 @@ def format_summary_line(status: dict[str, Any], config: dict[str, Any]) -> str:
 
     parts = [
         f"本月搜索网关：缓存命中 `{hit_pct:.0f}%`",
+        f"Keenable `{int(keen.get('used', 0))}/{int(keen.get('allowance', 100000))}`",
         f"BrightData `{int(bd.get('used', 0))}/{int(bd.get('allowance', 5000))}`",
         f"Tavily `{int(tav.get('used', 0))}/{int(tav.get('allowance', 1000))}`",
         f"Exa `{int(exa.get('used', 0))}/{int(exa.get('allowance', 500))}`",

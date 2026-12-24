@@ -1,4 +1,4 @@
-"""Search provider adapters: SearXNG, Tavily, Firecrawl v2 Search, Exa, and DeepSeek Search."""
+"""Search provider adapters: SearXNG, Keenable, Tavily, Firecrawl v2 Search, Exa, and DeepSeek Search."""
 from __future__ import annotations
 
 import datetime as dt
@@ -35,6 +35,7 @@ class SlidingWindowLimiter:
 
 
 _DEEPSEEK_SEARCH_LIMITER = SlidingWindowLimiter(max_per_second=5)
+_KEENABLE_SEARCH_LIMITER = SlidingWindowLimiter(max_per_second=10)
 
 _RECENCY_DAYS = {"day": 1, "week": 7, "month": 30, "year": 365}
 _FIRECRAWL_TBS = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}
@@ -113,6 +114,71 @@ def search_searxng(
             "error": f"searxng returned only {len(items)} (< {min_results}) results; escalating",
         }
     return {"ok": True, "status": 200, "items": items, "credits": 0.0, "rmb": 0.0, "error": ""}
+
+
+def search_keenable(
+    query: str,
+    *,
+    intent: str,
+    limit: int,
+    recency: str,
+    detail: str,
+    now_dt: dt.datetime,
+    creds: dict[str, str],
+    config: dict[str, Any],
+    http_call: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    key = creds.get("KEENABLE_API_KEY", "").strip()
+    if not key:
+        return {"ok": False, "skipped": "missing_key", "status": 0, "items": [], "error": "KEENABLE_API_KEY missing"}
+    net_cfg = config.get("network") or {}
+    timeout = float(net_cfg.get("default_timeout_seconds", 15.0))
+    cap = _snippet_cap(detail)
+    payload: dict[str, Any] = {
+        "query": query,
+        "mode": "pro",
+        "max_results": max(1, min(limit, 50)),
+        "snippet_max_length": max(180, min(cap, 10000)),
+        "disable_cards": True,
+    }
+    cutoff = _recency_cutoff_date(recency, now_dt)
+    if cutoff:
+        payload["published_after"] = cutoff
+
+    qps = int(net_cfg.get("keenable_search_qps", 10))
+    if qps > 0:
+        _KEENABLE_SEARCH_LIMITER.max_per_second = qps
+        _KEENABLE_SEARCH_LIMITER.acquire()
+
+    res = http_call(
+        "https://api.keenable.ai/v1/search",
+        method="POST",
+        headers={"X-API-Key": key},
+        json_body=payload,
+        timeout=timeout,
+        follow_redirects=False,
+    )
+    if not res.get("ok"):
+        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": res.get("error", "keenable search error")}
+    data, jerr = safe_json_loads(res.get("body", ""), "keenable")
+    if data is None:
+        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": jerr}
+    raw_items = data.get("results", []) or []
+    items = [
+        {
+            "rank": i + 1,
+            "title": str(it.get("title") or ""),
+            "url": str(it.get("url") or ""),
+            "domain": extract_domain(str(it.get("url") or "")),
+            "snippet": str(it.get("snippet") or "")[:cap],
+            "date": str(it.get("published_at") or it.get("acquired_at") or ""),
+        }
+        for i, it in enumerate(raw_items[:limit])
+        if isinstance(it, dict) and it.get("url")
+    ]
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    credits = float(usage.get("credits", 1.0)) if items else 0.0
+    return {"ok": bool(items), "status": 200, "items": items, "credits": credits, "rmb": 0.0, "error": "" if items else "empty results"}
 
 
 def search_tavily(

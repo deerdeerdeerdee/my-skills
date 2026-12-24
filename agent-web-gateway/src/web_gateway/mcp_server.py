@@ -13,7 +13,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "gw_search",
         "description": (
             "Complementary & specialist web search gateway (SQLite cache + budget guardrails: "
-            "SearXNG -> Tavily -> Firecrawl v2 -> DeepSeek; Exa reserved for lookalike). "
+            "SearXNG -> Keenable -> Tavily -> Firecrawl v2 -> DeepSeek; Exa reserved for lookalike). "
             "Prefer host-native search for routine queries when available & reliable; call gw_search when "
             "native search is unavailable/low-quality, or for Chinese supply/verification (zh_supply), "
             "semantic lookalikes (lookalike), IT docs (it_docs), recency filtering, or cached batch research."
@@ -32,7 +32,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "enum": ["general", "zh_supply", "lookalike", "company_verify", "it_docs", "news", "google_serp"],
                     "default": "general",
                     "description": (
-                        "general (default: SearXNG->Tavily->Firecrawl->DeepSeek), zh_supply (Chinese/CN sites via DeepSeek), "
+                        "general (default: SearXNG->Keenable->Tavily->Firecrawl->DeepSeek), zh_supply (Chinese/CN sites via DeepSeek), "
                         "lookalike (Exa findSimilar), company_verify (entity/domain check), it_docs (developer docs), news."
                     ),
                 },
@@ -69,7 +69,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "gw_fetch",
         "description": (
             "Fetch a URL through zero-cost L1 Python (HTML-to-Markdown + lightweight pypdf PDF text extraction) -> "
-            "L2 Jina -> L3 Bright Data -> L4 DeepSeek / Firecrawl v2 fallback with compressed 14d SQLite cache. "
+            "L2 Jina -> L3 Keenable / Bright Data -> L4 DeepSeek / Firecrawl v2 fallback with compressed 14d SQLite cache. "
             "Detects scanned PDFs (is_likely_scanned=true -> delegate to isolated multimodal subagent with save_pdf=true), "
             "extracts B2B contacts/directory entries, or design branding tokens (mode='branding')."
         ),
@@ -155,7 +155,7 @@ def handle_mcp_request(gateway: WebGateway, msg: dict[str, Any]) -> dict[str, An
             "result": {
                 "protocolVersion": str(params.get("protocolVersion") or MCP_PROTOCOL_VERSION),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "agent-web-gateway", "version": "0.4.1"},
+                "serverInfo": {"name": "agent-web-gateway", "version": "0.4.2"},
             },
         }
     if method == "ping":

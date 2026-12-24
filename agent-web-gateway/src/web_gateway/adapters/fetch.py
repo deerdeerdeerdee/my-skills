@@ -1,4 +1,4 @@
-"""Fetch & site-map adapters: Python L1 (HTML + lightweight PDF), Jina L2, BrightData (self-healing), DeepSeek, Firecrawl v2."""
+"""Fetch & site-map adapters: Python L1 (HTML + lightweight PDF), Jina L2, Keenable, BrightData (self-healing), DeepSeek, Firecrawl v2."""
 from __future__ import annotations
 
 import hashlib
@@ -134,6 +134,80 @@ def fetch_jina_l2(url: str, *, config: dict[str, Any], http_call: Callable[..., 
         "credits": 0.0,
         "rmb": 0.0,
         "error": "",
+    }
+
+
+def fetch_keenable(
+    url: str,
+    *,
+    creds: dict[str, str],
+    config: dict[str, Any],
+    http_call: Callable[..., dict[str, Any]],
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    key = creds.get("KEENABLE_API_KEY", "").strip()
+    if not key:
+        return {"ok": False, "skipped": "missing_key", "status": 0, "raw_html": "", "is_markdown": True, "error": "KEENABLE_API_KEY missing"}
+    timeout = float((config.get("network") or {}).get("fetch_l4_timeout_seconds", 30.0))
+    payload: dict[str, Any] = {
+        "urls": [url],
+        "content": {"max_chars": 50000},
+    }
+    if force_refresh:
+        payload["retrieval"] = {"max_age_hours": 0}
+    res = http_call(
+        "https://api.keenable.ai/v1/fetch",
+        method="POST",
+        headers={"X-API-Key": key},
+        json_body=payload,
+        timeout=timeout,
+        follow_redirects=False,
+    )
+    if not res.get("ok"):
+        return {
+            "ok": False,
+            "status": int(res.get("status") or 0),
+            "raw_html": "",
+            "is_markdown": True,
+            "credits": 0.0,
+            "rmb": 0.0,
+            "error": res.get("error", "keenable fetch error"),
+        }
+    data, jerr = safe_json_loads(res.get("body", ""), "keenable_fetch")
+    if data is None:
+        return {"ok": False, "status": int(res.get("status") or 0), "raw_html": "", "is_markdown": True, "credits": 0.0, "rmb": 0.0, "error": jerr}
+    results = data.get("results") or []
+    page = results[0] if results and isinstance(results[0], dict) else {}
+    if not page:
+        return {"ok": False, "status": 200, "raw_html": "", "is_markdown": True, "credits": 0.0, "rmb": 0.0, "error": "empty results"}
+    err_obj = page.get("error")
+    if page.get("status") != "ok" or isinstance(err_obj, dict):
+        err_code = str((err_obj or {}).get("code") or page.get("status") or "fetch_failed") if isinstance(err_obj, dict) else str(err_obj or "fetch_failed")
+        err_msg = str((err_obj or {}).get("message") or err_code) if isinstance(err_obj, dict) else str(err_obj)
+        err_status = int((err_obj or {}).get("status") or 0) if isinstance(err_obj, dict) else 0
+        if err_status == 0 and err_code in ("invalid_url", "target_blocked", "no_content", "not_stored"):
+            err_status = 422 if err_code == "invalid_url" else (403 if err_code == "target_blocked" else 404)
+        return {
+            "ok": False,
+            "status": err_status,
+            "raw_html": "",
+            "is_markdown": True,
+            "credits": 0.0,
+            "rmb": 0.0,
+            "error": f"{err_code}: {err_msg}",
+        }
+    content = str(page.get("content") or "")
+    usage = page.get("usage") if isinstance(page.get("usage"), dict) else {}
+    credits = float(usage.get("credits", 1.0)) if content.strip() else 0.0
+    return {
+        "ok": bool(content.strip()),
+        "status": 200,
+        "raw_html": content,
+        "title": str(page.get("title") or ""),
+        "is_markdown": True,
+        "credits": credits,
+        "rmb": 0.0,
+        "error": "" if content.strip() else "empty content",
     }
 
 

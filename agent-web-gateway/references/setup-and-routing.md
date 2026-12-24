@@ -4,25 +4,25 @@
 
 All state lives in a single machine-wide directory (`$WEB_GATEWAY_HOME`, `$SOHO_STATE_DIR` alias, or default `~/.web-gateway/`):
 
-- `~/.web-gateway/.env`: Holds ONLY gateway provider keys (`TAVILY_API_KEY`, `FIRECRAWL_API_KEY`, `FIRECRAWL_CREDITS_REMAINING`, `BRIGHTDATA_API_TOKEN`, `EXA_API_KEY`, `DEEPSEEK_API_KEY`). Never committed to Git.
+- `~/.web-gateway/.env`: Holds ONLY gateway provider keys (`KEENABLE_API_KEY`, `TAVILY_API_KEY`, `FIRECRAWL_API_KEY`, `FIRECRAWL_CREDITS_REMAINING`, `BRIGHTDATA_API_TOKEN`, `EXA_API_KEY`, `DEEPSEEK_API_KEY`). Never committed to Git.
 - `~/.web-gateway/web_gateway.db`: Shared SQLite WAL store with transparent `zlib` compression, lazy expiry cleanup, per-host (`WEB_GATEWAY_HOST`) and per-provider monthly ledgers, quota calibration overrides, and 3-class health state.
 - `~/.web-gateway/search-routing.json`: Routing matrix, free-tier hard caps, response size limits (`max_text_bytes`, `max_pdf_bytes`, `max_pdf_pages`, `max_cache_chars`), and SearXNG probe settings.
 - `~/.web-gateway/host-policy.json`: Optional static per-host/relay overrides (never required for new relays; default is `Try-Native-Once`).
 - `~/.web-gateway/searxng/`: Local Docker Compose (`network_mode: host`, loopback `127.0.0.1:8888`) + dynamically rendered `searxng-settings.yml` + Windows silent `wsl_keepalive.pyw`.
 - `~/.web-gateway/backups/`: Timestamped backups created automatically before `install-mcp` modifies host configs.
 
-## 2. Routing Matrix & Cost Guardrails (`v2.0`)
+## 2. Routing Matrix & Cost Guardrails (`v2.1`)
 
 | Operation / Intent | Primary -> Fallback Order | Guardrails |
 |---|---|---|
-| `gw_search` (`general`, default) | `searxng` -> `tavily` -> `firecrawl_search` (v2) -> `deepseek` | Exa excluded from default SERP; SearXNG `<3` results escalates without tripping breaker |
-| `gw_search` (`lookalike`) | `exa_similar` -> `tavily` -> `deepseek` | Semantic site/company similarity (Exa hard-capped) |
-| `gw_search` (`zh_supply`) | `deepseek` -> `searxng(zh-CN)` -> `tavily` | Chinese supply & official verification (`site:`/`lang:`/`after:`) |
-| `gw_search` (`company_verify`) | `searxng` -> `deepseek` -> `tavily` | Entity & official domain verification |
-| `gw_search` (`it_docs` / `news`) | `searxng(it/news)` -> `tavily` -> `deepseek` | Dedicated SearXNG categories + true `recency` passthrough |
+| `gw_search` (`general`, default) | `keenable` -> `searxng` -> `tavily` -> `firecrawl_search` (v2) -> `deepseek` | Keenable (`100k/mo` free) first when key set; Exa excluded from default SERP; SearXNG `<3` results escalates without tripping breaker |
+| `gw_search` (`lookalike`) | `exa_similar` -> `keenable` -> `tavily` -> `deepseek` | Semantic site/company similarity (Exa hard-capped) |
+| `gw_search` (`zh_supply`) | `deepseek` -> `searxng(zh-CN)` -> `keenable` -> `tavily` | Chinese supply & official verification (`site:`/`lang:`/`after:`) |
+| `gw_search` (`company_verify`) | `keenable` -> `searxng` -> `deepseek` -> `tavily` | Entity & official domain verification |
+| `gw_search` (`it_docs` / `news`) | `keenable` -> `searxng(it/news)` -> `tavily` -> `deepseek` | Keenable + dedicated SearXNG categories + true `recency` passthrough |
 | `gw_maps_search` | `browser_handoff` | Zero paid Maps API cost; returns isolated browser URL |
-| `gw_fetch` (`auto` / `markdown`) | `python_l1` (HTML + `pypdf`) -> `jina_l2` -> `brightdata_fetch` -> `deepseek_fetch` -> `firecrawl_scrape` (v2) | Bounded sizes (`4MB` text / `10MB` PDF), SSRF guard, garbled rejection, Firecrawl blocked at `<= 200` reserve floor |
-| `gw_fetch` (`contacts` / `directory`) | `python_l1` -> `jina_l2` -> `brightdata_fetch` | Strictly zero RMB / Firecrawl credit spend |
+| `gw_fetch` (`auto` / `markdown`) | `python_l1` (HTML + `pypdf`) -> `jina_l2` -> `keenable_fetch` -> `brightdata_fetch` -> `deepseek_fetch` -> `firecrawl_scrape` (v2) | Bounded sizes (`4MB` text / `10MB` PDF), SSRF guard, garbled rejection, Firecrawl blocked at `<= 200` reserve floor |
+| `gw_fetch` (`contacts` / `directory`) | `python_l1` -> `jina_l2` -> `keenable_fetch` -> `brightdata_fetch` | Strictly zero RMB / Firecrawl credit spend |
 | `gw_fetch` (`branding`) | `firecrawl_branding` (`/v2/scrape` `branding`) | Extracts palette/fonts/logo; cached 14d, blocked at `<= 200` credits |
 | `gw_map` | `python_map_l1` (robots/sitemap + links) -> `firecrawl_map` (`/v2/map`) | Free discovery first; Firecrawl v2 fallback blocked at `<= 200` credits |
 
@@ -73,11 +73,12 @@ web-gateway cache-purge --corrupt
 
 ### Do Not Install Standalone `exa`, `tavily`, `brightdata`, or `firecrawl-mcp`
 
-`web-gateway` embeds direct HTTP/JSON-RPC adapters for **SearXNG**, **Tavily**, **Firecrawl v2 (`search`/`scrape`/`map`/`branding`)**, **Bright Data (Rapid Mode with session self-heal)**, **Exa**, **DeepSeek**, and **Jina Reader (`r.jina.ai`)**. Mount **only `web-gateway`** across hosts and remove standalone `firecrawl-mcp` (`web-gateway doctor` flags redundant entries).
+`web-gateway` embeds direct HTTP/JSON-RPC adapters for **Keenable**, **SearXNG**, **Tavily**, **Firecrawl v2 (`search`/`scrape`/`map`/`branding`)**, **Bright Data (Rapid Mode with session self-heal)**, **Exa**, **DeepSeek**, and **Jina Reader (`r.jina.ai`)**. Mount **only `web-gateway`** across hosts and remove standalone `firecrawl-mcp` (`web-gateway doctor` flags redundant entries).
 
 | Provider | Env Var (`~/.web-gateway/.env`) | Free Tier / Pricing | Requirement |
 |---|---|---|---|
 | `python_l1` (`pypdf`) + `jina_l2` | *(none)* | `$0` out of the box | Always active zero-key baseline |
+| `keenable` (`search` + `fetch`) | `KEENABLE_API_KEY` | `100,000/mo` free (10 RPS, no card) | Sign up with regular email (not privacy relay) |
 | `searxng` | *(optional WSL/Docker)* | `$0` unlimited local metasearch (`127.0.0.1:8888`) | Recommended L0 accelerator (`web-gateway searxng up --autostart`) |
 | `tavily` | `TAVILY_API_KEY` | `1,000 credits/mo` recurring free | Recommended Pool B general search |
 | `firecrawl` (v2) | `FIRECRAWL_API_KEY` | `1,000 credits/mo` recurring free (`200` reserve floor) | Recommended Pool B search (`2 cr`) + scrape/map/branding (`1 cr`) |

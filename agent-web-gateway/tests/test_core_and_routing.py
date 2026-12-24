@@ -49,13 +49,14 @@ def make_gw(tmp_dir: str, *, http_fn=None, tcp_probe_fn=None, now_fn=None, creds
 class CoreRoutingAndTransportTests(unittest.TestCase):
     def test_routing_defaults_protect_exa_and_include_firecrawl_v2(self) -> None:
         cfg = wg.load_routing_config()
-        self.assertEqual(cfg["search_routes"]["general"], ["searxng", "tavily", "firecrawl_search", "deepseek"])
+        self.assertEqual(cfg["search_routes"]["general"], ["keenable", "searxng", "tavily", "firecrawl_search", "deepseek"])
+        self.assertIn("keenable_fetch", cfg["fetch_routes"]["auto"])
         self.assertNotIn("exa", cfg["search_routes"]["general"])
         self.assertNotIn("exa", cfg["search_routes"]["google_serp"])
         self.assertEqual(cfg["search_routes"]["lookalike"][0], "exa_similar")
         self.assertEqual(cfg["search_routes"]["zh_supply"][0], "deepseek")
-        self.assertEqual(cfg["search_routes"]["it_docs"][0], "searxng")
-        self.assertEqual(cfg["search_routes"]["news"][0], "searxng")
+        self.assertEqual(cfg["search_routes"]["it_docs"][:2], ["keenable", "searxng"])
+        self.assertEqual(cfg["search_routes"]["news"][:2], ["keenable", "searxng"])
 
     def test_transport_and_ssrf_allow_tun_fakeip_block_private(self) -> None:
         _, m_local = wg.resolve_transport("http://127.0.0.1:8888/search", env={"HTTPS_PROXY": "http://127.0.0.1:9999"}, allow_local=True)
@@ -224,6 +225,83 @@ class CoreRoutingAndTransportTests(unittest.TestCase):
             urls = [it["url"] for it in res["items"]]
             # Round-robin: A1, B1, Shared (deduped), A3
             self.assertEqual(urls, ["https://a1.example", "https://b1.example", "https://shared.example", "https://a3.example"])
+
+    def test_keenable_search_fetch_budget_and_402_exhaustion(self) -> None:
+        captured: list[tuple[str, dict]] = []
+        clock = Clock(dt.datetime(2026, 12, 23, 12, 0, 0, tzinfo=dt.timezone.utc))
+
+        def mock_http(url, **kwargs):
+            captured.append((url, kwargs.get("json_body") or {}))
+            if "api.keenable.ai/v1/search" in url:
+                q = (kwargs.get("json_body") or {}).get("query", "")
+                if "exhaust" in q:
+                    return {"ok": False, "status": 402, "headers": {}, "body": "insufficient_credits", "error": "HTTPError 402: insufficient_credits"}
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "headers": {},
+                    "body": json.dumps(
+                        {
+                            "results": [
+                                {
+                                    "title": "UK Laser Parts",
+                                    "url": "https://laserparts.co.uk/",
+                                    "snippet": "Industrial fiber laser nozzles and ceramic rings in stock.",
+                                    "published_at": "2026-12-20T00:00:00Z",
+                                }
+                            ],
+                            "usage": {"credits": 1, "paid": False},
+                        }
+                    ),
+                }
+            if "api.keenable.ai/v1/fetch" in url:
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "headers": {},
+                    "body": json.dumps(
+                        {
+                            "status": "ok",
+                            "results": [
+                                {
+                                    "url": "https://protected.example/",
+                                    "title": "Protected Supplier",
+                                    "content": "# Protected Supplier\n" + ("Detailed industrial product catalog text. " * 10),
+                                    "status": "ok",
+                                    "usage": {"credits": 1, "paid": False},
+                                }
+                            ],
+                        }
+                    ),
+                }
+            if "api.tavily.com/search" in url:
+                return {"ok": True, "status": 200, "headers": {}, "body": json.dumps({"results": [{"title": "Tavily Fallback", "url": "https://tav.example"}]})}
+            return {"ok": False, "status": 403, "headers": {}, "body": "", "error": "HTTPError 403"}
+
+        creds_with_keen = dict(TEST_CREDS, KEENABLE_API_KEY="keen_test_key_000001")
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = make_gw(tmp, http_fn=mock_http, now_fn=clock.now, creds=creds_with_keen)
+            r_s = gw.web_search("fiber laser nozzles UK", intent="general", recency="week")
+            self.assertTrue(r_s["ok"])
+            self.assertEqual(r_s["provider_used"], "keenable")
+            self.assertEqual(captured[0][1]["published_after"], "2026-12-16")
+            self.assertTrue(captured[0][1]["disable_cards"])
+
+            r_f = gw.web_fetch("https://protected.example/", mode="auto")
+            self.assertTrue(r_f["ok"])
+            self.assertEqual(r_f["provider_used"], "keenable_fetch")
+
+            q = gw.web_quota_status()
+            self.assertEqual(q["budgets"]["keenable"]["used"], 2.0)
+            self.assertEqual(q["budgets"]["keenable"]["remaining"], 99998.0)
+            self.assertIn("Keenable `2/100000`", q["summary_line"])
+
+            # 402 exhausts keenable family (both search + fetch) and falls back cleanly to tavily
+            r_ex = gw.web_search("exhaust test", intent="general", bypass_cache=True)
+            self.assertTrue(r_ex["ok"])
+            self.assertEqual(r_ex["provider_used"], "tavily")
+            self.assertTrue((gw.web_quota_status()["breakers"].get("keenable") or {}).get("exhausted"))
+            self.assertTrue((gw.web_quota_status()["breakers"].get("keenable_fetch") or {}).get("exhausted"))
 
 
 if __name__ == "__main__":
