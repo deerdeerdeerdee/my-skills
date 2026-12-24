@@ -888,6 +888,77 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertIn("主营提效轨", d_tpl["template"])
         self.assertIn("全域探索与行动轨", d_tpl["template"])
 
+    def test_check_handoff_v030_anti_bypass_housekeeping_batch_and_swarm_dir(self) -> None:
+        repo = self.tmp / "anti_bypass_repo"
+        (repo / "项目管理").mkdir(parents=True)
+        (repo / "视频学习" / "抖音-样例").mkdir(parents=True)
+        (repo / "外贸SOHO" / "研究").mkdir(parents=True)
+        (repo / "项目管理" / "项目状态.md").write_text("# Status\n", encoding="utf-8")
+        (repo / "项目管理" / "任务看板.csv").write_text("ID,任务\n1,test\n", encoding="utf-8")
+        for i in (1, 2, 3):
+            (repo / "视频学习" / "抖音-样例" / f"v{i}.md").write_text(f"# L2 {i}\n", encoding="utf-8")
+        (repo / "外贸SOHO" / "研究" / "新赛道实证.md").write_text("# Real Deliverable\n", encoding="utf-8")
+
+        # Case 1: Only linking housekeeping files (项目状态.md / 任务看板.csv) + batch 3 L2s + 单域说明 fails both
+        bypass_review = repo / "项目管理" / "绕过复盘.md"
+        bypass_review.write_text(
+            "### 2026-12-24 绕过样本\n"
+            "- **现状对标**：参照 [项目状态](项目状态.md) 与 [任务看板](任务看板.csv)，0 首单。\n"
+            "- **执行栈核查**：扫了 5 大类（单域说明：当前冻结期未触发 Swarm），已核对 `prompts/` 与 `SKILL.md`。\n"
+            "- **已顺手落地**：完成 [v1](../视频学习/抖音-样例/v1.md)、[v2](../视频学习/抖音-样例/v2.md)、[v3](../视频学习/抖音-样例/v3.md)。\n"
+            "- **当下查漏补缺与探索小实验**：\n"
+            "  - **主营提效轨**：继续跟进现役客户。\n"
+            "  - **全域探索与行动轨**：0 首单且冻结期只修不建，暂留待触发。\n"
+            "- **已备好待触发**：接单后再看。\n"
+            "- **需老板拍板**：0 项。\n",
+            encoding="utf-8",
+        )
+        rc_b, d_b = self._run_json([
+            "check-handoff", "--report", str(bypass_review), "--section", "绕过样本",
+            "--repo-root", str(repo), "--strict", "--require-deep",
+        ])
+        self.assertEqual(rc_b, 1)
+        codes = {e["code"] for e in d_b["errors"]}
+        self.assertIn("BATCH_SWARM_REQUIRED", codes)
+        self.assertIn("MISSING_VERIFIABLE_DELIVERABLE", codes)
+
+        # Case 2: --swarm-dir catches failed/empty Swarm dir and passes real verified Swarm dir
+        bad_swarm = self.tmp / "bad_swarm"
+        bad_swarm.mkdir()
+        (bad_swarm / "swarm-summary.json").write_text(json.dumps({"ok": False}), encoding="utf-8")
+        rc_sw_bad, d_sw_bad = self._run_json([
+            "check-handoff", "--report", str(bypass_review), "--section", "绕过样本",
+            "--repo-root", str(repo), "--strict", "--require-deep", "--swarm-dir", str(bad_swarm),
+        ])
+        self.assertEqual(rc_sw_bad, 1)
+        self.assertIn("INVALID_SWARM_EVIDENCE", {e["code"] for e in d_sw_bad["errors"]})
+
+        good_swarm = self.tmp / "good_swarm"
+        good_swarm.mkdir()
+        (good_swarm / "swarm-summary.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
+        (good_swarm / "00-redteam-audit.md").write_text("# Redteam\n" + ("PASS audit detail.\n" * 40), encoding="utf-8")
+        (good_swarm / "01-deliverable.md").write_text("# Deliverable\n" + ("Empirical data row.\n" * 80), encoding="utf-8")
+        real_review = repo / "项目管理" / "实证复盘.md"
+        real_review.write_text(
+            "### 2026-12-24 实证收口\n"
+            "- **现状对标**：参照 [项目状态](项目状态.md)，现役 6 赛道推进中。\n"
+            "- **执行栈核查**：已核对 `prompts/`、`SKILL.md` 并经 `agent-scheduler` 跑完 5 大类外部 Swarm 与异模型红队盲审。\n"
+            "- **已顺手落地**：完成 [v1](../视频学习/抖音-样例/v1.md)、[v2](../视频学习/抖音-样例/v2.md)、[v3](../视频学习/抖音-样例/v3.md) 与 [新赛道实证](../外贸SOHO/研究/新赛道实证.md)。\n"
+            "- **当下查漏补缺与探索小实验**：\n"
+            "  - **主营提效轨**：完成只读代码审计与脱敏菜单落地。\n"
+            "  - **全域探索与行动轨**：经外部并行 Swarm + 异模型红队产出 [新赛道实证](../外贸SOHO/研究/新赛道实证.md)。\n"
+            "- **已备好待触发**：收定金后启用。\n"
+            "- **需老板拍板**：0 项。\n",
+            encoding="utf-8",
+        )
+        rc_sw_ok, d_sw_ok = self._run_json([
+            "check-handoff", "--report", str(real_review), "--section", "实证收口",
+            "--repo-root", str(repo), "--strict", "--require-deep", "--require-swarm", "--swarm-dir", str(good_swarm),
+        ])
+        self.assertEqual(rc_sw_ok, 0, msg=f"Expected verified swarm handoff pass, got: {d_sw_ok}")
+        self.assertIn("外贸SOHO/研究/新赛道实证.md", d_sw_ok["verified_deliverables"])
+        self.assertNotIn("项目管理/项目状态.md", d_sw_ok["verified_deliverables"])
+
     def test_hook_stop_loop_safe_and_dual_host(self) -> None:
         from unittest import mock
 
@@ -939,6 +1010,44 @@ class TestKnowledgeGuard(unittest.TestCase):
             "?? 视频学习/demo.md",
         )
         self.assertEqual(done_out, {})
+
+        # Failed check-handoff or >=2 L2 files without --require-deep still blocks stop
+        fail_transcript = self.tmp / "fail_transcript.jsonl"
+        fail_transcript.write_text(
+            '{"role":"user","text":"finish batch 2"}\n'
+            '{"role":"assistant","tool":"knowledge-guard check-handoff --report x.md","output":"{\\"ok\\": false}"}\n',
+            encoding="utf-8",
+        )
+        still_blocked = run_hook(
+            {
+                "cwd": str(repo),
+                "hookEventName": "Stop",
+                "terminationReason": "NO_TOOL_CALL",
+                "lastUserInput": "finish batch 2",
+                "transcriptPath": str(fail_transcript),
+            },
+            "?? 视频学习/a.md\n?? 视频学习/b.md",
+        )
+        self.assertEqual(still_blocked["decision"], "continue")
+
+        # Dispatched external Swarm via agent-scheduler once add unlocks intermediate pause cleanly
+        swarm_transcript = self.tmp / "swarm_transcript.jsonl"
+        swarm_transcript.write_text(
+            '{"role":"user","text":"finish batch 2"}\n'
+            '{"role":"assistant","tool":"agent-scheduler once add --repo demo --id sw1 --run-now --json","output":"{\\"ok\\": true, \\"status\\": \\"dispatched_via_tick\\"}"}\n',
+            encoding="utf-8",
+        )
+        swarm_ok = run_hook(
+            {
+                "cwd": str(repo),
+                "hookEventName": "Stop",
+                "terminationReason": "NO_TOOL_CALL",
+                "lastUserInput": "finish batch 2",
+                "transcriptPath": str(swarm_transcript),
+            },
+            "?? 视频学习/a.md\n?? 视频学习/b.md",
+        )
+        self.assertEqual(swarm_ok, {})
 
     def test_setup_repo_with_hooks(self) -> None:
         repo = self.tmp / "hooks_repo"

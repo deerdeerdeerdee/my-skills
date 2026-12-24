@@ -38,7 +38,7 @@ for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 _VALID_LEDGER_STATUSES = (
     "ingested",
@@ -2228,15 +2228,102 @@ _DEEP_EXPLORE_TRACK_RE = re.compile(
     r"(?:全域[^\s，。；：]*探索(?:与行动)?轨|全领域探索轨|Exploration\s+Track|Broad\s+Exploration)",
     re.IGNORECASE,
 )
-_DEEP_SWARM_OR_SCOPE_RE = re.compile(
-    r"(?:Swarm|agent-scheduler|multi_agent_pipeline|run_workflow|异模型|红队|并行|多\s*Agent|5\s*大类|全领域|SINGLE_DOMAIN_REASON|单域说明)",
+_DEEP_SWARM_EXEC_RE = re.compile(
+    r"(?:Swarm|agent-scheduler|multi_agent_pipeline|run_workflow|异模型|红队|并行|多\s*Agent)",
     re.IGNORECASE,
 )
+_SINGLE_DOMAIN_ESCAPE_RE = re.compile(r"(?:SINGLE_DOMAIN_REASON|单域说明)", re.IGNORECASE)
+_FIVE_DOMAIN_HITS_RE = [
+    re.compile(r"(?:选品|新市场|赛道|机会研究|市场调研)", re.IGNORECASE),
+    re.compile(r"(?:获客|新渠道|流量|群组|展会|社媒)", re.IGNORECASE),
+    re.compile(r"(?:转化物料|手册|样品单|机会卡|菜单|模板|话术)", re.IGNORECASE),
+    re.compile(r"(?:脚本审计|代码审计|代码缺口|风控审计|引擎审计)", re.IGNORECASE),
+    re.compile(r"(?:财税|合规底表|退税|1039|税率|负面清单|PPWR)", re.IGNORECASE),
+]
+_LAZY_STAGE_EXCUSE_RE = re.compile(
+    r"(?:0\s*首单|零首单|冻结期|只修不建|暂未走到|当前阶段用不上|未触发[^\n]{0,16}Swarm|重资产暂不|以后再看|留作冻结期后)",
+    re.IGNORECASE,
+)
+_HOUSEKEEPING_BASENAMES = {
+    "readme.md",
+    "agents.md",
+    "claude.md",
+    "skill.md",
+    "status.md",
+    "kanban.csv",
+    "项目状态.md",
+    "任务看板.csv",
+    "阶段复盘与下一步计划.md",
+    "阶段复盘.md",
+    "外部平台与第三方配置总账.md",
+    "关注博主.json",
+}
 _LAZY_EXCUSE_RE = re.compile(
     r"^(?:纯知识归仓|纯存档|仅作笔记|仅归档|只写文档|docs\s*only|archive\s*only|just\s*learning|none|无|暂无|n/?a)[。.\s!！]*$",
     re.IGNORECASE,
 )
 _EMPTY_BUCKET_RE = re.compile(r"^(?:0\s*项|无|暂无|none|n/?a|nil|待定|TBD|-|—)$", re.IGNORECASE)
+
+
+def _is_non_deliverable_housekeeping_path(rel_path: str, report_rel: str = "") -> bool:
+    norm = rel_path.replace("\\", "/").strip().strip('"').lower()
+    if _is_learning_artifact_path(rel_path):
+        return True
+    if report_rel and norm == report_rel.replace("\\", "/").strip().lower():
+        return True
+    if norm.startswith((".agents/", ".claude/")):
+        return True
+    base = Path(norm).name
+    if base in _HOUSEKEEPING_BASENAMES:
+        return True
+    return False
+
+
+def _verify_swarm_dir_evidence(swarm_dir: Path) -> tuple[bool, list[str], dict[str, Any]]:
+    """Verify disk evidence of an external Swarm run (swarm-summary.json and/or 00-redteam-audit.md)."""
+    info: dict[str, Any] = {
+        "swarm_dir": str(swarm_dir),
+        "summary_found": False,
+        "summary_ok": False,
+        "redteam_found": False,
+        "redteam_bytes": 0,
+        "deliverable_md_count": 0,
+    }
+    errors: list[str] = []
+    if not swarm_dir.is_dir():
+        return False, [f"Swarm directory not found: {swarm_dir}"], info
+
+    summary_path = swarm_dir / "swarm-summary.json"
+    if summary_path.is_file():
+        info["summary_found"] = True
+        try:
+            sdata = json.loads(_read_utf8(summary_path))
+            info["summary_ok"] = bool(sdata.get("ok"))
+            if not info["summary_ok"]:
+                errors.append(f"`{summary_path.name}` reports ok=false (incomplete or failed Swarm run).")
+        except json.JSONDecodeError as exc:
+            errors.append(f"`{summary_path.name}` is not valid JSON: {exc.msg}")
+
+    redteam_path = swarm_dir / "00-redteam-audit.md"
+    if redteam_path.is_file():
+        rsize = redteam_path.stat().st_size
+        info["redteam_found"] = True
+        info["redteam_bytes"] = rsize
+        if rsize < 500:
+            errors.append(f"`{redteam_path.name}` is too small ({rsize}B < 500B).")
+
+    md_files = [
+        p for p in swarm_dir.glob("*.md")
+        if p.name != "00-redteam-audit.md" and p.stat().st_size >= 1000
+    ]
+    info["deliverable_md_count"] = len(md_files)
+
+    if not info["summary_found"] and not info["redteam_found"]:
+        errors.append("Swarm dir lacks both `swarm-summary.json` and `00-redteam-audit.md`.")
+    if info["deliverable_md_count"] == 0:
+        errors.append("Swarm dir has 0 substantial Markdown deliverables (>=1000B).")
+
+    return len(errors) == 0, errors, info
 
 
 def _extract_markdown_section(text: str, heading_query: str) -> str | None:
@@ -2437,8 +2524,15 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
                 })
 
     verified_non_l2_deliverables: list[str] = []
+    verified_l2_study_links: list[str] = []
+    report_rel_posix = ""
     if args.repo_root:
         repo_root = Path(args.repo_root).resolve()
+        if report_path is not None:
+            try:
+                report_rel_posix = report_path.resolve().relative_to(repo_root).as_posix()
+            except ValueError:
+                report_rel_posix = report_path.name
         search_roots: list[Path] = []
         if report_path is not None:
             search_roots.append(report_path.resolve().parent)
@@ -2472,9 +2566,29 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
                     rel_from_root = resolved_path.relative_to(repo_root).as_posix()
                 except ValueError:
                     rel_from_root = rel_target.replace("\\", "/")
-                if not _is_learning_artifact_path(rel_from_root):
-                    verified_non_l2_deliverables.append(rel_from_root)
+                if _is_learning_artifact_path(rel_from_root):
+                    base_low = Path(rel_from_root).name.lower()
+                    if base_low.endswith(".md") and base_low != "readme.md" and "排期表" not in base_low:
+                        if rel_from_root not in verified_l2_study_links:
+                            verified_l2_study_links.append(rel_from_root)
+                elif not _is_non_deliverable_housekeeping_path(rel_from_root, report_rel=report_rel_posix):
+                    if rel_from_root not in verified_non_l2_deliverables:
+                        verified_non_l2_deliverables.append(rel_from_root)
 
+    swarm_evidence: dict[str, Any] | None = None
+    swarm_dir_raw = getattr(args, "swarm_dir", None)
+    if swarm_dir_raw:
+        sw_ok, sw_errs, swarm_evidence = _verify_swarm_dir_evidence(Path(swarm_dir_raw))
+        if not sw_ok:
+            for sw_err in sw_errs:
+                errors.append({
+                    "code": "INVALID_SWARM_EVIDENCE",
+                    "location": location_label,
+                    "detail": sw_err,
+                })
+
+    require_swarm = bool(getattr(args, "require_swarm", False))
+    min_l2_for_swarm = int(getattr(args, "min_l2_for_swarm", 3))
     if getattr(args, "require_deep", False) and not has_valid_no_gap_reason:
         scope_text = buckets.get("active_push", "") or check_text
         if not (_DEEP_CORE_TRACK_RE.search(scope_text) and _DEEP_EXPLORE_TRACK_RE.search(scope_text)):
@@ -2483,17 +2597,47 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
                 "location": location_label,
                 "detail": "--require-deep requires explicit dual-track actions (`主营提效轨` + `全域探索与行动轨`, or `Core Track` + `Exploration Track`) in the Gap Fixes & Experiments bucket.",
             })
-        if not _DEEP_SWARM_OR_SCOPE_RE.search(check_text):
+        has_swarm_exec = bool(_DEEP_SWARM_EXEC_RE.search(check_text)) or bool(swarm_evidence and swarm_evidence.get("summary_ok"))
+        has_single_escape = bool(_SINGLE_DOMAIN_ESCAPE_RE.search(check_text))
+        domain_hit_count = sum(1 for pat in _FIVE_DOMAIN_HITS_RE if pat.search(check_text))
+        is_batch_learning = len(verified_l2_study_links) >= min_l2_for_swarm
+
+        if require_swarm:
+            if not (swarm_evidence and not any(e["code"] == "INVALID_SWARM_EVIDENCE" for e in errors)):
+                if not (_DEEP_SWARM_EXEC_RE.search(check_text) and not has_single_escape):
+                    errors.append({
+                        "code": "BATCH_SWARM_REQUIRED",
+                        "location": location_label,
+                        "detail": "--require-swarm requires verified `--swarm-dir` disk evidence or concrete external Swarm + cross-model Red-Team execution (no `单域说明` bypass).",
+                    })
+        elif is_batch_learning and has_single_escape and not (swarm_evidence and swarm_evidence.get("deliverable_md_count", 0) > 0):
             errors.append({
-                "code": "MISSING_SWARM_OR_MULTIDOMAIN_SIGNAL",
+                "code": "BATCH_SWARM_REQUIRED",
                 "location": location_label,
-                "detail": "--require-deep requires documenting multi-domain scan / Swarm execution (`Swarm` / `agent-scheduler` / `multi_agent_pipeline` / `异模型` / `红队` / `5 大类`) or an explicit `SINGLE_DOMAIN_REASON` / `单域说明`.",
+                "detail": f"Batch learning with >={min_l2_for_swarm} L2 study docs ({len(verified_l2_study_links)} linked) cannot bypass Stage-2 external Swarm via `单域说明`/`SINGLE_DOMAIN_REASON`; dispatch external `agent-scheduler` Swarm + cross-model Red-Team and pass `--swarm-dir` or link verified deliverables.",
             })
-        if args.repo_root and not verified_non_l2_deliverables:
+        elif not has_swarm_exec:
+            if not (has_single_escape and domain_hit_count >= 2):
+                errors.append({
+                    "code": "MISSING_SWARM_OR_MULTIDOMAIN_SIGNAL",
+                    "location": location_label,
+                    "detail": "--require-deep requires concrete Swarm/cross-model Red-Team execution (`Swarm`/`agent-scheduler`/`multi_agent_pipeline`/`异模型`/`红队`) or a grounded `SINGLE_DOMAIN_REASON`/`单域说明` after scanning >=2 domains.",
+                })
+        elif has_single_escape and _LAZY_STAGE_EXCUSE_RE.search(check_text) and not (swarm_evidence and swarm_evidence.get("deliverable_md_count", 0) > 0):
+            errors.append({
+                "code": "STAGE_LIMITED_BYPASS",
+                "location": location_label,
+                "detail": "Stage/freeze excuses (`0首单`/`冻结期`/`只修不建`/`暂未走到`/`未触发Swarm`) cannot be used inside `单域说明` to skip read-only external Swarm research or deliverables.",
+            })
+
+        has_real_deliverable = bool(verified_non_l2_deliverables) or bool(
+            swarm_evidence and swarm_evidence.get("deliverable_md_count", 0) > 0
+        )
+        if args.repo_root and not has_real_deliverable:
             errors.append({
                 "code": "MISSING_VERIFIABLE_DELIVERABLE",
                 "location": location_label,
-                "detail": "--require-deep with --repo-root requires at least one verified local Markdown link to a non-L2 deliverable/artifact outside `视频学习/`.",
+                "detail": "--require-deep with --repo-root requires at least one verified local link to a genuine non-L2 empirical deliverable (excluding index/status/kanban/skill housekeeping files like `README.md`, `项目状态.md`, `任务看板.csv`, `.agents/skills/*`).",
             })
 
     ok = len(errors) == 0
@@ -2509,6 +2653,9 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
         {
             "ok": ok,
             "buckets_found": sorted(buckets.keys()),
+            "verified_deliverables": verified_non_l2_deliverables,
+            "l2_study_links_count": len(verified_l2_study_links),
+            "swarm_evidence": swarm_evidence,
             "errors": errors,
             "warnings": warnings,
             "remedies": remedies,
@@ -2524,7 +2671,7 @@ def _is_learning_artifact_path(rel_path: str) -> bool:
     return norm.startswith("视频学习/") or norm == "视频学习" or norm == ".agents/.video-triage-ledger.json"
 
 
-def _turn_already_verified_handoff(payload: dict[str, Any]) -> bool:
+def _turn_already_verified_handoff(payload: dict[str, Any], *, dirty_l2_count: int = 0) -> bool:
     tpath_raw = payload.get("transcriptPath") or payload.get("transcript_path")
     if not isinstance(tpath_raw, str) or not tpath_raw.strip():
         return False
@@ -2544,7 +2691,19 @@ def _turn_already_verified_handoff(payload: dict[str, Any]) -> bool:
         idx = tail.rfind(last_input.strip()[:48])
         if idx != -1:
             tail = tail[idx:]
-    return "check-handoff" in tail
+    # Allow clean intermediate pause when an external Swarm was dispatched in this turn
+    if "agent-scheduler once add" in tail and ("dispatched_via_tick" in tail or '"ok": true' in tail):
+        return True
+    if "check-handoff" not in tail:
+        return False
+    # Inspect text after the last check-handoff invocation; a failed check never unlocks stop.
+    after_last = tail[tail.rfind("check-handoff") :]
+    if '"ok": false' in after_last or "[check-handoff] FAIL" in after_last:
+        return False
+    if dirty_l2_count >= 2:
+        if "--require-deep" not in after_last:
+            return False
+    return True
 
 
 def cmd_hook_stop(args: argparse.Namespace) -> int:
@@ -2604,14 +2763,23 @@ def cmd_hook_stop(args: argparse.Namespace) -> int:
         print("{}")
         return 0
 
-    if _turn_already_verified_handoff(payload):
+    dirty_l2_docs = [
+        p for p in dirty_learning
+        if p.lower().endswith(".md") and Path(p).name.lower() != "readme.md" and "排期表" not in p
+    ]
+    if _turn_already_verified_handoff(payload, dirty_l2_count=len(dirty_l2_docs)):
         print("{}")
         return 0
 
+    extra_deep = (
+        "（本轮含 >=2 篇 L2 入库，必须加 `--require-deep` 并完成 5 大类扫描或通过 `agent-scheduler once add` 派发外部并发 Swarm + 异模型红队）"
+        if len(dirty_l2_docs) >= 2
+        else ""
+    )
     reason = (
-        f"检测到知识入库改动（{', '.join(dirty_learning[:3])}），但本轮尚未执行 `knowledge-guard check-handoff` 收口门禁。"
+        f"检测到知识入库改动（{', '.join(dirty_learning[:3])}），但本轮尚未跑通 `knowledge-guard check-handoff` 收口门禁{extra_deep}。"
         "请先对照实时项目状态与在途队列、同步核查 `prompts/` 与项目技能/脚本等实际执行栈，写出四栏交账"
-        "（已顺手落地 / 当下查漏补缺与探索小实验 / 已备好待触发 / 需老板拍板）并跑过 `knowledge-guard check-handoff` 后再结束。"
+        "（已顺手落地 / 当下查漏补缺与探索小实验 / 已备好待触发 / 需老板拍板）并跑通 `knowledge-guard check-handoff --require-deep` 后再结束。"
     )
     is_claude = "hook_event_name" in payload and "hookEventName" not in payload
     out_obj = {"decision": "block" if is_claude else "continue", "reason": reason}
@@ -2759,7 +2927,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument(
         "--require-deep",
         action="store_true",
-        help="Enforce dual-track coverage, multi-domain/Swarm execution signal, and >=1 verified non-L2 deliverable link",
+        help="Enforce dual-track coverage, genuine non-housekeeping deliverable link, and multi-domain Swarm (blocks batch `单域说明` & stage/freeze excuses)",
+    )
+    p_ho.add_argument(
+        "--swarm-dir",
+        help="Optional Swarm campaign output directory to verify `swarm-summary.json` / `00-redteam-audit.md` and deliverables on disk",
+    )
+    p_ho.add_argument(
+        "--require-swarm",
+        action="store_true",
+        help="Require verified `--swarm-dir` or concrete external Swarm + Red-Team execution with zero `单域说明` bypass",
+    )
+    p_ho.add_argument(
+        "--min-l2-for-swarm",
+        type=int,
+        default=3,
+        help="Minimum linked L2 study docs in a handoff that triggers mandatory Swarm under --require-deep (default: 3)",
     )
     p_ho.add_argument("--emit-template", choices=["zh", "en"], help="Print a compliant 4-bucket handoff template and exit")
     p_ho.add_argument("--json", action="store_true", help="Emit JSON output")

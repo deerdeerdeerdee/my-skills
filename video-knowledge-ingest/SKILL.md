@@ -17,7 +17,7 @@ description: 当需要把视频、播客或一手官方资料里的实用做法�
 2. **阶段一 · 全视野无损筛片与快读验真**（详见 [references/triage.md](references/triage.md)）：
    - 优先用宿主视频工具或 `video2agent --json` 取元数据。B 站空间按 UID 分页，按 BV 号去重，**严禁整包盲目 `ingest`**，也**不要因为“主题已学过”或“当下主营赛道暂时用不上”就跳过硬核全链路实战片**。
    - 先跑 `knowledge-guard triage-ledger --root . --action filter --ids ...` 对照账本去重（需横向捞回暂缓条目时加 `--include-deferred`）。
-   - 分四档处置：**深度精学（`ingested`）**、**低成本转写快读验真（有新视角升格 `ingested`；真无新增记 `reviewed_no_delta` 且不凑冗余 L2）**、**暂缓备查（`deferred`，仅限未完结连载缺下集、连续 5 条同质重录触发动态停手或明确非本行业内容，严禁把硬核选品/架构/财税/合规/商业模式片提前挂起）**、**纯水片跳过（`skipped`，仅限鸡汤口号/软广/无关品类）**。
+   - 分四档处置：**深度精学（`ingested`）**、**低成本转写快读验真（有新视角升格 `ingested`；真无新增记 `reviewed_no_delta` 且不凑冗余 L2，但片中任何跨阶段新产品/新市场/新模式/新工具闪光线索仍须收入《阶段二探索线索池》防随手丢弃）**、**暂缓备查（`deferred`，仅限未完结连载缺下集、连续 5 条同质重录触发动态停手或明确非本行业内容，严禁把硬核选品/架构/财税/合规/商业模式片提前挂起）**、**纯水片跳过（`skipped`，仅限鸡汤口号/软广/无关品类）**。
 3. **四层沉淀：L1 极简路由 + L1.5 实战操作节与策略表 + L2 图文 + L3 缓存**（详见 [references/source-doc.md](references/source-doc.md) & [references/text-sources.md](references/text-sources.md)）：
    - **L1（日常执行外壳）**：`AGENTS.md`、核心工作流、`SKILL.md` 主文件与原生脚本只留**硬红线、主流程骨架与 1 跳路由指针**（严控体积 ≤14 KB、单行不超 700 字，杜绝把几十条细招压成“文字墙”拖笨模型）。
    - **L1.5（跨流派策略矩阵 + 可执行独立操作节）**：落在对应项目技能的 `references/` 下，既按业务场景横向并排整理多派打法（**适用前提 / 核心动作 / 禁用边界 / 视角来源 / 实盘状态**），也要把方法论完整展开成**带步骤、公式、免费官源入口与可直接套用模板的独立操作节**，严禁把多篇长片硬压成表格里的一行口号。
@@ -34,4 +34,4 @@ description: 当需要把视频、播客或一手官方资料里的实用做法�
 5. **技能演化质量、真实接线与收尾四检**（详见 [references/skill-authoring.md](references/skill-authoring.md) & [references/governance.md](references/governance.md)）：
    - **防僵尸技能 & 防膨胀**：新建或优化项目技能必须落 `.agents/skills/<name>/` 加 `.gitignore` 白名单、写清负边界、细招下沉 `references/` 且在 `SKILL.md` 全挂 1 跳触发条件、并在 `AGENTS.md` 路由表与对应自动化 `prompts/` 完成真实接线；达到 L1/L2 级大改须调用 `skill-creator`（默认 `auto` 模式）跑 A/B 验收。
    - **零黑话与四栏交账**：严格用大白话短句写业务文档；收尾必须先对照实时项目状态、任务看板与执行栈（`prompts/` + 技能 + 脚本），按**「已顺手落地 / 当下查漏补缺与探索小实验（显式涵盖主营提效轨 + 全域业务探索轨） / 已备好待触发 / 需人拍板」**四栏交账。
-   - **收尾四检**：跑通 `check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`、`check-skill --path .agents/skills --repo-root . --strict-tracking --strict-quality --strict-wiring`、`check-handoff --report <复盘报告> --repo-root . --strict --require-deep` 与本仓原生校验脚本。
+   - **收尾四检**：跑通 `check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage`、`check-skill --path .agents/skills --repo-root . --strict-tracking --strict-quality --strict-wiring`、`check-handoff --report <复盘报告> --repo-root . --strict --require-deep`（批量 `>= 3` 篇 L2 或博主封箱须附 `--swarm-dir <Swarm目录>` 或实证成品链接，禁拿 `单域说明`/冻结期/0首单绕过）与本仓原生校验脚本。
