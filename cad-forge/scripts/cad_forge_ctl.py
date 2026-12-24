@@ -557,7 +557,7 @@ def cmd_render_glb(args: argparse.Namespace) -> int:
     shots: dict[str, str] = {}
     qa_sheet = out_dir / "qa-sheet.png"
     try:
-        with tempfile.TemporaryDirectory(prefix="cadf-edge-") as tmp_prof:
+        with tempfile.TemporaryDirectory(prefix="cadf-edge-", ignore_cleanup_errors=True) as tmp_prof:
             flags = [
                 str(browser),
                 "--headless=new",
