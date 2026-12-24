@@ -15,6 +15,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -38,7 +39,7 @@ for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 _VALID_LEDGER_STATUSES = (
     "ingested",
@@ -2641,6 +2642,19 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
             })
 
     ok = len(errors) == 0
+    if ok:
+        receipt_root = Path(args.repo_root).resolve() if args.repo_root else None
+        if receipt_root is None and args.report:
+            cand_root = Path(args.report).resolve().parent
+            for parent in (cand_root, *cand_root.parents):
+                if (parent / ".git").exists() or (parent / ".agents").is_dir():
+                    receipt_root = parent
+                    break
+        if receipt_root is not None:
+            _write_handoff_receipt(
+                receipt_root,
+                require_deep=bool(getattr(args, "require_deep", False)),
+            )
     remedies = [f"{e['location']}: {e['detail']}" for e in errors]
     lines = [
         f"[check-handoff] {'OK' if ok else 'FAIL'} | buckets={len(buckets)}/4 | ERROR={len(errors)} | WARN={len(warnings)}"
@@ -2671,20 +2685,307 @@ def _is_learning_artifact_path(rel_path: str) -> bool:
     return norm.startswith("视频学习/") or norm == "视频学习" or norm == ".agents/.video-triage-ledger.json"
 
 
-def _turn_already_verified_handoff(payload: dict[str, Any], *, dirty_l2_count: int = 0) -> bool:
+def _path_targets_learning_artifact(raw_path: str) -> bool:
+    norm = raw_path.replace("\\", "/").strip().strip('"').strip("'")
+    if not norm:
+        return False
+    if _is_learning_artifact_path(norm):
+        return True
+    return (
+        "/视频学习/" in norm
+        or norm.endswith("/视频学习")
+        or norm.endswith("/.agents/.video-triage-ledger.json")
+        or norm == ".video-triage-ledger.json"
+        or norm.endswith("/.video-triage-ledger.json")
+    )
+
+
+_LEARNING_WRITE_TOOL_NAMES = frozenset({
+    "write_file",
+    "edit_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "create_file",
+    "write",
+    "edit",
+    "multiedit",
+    "notebookedit",
+})
+_LEARNING_PATH_ARG_KEYS = frozenset({
+    "path",
+    "file_path",
+    "targetfile",
+    "target_file",
+    "absolutepath",
+    "destination",
+    "dest",
+})
+_SHELL_TOOL_NAMES = frozenset({
+    "run_command",
+    "run_shell_command",
+    "bash",
+    "shell",
+    "execute_command",
+    "terminal",
+})
+_SUBAGENT_TOOL_NAMES = frozenset({
+    "invoke_subagent",
+    "run_workflow",
+    "agent",
+    "task",
+})
+_READONLY_SUBAGENT_TYPES = frozenset({
+    "research",
+    "browser",
+    "image-generator",
+    "explore",
+})
+_SHELL_MUTATION_RE = re.compile(
+    r"(write_text|write_bytes|Set-Content|Out-File|Add-Content|New-Item|Copy-Item|Move-Item|Remove-Item|"
+    r"shutil\.(copy|move|rmtree)|sed\s+-i|\btee\s+|>>|(?<!2)>\s*['\"\w.\\/-]|\b(mkdir|mv|cp|rm)\s+|"
+    r"open\([^)]*['\"][wax+])",
+    re.IGNORECASE,
+)
+_LEDGER_MUTATION_RE = re.compile(
+    r"triage-ledger.*(--action\s+(record|delete|remove|reset|import|update)|\b(record|delete|remove|reset)\b)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _shell_command_mutates_learning_artifact(cmd: str) -> bool:
+    if not cmd:
+        return False
+    if "triage-ledger" in cmd and _LEDGER_MUTATION_RE.search(cmd):
+        return True
+    if "视频学习" not in cmd and ".video-triage-ledger.json" not in cmd:
+        return False
+    return bool(_SHELL_MUTATION_RE.search(cmd))
+
+
+def _tool_call_mutates_learning_artifact(tool_name: str, tool_args: Any) -> bool:
+    name = (tool_name or "").strip().lower()
+    if isinstance(tool_args, str):
+        try:
+            tool_args = json.loads(tool_args)
+        except json.JSONDecodeError:
+            tool_args = {}
+    if not isinstance(tool_args, dict):
+        return False
+
+    if name in _LEARNING_WRITE_TOOL_NAMES:
+        for k, v in tool_args.items():
+            if k.lower() in _LEARNING_PATH_ARG_KEYS and isinstance(v, str):
+                if _path_targets_learning_artifact(v):
+                    return True
+        return False
+
+    if name in _SHELL_TOOL_NAMES:
+        for k in ("CommandLine", "command", "cmd", "script"):
+            val = tool_args.get(k)
+            if isinstance(val, str) and _shell_command_mutates_learning_artifact(val):
+                return True
+        return False
+
+    if name in _SUBAGENT_TOOL_NAMES:
+        sub_type = str(tool_args.get("TypeName") or tool_args.get("subagent_type") or "").strip().lower()
+        if sub_type in _READONLY_SUBAGENT_TYPES:
+            return False
+        prompt_text = " ".join(
+            str(tool_args.get(k) or "") for k in ("Prompt", "prompt", "Script", "Description")
+        )
+        if ("视频学习/" in prompt_text or ".video-triage-ledger.json" in prompt_text) and re.search(
+            r"(写入|新建|创建|生成|入库|更新|编辑|落盘|write|edit|create|ingest|record)",
+            prompt_text,
+            re.IGNORECASE,
+        ):
+            return True
+    return False
+
+
+def _read_transcript_tail(payload: dict[str, Any], max_bytes: int = 65536) -> str | None:
     tpath_raw = payload.get("transcriptPath") or payload.get("transcript_path")
     if not isinstance(tpath_raw, str) or not tpath_raw.strip():
-        return False
+        return None
     tpath = Path(tpath_raw)
     if not tpath.is_file():
-        return False
+        return None
     try:
         with tpath.open("rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
-            fh.seek(max(0, size - 65536))
-            tail = fh.read().decode("utf-8", errors="replace")
+            start = max(0, size - max_bytes)
+            fh.seek(start)
+            raw = fh.read()
+            if start > 0:
+                nl = raw.find(b"\n")
+                if nl != -1:
+                    raw = raw[nl + 1 :]
+            return raw.decode("utf-8", errors="replace")
     except OSError:
+        return None
+
+
+def _session_touched_learning_artifacts(payload: dict[str, Any]) -> bool | None:
+    """Return True if this session mutated learning artifacts (or failed check-handoff),
+    False if a structured transcript proves zero learning mutations, or None if indeterminate."""
+    text = _read_transcript_tail(payload, max_bytes=4 * 1024 * 1024)
+    if text is None:
+        return None
+
+    is_structured = False
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+
+        # Antigravity JSONL schema (step_index / PLANNER_RESPONSE / tool_calls)
+        if "step_index" in obj or "tool_calls" in obj or obj.get("type") in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC"):
+            is_structured = True
+            tool_calls = obj.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if isinstance(tc, dict) and _tool_call_mutates_learning_artifact(
+                        str(tc.get("name") or ""), tc.get("args")
+                    ):
+                        return True
+
+        # Claude Code JSONL schema (message.content[].type == "tool_use")
+        msg = obj.get("message")
+        if isinstance(msg, dict) and ("role" in msg or "content" in msg):
+            is_structured = True
+            content = msg.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        if _tool_call_mutates_learning_artifact(
+                            str(block.get("name") or ""), block.get("input")
+                        ):
+                            return True
+
+    if not is_structured:
+        return None
+
+    # If the current turn itself ran check-handoff and it failed, keep guarding this session.
+    turn_tail = text[-65536:]
+    last_input = payload.get("lastUserInput") or payload.get("prompt")
+    if isinstance(last_input, str) and len(last_input.strip()) >= 6:
+        idx = turn_tail.rfind(last_input.strip()[:48])
+        if idx != -1:
+            turn_tail = turn_tail[idx:]
+    if "check-handoff" in turn_tail:
+        after_last = turn_tail[turn_tail.rfind("check-handoff") :]
+        if '"ok": false' in after_last or "[check-handoff] FAIL" in after_last:
+            return True
+
+    return False
+
+
+def _collect_dirty_learning_files(root: Path, git_out: str) -> list[str]:
+    dirty_learning: list[str] = []
+    for line in git_out.splitlines():
+        if len(line) < 4:
+            continue
+        raw_path = line[3:].strip()
+        parts = raw_path.split(" -> ")
+        if not any(_is_learning_artifact_path(p) for p in parts):
+            continue
+        rel = parts[-1].replace("\\", "/").strip().strip('"')
+        cand = root / rel
+        if rel.endswith("/") and cand.is_dir():
+            for sub in sorted(cand.rglob("*")):
+                if sub.is_file():
+                    try:
+                        dirty_learning.append(sub.relative_to(root).as_posix())
+                    except ValueError:
+                        pass
+        else:
+            dirty_learning.append(rel)
+    return sorted(set(dirty_learning))
+
+
+def _compute_dirty_learning_fingerprint(root: Path, dirty_paths: list[str]) -> str:
+    h = hashlib.sha256()
+    for rel in sorted(set(dirty_paths)):
+        p = root / rel
+        if p.is_file():
+            try:
+                st = p.stat()
+                if st.st_size <= 5 * 1024 * 1024:
+                    fh = hashlib.sha256(p.read_bytes()).hexdigest()
+                    h.update(f"{rel}\0{fh}\n".encode("utf-8"))
+                else:
+                    h.update(f"{rel}\0{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+            except OSError:
+                h.update(f"{rel}\0ERR\n".encode("utf-8"))
+        else:
+            h.update(f"{rel}\0MISSING\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _handoff_receipt_path(root: Path) -> Path:
+    return root / ".agents" / ".handoff-verified.json"
+
+
+def _write_handoff_receipt(root: Path, *, require_deep: bool) -> None:
+    agents_dir = root / ".agents"
+    if not agents_dir.is_dir():
+        return
+    rc, git_out, _ = _run_cmd(
+        ["git", "-c", "core.quotepath=false", "-C", str(root), "status", "--porcelain", "-uall"],
+        timeout=4,
+    )
+    if rc != 0 or not git_out:
+        return
+    dirty_learning = _collect_dirty_learning_files(root, git_out)
+    if not dirty_learning:
+        return
+    dirty_l2_docs = [
+        p for p in dirty_learning
+        if p.lower().endswith(".md") and Path(p).name.lower() != "readme.md" and "排期表" not in p
+    ]
+    receipt = {
+        "schema_version": 1,
+        "fingerprint": _compute_dirty_learning_fingerprint(root, dirty_learning),
+        "dirty_count": len(dirty_learning),
+        "dirty_l2_count": len(dirty_l2_docs),
+        "require_deep": bool(require_deep),
+        "verified_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    try:
+        _handoff_receipt_path(root).write_text(
+            json.dumps(receipt, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _receipt_matches_dirty_learning(root: Path, dirty_learning: list[str], *, dirty_l2_count: int) -> bool:
+    rpath = _handoff_receipt_path(root)
+    if not rpath.is_file():
+        return False
+    try:
+        data = json.loads(rpath.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if dirty_l2_count >= 2 and not data.get("require_deep"):
+        return False
+    expected_fp = _compute_dirty_learning_fingerprint(root, dirty_learning)
+    return data.get("fingerprint") == expected_fp
+
+
+def _turn_already_verified_handoff(payload: dict[str, Any], *, dirty_l2_count: int = 0) -> bool:
+    tail = _read_transcript_tail(payload, max_bytes=65536)
+    if tail is None:
         return False
     last_input = payload.get("lastUserInput") or payload.get("prompt")
     if isinstance(last_input, str) and len(last_input.strip()) >= 6:
@@ -2743,23 +3044,20 @@ def cmd_hook_stop(args: argparse.Namespace) -> int:
         return 0
 
     rc, git_out, _ = _run_cmd(
-        ["git", "-c", "core.quotepath=false", "-C", str(root), "status", "--porcelain"],
+        ["git", "-c", "core.quotepath=false", "-C", str(root), "status", "--porcelain", "-uall"],
         timeout=4,
     )
     if rc != 0 or not git_out:
         print("{}")
         return 0
 
-    dirty_learning: list[str] = []
-    for line in git_out.splitlines():
-        if len(line) < 4:
-            continue
-        raw_path = line[3:].strip()
-        parts = raw_path.split(" -> ")
-        if any(_is_learning_artifact_path(p) for p in parts):
-            dirty_learning.append(parts[-1].replace("\\", "/"))
-
+    dirty_learning = _collect_dirty_learning_files(root, git_out)
     if not dirty_learning:
+        print("{}")
+        return 0
+
+    # 1. Session-scoped guard: ignore dirty learning files produced by other parallel sessions.
+    if _session_touched_learning_artifacts(payload) is False:
         print("{}")
         return 0
 
@@ -2767,7 +3065,13 @@ def cmd_hook_stop(args: argparse.Namespace) -> int:
         p for p in dirty_learning
         if p.lower().endswith(".md") and Path(p).name.lower() != "readme.md" and "排期表" not in p
     ]
+    # 2. Current-turn verification (check-handoff or dispatched Swarm).
     if _turn_already_verified_handoff(payload, dirty_l2_count=len(dirty_l2_docs)):
+        print("{}")
+        return 0
+
+    # 3. Workspace-level verified-handoff receipt (same dirty file fingerprint already passed check-handoff).
+    if _receipt_matches_dirty_learning(root, dirty_learning, dirty_l2_count=len(dirty_l2_docs)):
         print("{}")
         return 0
 

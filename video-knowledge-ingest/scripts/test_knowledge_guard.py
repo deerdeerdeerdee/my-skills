@@ -1049,6 +1049,98 @@ class TestKnowledgeGuard(unittest.TestCase):
         )
         self.assertEqual(swarm_ok, {})
 
+    def test_hook_stop_session_scope_and_workspace_receipt(self) -> None:
+        from unittest import mock
+
+        repo = self.tmp / "hook_scoped_repo"
+        (repo / "视频学习" / "抖音-样例").mkdir(parents=True)
+        (repo / ".agents").mkdir(parents=True)
+        l2_a = repo / "视频学习" / "抖音-样例" / "v1.md"
+        l2_b = repo / "视频学习" / "抖音-样例" / "v2.md"
+        l2_a.write_text("# v1\n", encoding="utf-8")
+        l2_b.write_text("# v2\n", encoding="utf-8")
+
+        def run_hook(payload: dict, git_stdout: str) -> dict:
+            buf = io.StringIO()
+            stdin_mock = io.StringIO(json.dumps(payload, ensure_ascii=False))
+            with mock.patch("sys.stdin", stdin_mock), mock.patch.object(
+                kg, "_run_cmd", return_value=(0, git_stdout, "")
+            ), contextlib.redirect_stdout(buf):
+                rc = kg.main(["hook-stop"])
+            self.assertEqual(rc, 0)
+            return json.loads(buf.getvalue())
+
+        dirty_two = "?? 视频学习/抖音-样例/v1.md\n?? 视频学习/抖音-样例/v2.md\n"
+
+        # 1. Antigravity read-only / unrelated session must NOT be blocked by peer dirty learning files
+        agy_ro = self.tmp / "agy_ro.jsonl"
+        agy_ro.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "check quota"}) + "\n"
+            + json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "git status --short"}},
+                    {"name": "edit_file", "args": {"Path": "c:/repo/scripts/other.py", "Replacement": "视频学习/"}},
+                ],
+            }) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            run_hook({"cwd": str(repo), "hookEventName": "Stop", "transcriptPath": str(agy_ro)}, dirty_two),
+            {},
+        )
+
+        # 2. Claude Code read-only session must NOT be blocked either
+        cc_ro = self.tmp / "cc_ro.jsonl"
+        cc_ro.write_text(
+            json.dumps({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "视频学习/README.md"}}],
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            run_hook({"cwd": str(repo), "hook_event_name": "Stop", "transcript_path": str(cc_ro)}, dirty_two),
+            {},
+        )
+
+        # 3. Antigravity session that actually wrote 视频学习/v1.md IS blocked until verified
+        agy_wr = self.tmp / "agy_wr.jsonl"
+        agy_wr.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "learn video"}) + "\n"
+            + json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": str(l2_a), "Content": "# v1"}},
+                ],
+            }) + "\n",
+            encoding="utf-8",
+        )
+        blocked = run_hook({"cwd": str(repo), "hookEventName": "Stop", "transcriptPath": str(agy_wr)}, dirty_two)
+        self.assertEqual(blocked["decision"], "continue")
+
+        # 4. Workspace receipt written with require_deep=False does NOT unlock >=2 L2 docs
+        with mock.patch.object(kg, "_run_cmd", return_value=(0, dirty_two, "")):
+            kg._write_handoff_receipt(repo, require_deep=False)
+        still_blocked = run_hook({"cwd": str(repo), "hookEventName": "Stop", "transcriptPath": str(agy_wr)}, dirty_two)
+        self.assertEqual(still_blocked["decision"], "continue")
+
+        # 5. Workspace receipt written with require_deep=True unlocks subsequent turns before git commit
+        with mock.patch.object(kg, "_run_cmd", return_value=(0, dirty_two, "")):
+            kg._write_handoff_receipt(repo, require_deep=True)
+        unlocked = run_hook({"cwd": str(repo), "hookEventName": "Stop", "transcriptPath": str(agy_wr)}, dirty_two)
+        self.assertEqual(unlocked, {})
+
+        # 6. Further editing v1.md invalidates the fingerprint receipt and re-arms the hook
+        l2_a.write_text("# v1 updated\n", encoding="utf-8")
+        rearmed = run_hook({"cwd": str(repo), "hookEventName": "Stop", "transcriptPath": str(agy_wr)}, dirty_two)
+        self.assertEqual(rearmed["decision"], "continue")
+
     def test_setup_repo_with_hooks(self) -> None:
         repo = self.tmp / "hooks_repo"
         (repo / ".agents").mkdir(parents=True)
