@@ -2868,6 +2868,24 @@ class TestV23LifecycleAndOneshot(unittest.TestCase):
             self.assertIn("/api/live", tpl)
             self.assertIn("实时执行与排期倒计时", tpl)
 
+            # Verify _bind_server skips an already-listening port even on Windows (e.g. wrangler on 8787)
+            import socket
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
+                blocker.bind(("127.0.0.1", 0))
+                blocker.listen(1)
+                busy_port = int(blocker.getsockname()[1])
+                srv, _, url = web_console.create_console_server(
+                    global_dir=gdir,
+                    host="127.0.0.1",
+                    port=busy_port,
+                    strict_port=False,
+                )
+                try:
+                    self.assertNotEqual(int(srv.server_address[1]), busy_port)
+                    self.assertIn(f":{srv.server_address[1]}/", url)
+                finally:
+                    srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

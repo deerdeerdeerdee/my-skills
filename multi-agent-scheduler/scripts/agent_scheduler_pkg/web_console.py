@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import secrets
 import socket
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -1230,14 +1231,45 @@ def _make_handler(ctx: ConsoleContext):
     return ConsoleHandler
 
 
+class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
+    """Prevent Windows SO_REUSEADDR dual-binding over an already-listening local server (e.g. wrangler on 8787)."""
+
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
+
+def _port_is_listening(host: str, port: int) -> bool:
+    if port <= 0:
+        return False
+    probe_host = "127.0.0.1" if host in {"", "0.0.0.0"} else host
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.15)
+            return sock.connect_ex((probe_host, port)) == 0
+    except OSError:
+        return False
+
+
 def _bind_server(host: str, port: int, handler_cls: Any, *, strict_port: bool) -> ThreadingHTTPServer:
     if strict_port or port == 0:
-        return ThreadingHTTPServer((host, port), handler_cls)
+        if port > 0 and _port_is_listening(host, port):
+            raise OSError(f"Port {host}:{port} is already in use")
+        return _ExclusiveThreadingHTTPServer((host, port), handler_cls)
     last_err: OSError | None = None
     for offset in range(MAX_PORT_SCAN + 1):
         cand = port + offset
+        if _port_is_listening(host, cand):
+            last_err = OSError(f"Port {host}:{cand} is already in use")
+            continue
         try:
-            return ThreadingHTTPServer((host, cand), handler_cls)
+            return _ExclusiveThreadingHTTPServer((host, cand), handler_cls)
         except OSError as exc:
             last_err = exc
     raise OSError(f"No free port found near {host}:{port}: {last_err}")
