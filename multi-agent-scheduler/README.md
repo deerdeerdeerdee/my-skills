@@ -1,27 +1,22 @@
-# multi-agent-scheduler
+# Multi-Agent Scheduler (`agent-scheduler` / `asched`)
 
-Repo-hosted deterministic task scheduler and headless multi-agent failover system (`agy -> dsh -> codex -> claude`) packaged as a standalone PEP 723 `uv run` skill.
+Clean, **Agent-First** cross-repository multi-agent task scheduler decoupled from upstream model gateways and business logic.
 
-## Features
+## Design Principles
 
-- **Zero IDE lock-in**: Runs from one silent OS tick (`Windows Task Scheduler`, `Linux crontab`, or `macOS LaunchAgent`) per repository with optional `--async` detached dispatch so long runs never hold `tick.lock`.
-- **Zero duplicate triggers**: SQLite `BEGIN IMMEDIATE` lease locks on `(task_id, slot_key)` plus cross-process file locking.
-- **Priority one-off override queue**: Queue approved one-off directives (`queue-add` / `queue-list` / `queue-mark`) that bypass empty-queue prechecks via `SCHEDULER_PRIORITY_COUNT` and run before routine backlog.
-- **Desktop browser readiness & auto-launch**: Verify local browser/GUI dependencies (including built-in `ego-lite` IPC probe and detached GUI relaunch) before spending LLM tokens, failing cleanly to `REVIEW_INBOX.md` at zero token cost when unavailable.
-- **Global DST precision**: Powered by Python `zoneinfo` + `tzdata` with `CRON_TZ=<IANA_TZ>`, `UTC` internal timestamps, and operator-timezone presentation.
-- **Per-runner profiles & dynamic `dsh` routing**: Explicit model/effort overrides for `agy`, `dsh`, `codex`, and `claude`, automatic discovery of `dsh` providers across `headless` and `desktop` profiles, JSON-YAML 1.2 `--patch` overlays enabling true `max` thinking effort, and built-in `deepseek-official` toggling.
-- **Automatic quota failover & smoke testing**: Detects HTTP 429 / quota / capacity limits, puts the exhausted runner into cooldown, fails over down the configured order, and supports `doctor --smoke-test` + `reset-health`.
-- **Three-layer profiles, quality gates & local Web console**: Configurable via `agent-scheduler` (`asched`) global CLI and on-demand localhost UI (`asched ui`) with atomic config snapshots, concurrency semaphores, L1/L2/L3 verification, and circuit breakers.
+- **Zero Gateway Coupling**: Talks only to the 4 local agent CLIs (`agy`, `claude`, `codex`, `dsh`) and the models each CLI exposes. Whether an agent uses an official subscription, direct API key, or any local gateway is completely opaque to the scheduler.
+- **Two Single Sources of Truth**:
+  - Machine config: `~/.agent-scheduler/config.yaml` (registered repos, 4-agent concurrency caps & binary overrides, optional `model_aliases`).
+  - Repo config: `<repo>/.agent-scheduler/scheduler.yaml` (committed to Git: project `tiers`, `tasks`, defaults, failure hook).
+- **Unified Kernel**: Cron schedules, silent one-shot jobs (`once`), multi-step/parallel/review pipelines, and ad-hoc `agent-scheduler exec` calls share one executor and one SQLite WAL ledger (`~/.agent-scheduler/scheduler.db`) with raw root-cause error penetration.
+- **Direct-YAML Web Console**: `agent-scheduler ui` edits `scheduler.yaml` and `config.yaml` atomically with `mtime` conflict checks—no shadow config copies or proprietary rollback snapshots.
 
-## Install Globally & via `npx skills`
+## Install & Verify
 
 ```bash
-uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirectory=multi-agent-scheduler"
-npx --yes skills add deerdeerdeerdee/my-skills --skill multi-agent-scheduler --copy -y
+uv tool install --reinstall --no-cache ./multi-agent-scheduler
+agent-scheduler init --repo . --json
+agent-scheduler doctor --repo . --json
 ```
 
-## Verify Locally
-
-```bash
-uv run scripts/test_scheduler_ctl.py -v
-```
+See [SKILL.md](SKILL.md) and `references/` for full CLI usage, schemas, and onboarding steps.

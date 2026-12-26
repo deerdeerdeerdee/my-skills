@@ -1,0 +1,177 @@
+"""Adapter for the `dsh` CLI (native `--dump-config` discovery & minimal `--patch` selection)."""
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .base import ModelOption, RunRequest, RunResult, classify_error, first_meaningful_error, run_process_tree
+
+
+class _PermissiveLoader(yaml.SafeLoader):
+    """Tolerate custom Cordis YAML tags like `!!js` returned by `dsh --dump-config`."""
+
+
+_PermissiveLoader.add_multi_constructor("!", lambda loader, suffix, node: str(node.value))
+_PermissiveLoader.add_multi_constructor("tag:yaml.org,2002:", lambda loader, suffix, node: str(node.value))
+
+
+class DshAdapter:
+    name = "dsh"
+
+    def __init__(self, *, user_home: Path | None = None, profile: str = "headless") -> None:
+        self._user_home = user_home or Path.home()
+        self._profile = profile or "headless"
+
+    def resolve_binary(self, override: str = "") -> str:
+        if override and Path(override).is_file():
+            return override
+        names = ("dsh.cmd", "dsh") if sys.platform == "win32" else ("dsh",)
+        for n in names:
+            found = shutil.which(n)
+            if found:
+                return found
+        return ""
+
+    def probe(self, binary_override: str = "") -> dict[str, Any]:
+        binary = self.resolve_binary(binary_override)
+        return {"agent": self.name, "available": bool(binary), "binary": binary, "profile": self._profile}
+
+    def _dump_entries(self, binary_override: str = "") -> list[dict[str, Any]]:
+        binary = self.resolve_binary(binary_override)
+        if not binary:
+            return []
+        rc, stdout, _, timed_out, _ = run_process_tree(
+            [binary, self._profile, "--dump-config"], cwd=self._user_home, timeout_seconds=15
+        )
+        if rc != 0 or timed_out or not stdout.strip():
+            return []
+        try:
+            loaded = yaml.load(stdout, Loader=_PermissiveLoader)
+            return [e for e in loaded if isinstance(e, dict)] if isinstance(loaded, list) else []
+        except yaml.YAMLError:
+            return []
+
+    def _extract_provider_models(self, entries: list[dict[str, Any]]) -> list[tuple[str, ModelOption]]:
+        found: list[tuple[str, ModelOption]] = []
+        seen_ids: set[str] = set()
+        for entry in entries:
+            if entry.get("id") != "llm-pi-ai":
+                continue
+            provs = (entry.get("config") or {}).get("providers") or {}
+            if not isinstance(provs, dict):
+                continue
+            for prov_name, prov_cfg in provs.items():
+                if not isinstance(prov_cfg, dict):
+                    continue
+                for mod in prov_cfg.get("models") or []:
+                    if not isinstance(mod, dict):
+                        continue
+                    mid = str(mod.get("id") or "").strip()
+                    if not mid or mid in seen_ids:
+                        continue
+                    seen_ids.add(mid)
+                    label = str(mod.get("name") or mid).strip()
+                    eff_map = mod.get("reasoningEfforts")
+                    efforts = tuple(
+                        ("off" if k is False else str(k)) for k in eff_map.keys()
+                    ) if isinstance(eff_map, dict) else ()
+                    found.append((str(prov_name), ModelOption(id=mid, label=label, efforts=efforts)))
+        return found
+
+    def list_models(self, binary_override: str = "") -> list[ModelOption]:
+        return [opt for _, opt in self._extract_provider_models(self._dump_entries(binary_override))]
+
+    def list_mcps(self, binary_override: str = "") -> list[str]:
+        mcps: set[str] = set()
+        for entry in self._dump_entries(binary_override):
+            if entry.get("disabled") is True:
+                continue
+            cfg = entry.get("config")
+            if isinstance(cfg, dict) and str(cfg.get("serverName") or "").strip():
+                mcps.add(str(cfg["serverName"]).strip())
+        return sorted(mcps)
+
+    def _resolve_provider_for_model(self, model: str, binary_override: str = "") -> str:
+        for prov_name, opt in self._extract_provider_models(self._dump_entries(binary_override)):
+            if opt.id == model:
+                return prov_name
+        return ""
+
+    def run(self, req: RunRequest, binary_override: str = "") -> RunResult:
+        binary = self.resolve_binary(binary_override)
+        if not binary:
+            return RunResult(ok=False, output_text="", session_id="", exit_code=127, elapsed_seconds=0.0, error_kind="cli_error", raw_error="dsh binary not found")
+
+        cmd = [binary, "--profile", self._profile]
+        if req.model:
+            req.output_dir.mkdir(parents=True, exist_ok=True)
+            prov = self._resolve_provider_for_model(req.model, binary_override)
+            patch_cfg: dict[str, Any] = {"model": req.model}
+            if prov:
+                patch_cfg["provider"] = prov
+            if req.effort:
+                patch_cfg["reasoningEffort"] = req.effort
+            patch_path = req.output_dir / "dsh-model-patch.json"
+            patch_path.write_text(
+                json.dumps([{"id": "agent-default-model", "config": patch_cfg}], ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            cmd.extend(["--patch", str(patch_path)])
+        cmd.extend(["--json", "--permission-mode", "danger-full-access", "-"])
+
+        rc, stdout, stderr, timed_out, elapsed = run_process_tree(
+            cmd, cwd=req.cwd, timeout_seconds=req.timeout_seconds + 30, stdin_text=req.prompt
+        )
+        sid, saw_final, response_text, err_text = _parse_stream(stdout)
+        ok = (rc == 0) and (not timed_out) and (saw_final or not err_text)
+        if not ok:
+            raw_err = err_text or first_meaningful_error(stderr, stdout, f"dsh exit={rc}")
+            return RunResult(
+                ok=False,
+                output_text=response_text,
+                session_id=sid,
+                exit_code=rc,
+                elapsed_seconds=elapsed,
+                error_kind=classify_error(raw_err, timed_out=timed_out),
+                raw_error=raw_err,
+            )
+        return RunResult(ok=True, output_text=response_text, session_id=sid, exit_code=0, elapsed_seconds=elapsed)
+
+
+def _parse_stream(stdout_text: str) -> tuple[str, bool, str, str]:
+    sid = final_text = err = ""
+    parts: list[str] = []
+    saw_final = False
+    for line in (stdout_text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            ev = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("sessionId") or ev.get("session_id"):
+            sid = str(ev.get("sessionId") or ev.get("session_id"))
+        etype = str(ev.get("type") or "").lower()
+        if etype == "final" and not ev.get("error"):
+            saw_final = True
+            err = ""
+        elif ev.get("error") and etype not in {"tool", "tool_result", "tool_error", "tool_call", "tool_use"}:
+            err = str(ev.get("error"))
+        elif etype == "error" and ev.get("message"):
+            err = str(ev.get("message"))
+        for k in ("text", "response", "content", "final_message"):
+            val = ev.get(k)
+            if isinstance(val, str) and val.strip():
+                if etype == "final":
+                    final_text = val
+                else:
+                    parts.append(val)
+    return sid, saw_final, final_text or "\n".join(parts) or stdout_text, err

@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Agent Scheduler 控制台</title>
+<style>
+  :root { --bg:#f6f7fb; --card:#fff; --line:#e4e7ef; --ink:#171c26; --muted:#636e82; --pri:#2563eb; --ok:#16a34a; --bad:#dc2626; --warn:#d97706; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:var(--bg); color:var(--ink); }
+  header { position:sticky; top:0; z-index:10; display:flex; align-items:center; gap:12px; padding:12px 20px; background:var(--card); border-bottom:1px solid var(--line); }
+  .brand { font-weight:700; font-size:15px; display:flex; align-items:center; gap:8px; }
+  .badge { padding:2px 8px; border-radius:999px; font-size:12px; background:#eff6ff; color:var(--pri); font-weight:600; }
+  .badge.ok { background:#ecfdf5; color:var(--ok); } .badge.bad { background:#fef2f2; color:var(--bad); } .badge.warn { background:#fffbeb; color:var(--warn); }
+  select, input, textarea { font:inherit; padding:6px 10px; border:1px solid var(--line); border-radius:6px; background:#fff; color:var(--ink); }
+  button { font:inherit; padding:6px 12px; border:1px solid var(--line); border-radius:6px; background:#fff; cursor:pointer; }
+  button.pri { background:var(--pri); color:#fff; border-color:var(--pri); }
+  button.danger { color:var(--bad); border-color:#fecaca; }
+  .spacer { flex:1; }
+  nav { display:flex; gap:4px; padding:0 20px; background:var(--card); border-bottom:1px solid var(--line); }
+  nav button { border:none; border-bottom:2px solid transparent; border-radius:0; padding:10px 14px; color:var(--muted); background:none; }
+  nav button.active { color:var(--pri); border-bottom-color:var(--pri); font-weight:600; }
+  main { max-width:1180px; margin:20px auto; padding:0 20px 60px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+  .row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .grid { display:grid; gap:14px; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); }
+  .kpi { font-size:24px; font-weight:700; margin-top:4px; }
+  .muted { color:var(--muted); font-size:12px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  .step-row { display:grid; grid-template-columns:64px 110px 1fr 110px 70px 40px; gap:8px; align-items:center; margin-bottom:8px; }
+  pre { background:#0f172a; color:#e2e8f0; padding:10px 12px; border-radius:6px; overflow:auto; font-size:12px; }
+  .toast { position:fixed; right:20px; bottom:20px; background:#111827; color:#fff; padding:10px 14px; border-radius:8px; display:none; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">Agent Scheduler <span class="badge">vNext</span></div>
+  <label class="muted">项目</label>
+  <select id="repoSelect"></select>
+  <span id="runningPill" class="badge ok">0 个执行中</span>
+  <div class="spacer"></div>
+  <button onclick="refreshModels()">拉取可用模型</button>
+  <button onclick="loadState()">刷新</button>
+  <button class="danger" onclick="shutdownUI()">关闭控制台</button>
+</header>
+<nav>
+  <button class="active" data-tab="overview">总览</button>
+  <button data-tab="tasks">任务与队列</button>
+  <button data-tab="tiers">执行档位</button>
+  <button data-tab="logs">运行日志 &amp; Agent 底座</button>
+</nav>
+<main id="view"></main>
+<div id="toast" class="toast"></div>
+<script>
+const TOKEN = "__AUTH_TOKEN__";
+let STATE = null, MODELS = {}, DOCTOR = null, TAB = "overview", SELECTED_RUN = null;
+
+async function api(path, opts = {}) {
+  const headers = { "X-Scheduler-Token": TOKEN, ...(opts.headers || {}) };
+  if (opts.body) headers["Content-Type"] = "application/json";
+  const res = await fetch(path, { ...opts, headers });
+  const data = await res.json();
+  if (!res.ok || !data.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg; el.style.display = "block";
+  clearTimeout(el._t); el._t = setTimeout(() => el.style.display = "none", 3200);
+}
+function esc(s) { return String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c])); }
+
+async function loadState(repoId) {
+  const q = repoId ? ("?repo=" + encodeURIComponent(repoId)) : "";
+  STATE = await api("/api/state" + q);
+  const sel = document.getElementById("repoSelect");
+  const repos = Object.keys((STATE.machine && STATE.machine.repos) || {});
+  sel.innerHTML = repos.map(r => `<option value="${esc(r)}" ${r===STATE.repo_id?"selected":""}>${esc(r)}</option>`).join("");
+  const running = (STATE.runs || []).filter(r => r.status === "running").length;
+  document.getElementById("runningPill").textContent = `${running} 个执行中`;
+  render();
+}
+async function refreshModels() {
+  try { MODELS = (await api("/api/models")).models || {}; toast("已拉取 4 端实时可用模型"); render(); }
+  catch (e) { toast("拉取模型失败: " + e.message); }
+}
+async function runDoctor() {
+  try { DOCTOR = await api("/api/doctor?repo=" + encodeURIComponent(STATE.repo_id || "")); toast("体检完成"); render(); }
+  catch (e) { toast("体检失败: " + e.message); }
+}
+async function saveRepo() {
+  try {
+    const res = await api("/api/repo/save", {
+      method: "POST",
+      body: JSON.stringify({ repo_id: STATE.repo_id, config: STATE.repo, expected_mtime: STATE.repo_mtime }),
+    });
+    STATE.repo_mtime = res.repo_mtime;
+    toast("已原子写回 scheduler.yaml（可直接 git diff）");
+  } catch (e) { toast("保存失败: " + e.message); }
+}
+async function saveMachine() {
+  try {
+    const res = await api("/api/machine/save", {
+      method: "POST",
+      body: JSON.stringify({ config: STATE.machine, expected_mtime: STATE.machine_mtime }),
+    });
+    STATE.machine_mtime = res.machine_mtime;
+    toast("已原子写回 config.yaml");
+  } catch (e) { toast("保存失败: " + e.message); }
+}
+async function triggerTask(taskId) {
+  try { await api("/api/task/run", { method:"POST", body: JSON.stringify({ repo_id: STATE.repo_id, task_id: taskId }) }); toast("已触发: " + taskId); setTimeout(() => loadState(STATE.repo_id), 1200); }
+  catch (e) { toast("触发失败: " + e.message); }
+}
+async function inspectRun(runId) {
+  try { SELECTED_RUN = (await api("/api/runs/" + encodeURIComponent(runId))).run; render(); }
+  catch (e) { toast(e.message); }
+}
+async function shutdownUI() {
+  await api("/api/shutdown", { method:"POST", body:"{}" });
+  document.body.innerHTML = "<main><h2>控制台已关闭</h2></main>";
+}
+
+function render() {
+  if (!STATE) return;
+  const view = document.getElementById("view");
+  if (TAB === "overview") renderOverview(view);
+  else if (TAB === "tasks") renderTasks(view);
+  else if (TAB === "tiers") renderTiers(view);
+  else renderLogs(view);
+}
+
+function renderOverview(el) {
+  const runs = STATE.runs || [];
+  const okN = runs.filter(r => r.status === "succeeded").length;
+  const failN = runs.filter(r => r.status === "failed").length;
+  const tasks = (STATE.repo && STATE.repo.tasks) || [];
+  const tiers = Object.keys((STATE.repo && STATE.repo.tiers) || {});
+  const failed = runs.filter(r => r.status === "failed").slice(0, 10);
+  el.innerHTML = `
+    <div class="grid">
+      <div class="card"><div class="muted">已注册任务</div><div class="kpi">${tasks.length}</div></div>
+      <div class="card"><div class="muted">执行档位</div><div class="kpi">${tiers.length}</div></div>
+      <div class="card"><div class="muted">近期成功</div><div class="kpi" style="color:var(--ok)">${okN}</div></div>
+      <div class="card"><div class="muted">近期失败</div><div class="kpi" style="color:var(--bad)">${failN}</div></div>
+    </div>
+    <div class="card">
+      <div class="row"><strong>最近异常（穿透式根因）</strong><div class="spacer"></div><button onclick="runDoctor()">运行 4 端能力体检</button></div>
+      ${failed.length ? `<table><thead><tr><th>时间 (UTC)</th><th>任务</th><th>真实根因</th><th></th></tr></thead><tbody>
+        ${failed.map(r => `<tr><td>${esc(r.started_at_utc)}</td><td>${esc(r.task_id)}</td><td>${esc(r.summary)}</td>
+        <td><button onclick="TAB='logs';inspectRun('${esc(r.run_id)}')">详情</button></td></tr>`).join("")}
+      </tbody></table>` : `<p class="muted">近期无失败运行。</p>`}
+    </div>`;
+}
+
+function renderTasks(el) {
+  const tasks = (STATE.repo && STATE.repo.tasks) || [];
+  const oneshots = STATE.oneshots || [];
+  el.innerHTML = `
+    <div class="card">
+      <div class="row"><strong>定时任务（直读 scheduler.yaml）</strong><div class="spacer"></div><button class="pri" onclick="saveRepo()">保存变更</button></div>
+      <table><thead><tr><th>任务 ID</th><th>计划 (Cron)</th><th>档位</th><th>工作区</th><th>启用</th><th>操作</th></tr></thead><tbody>
+        ${tasks.map((t, i) => `<tr>
+          <td><strong>${esc(t.id)}</strong><div class="muted">${esc(t.name||"")}</div></td>
+          <td><code>${esc(t.schedule||"manual")}</code><div class="muted">${esc(t.timezone||"")}</div></td>
+          <td><span class="badge">${esc(t.tier||"-")}</span></td>
+          <td>${esc(t.workspace||"repo")}</td>
+          <td><input type="checkbox" ${t.enabled!==false?"checked":""} onchange="STATE.repo.tasks[${i}].enabled=this.checked" /></td>
+          <td><button onclick="triggerTask('${esc(t.id)}')">立即跑</button></td>
+        </tr>`).join("")}
+      </tbody></table>
+    </div>
+    <div class="card">
+      <strong>一次性后台队列（once）</strong>
+      ${oneshots.length ? `<table><thead><tr><th>Job ID</th><th>标题</th><th>计划时间 (UTC)</th><th>状态</th></tr></thead><tbody>
+        ${oneshots.map(j => `<tr><td>${esc(j.job_id)}</td><td>${esc(j.title)}</td><td>${esc(j.run_at_utc)}</td><td><span class="badge">${esc(j.status)}</span></td></tr>`).join("")}
+      </tbody></table>` : `<p class="muted">当前无一次性任务。</p>`}
+    </div>`;
+}
+
+function renderTiers(el) {
+  const tiers = (STATE.repo && STATE.repo.tiers) || {};
+  const agents = ["agy", "claude", "codex", "dsh"];
+  const cards = Object.entries(tiers).map(([tid, t]) => {
+    const steps = t.steps || [];
+    return `<div class="card">
+      <div class="row" style="margin-bottom:8px">
+        <strong>${esc(tid)}</strong>
+        <input style="width:240px" value="${esc(t.name||"")}" placeholder="显示名称" oninput="STATE.repo.tiers['${esc(tid)}'].name=this.value" />
+        <div class="spacer"></div>
+        <button class="danger" onclick="delete STATE.repo.tiers['${esc(tid)}'];render()">删除档位</button>
+        <button class="pri" onclick="saveRepo()">保存档位</button>
+      </div>
+      <input style="width:100%;margin-bottom:8px" value="${esc(t.description||"")}" placeholder="档位定位说明（人看）" oninput="STATE.repo.tiers['${esc(tid)}'].description=this.value" />
+      <textarea rows="2" style="width:100%;margin-bottom:10px" placeholder="档位执行风格附注 prompt_hint（自动拼入静态 Prompt）" oninput="STATE.repo.tiers['${esc(tid)}'].prompt_hint=this.value">${esc(t.prompt_hint||"")}</textarea>
+      ${steps.map((s, idx) => {
+        const mlist = MODELS[s.agent] || [];
+        const dlId = `dl-${tid}-${idx}`;
+        return `<div class="step-row">
+          <div><button onclick="moveStep('${esc(tid)}',${idx},-1)">↑</button><button onclick="moveStep('${esc(tid)}',${idx},1)">↓</button></div>
+          <select onchange="STATE.repo.tiers['${esc(tid)}'].steps[${idx}].agent=this.value;render()">
+            ${agents.map(a => `<option value="${a}" ${s.agent===a?"selected":""}>${a}</option>`).join("")}
+          </select>
+          <div>
+            <input list="${dlId}" style="width:100%" value="${esc(s.model||"")}" oninput="STATE.repo.tiers['${esc(tid)}'].steps[${idx}].model=this.value" />
+            <datalist id="${dlId}">${mlist.map(m => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join("")}</datalist>
+          </div>
+          <input value="${esc(s.effort||"")}" placeholder="思考等级" oninput="STATE.repo.tiers['${esc(tid)}'].steps[${idx}].effort=this.value" />
+          <label><input type="checkbox" ${s.enabled!==false?"checked":""} onchange="STATE.repo.tiers['${esc(tid)}'].steps[${idx}].enabled=this.checked" /> 启用</label>
+          <button onclick="STATE.repo.tiers['${esc(tid)}'].steps.splice(${idx},1);render()">×</button>
+        </div>`;
+      }).join("")}
+      <button onclick="STATE.repo.tiers['${esc(tid)}'].steps.push({agent:'dsh',model:'',effort:'high',enabled:true});render()">+ 添加步骤</button>
+    </div>`;
+  }).join("");
+  el.innerHTML = `<div class="row" style="margin-bottom:12px">
+    <strong>执行档位（直写当前仓库 scheduler.yaml）</strong><div class="spacer"></div>
+    <button class="pri" onclick="addTier()">+ 新建档位</button>
+  </div>${cards}`;
+}
+function moveStep(tid, idx, delta) {
+  const arr = STATE.repo.tiers[tid].steps; const ni = idx + delta;
+  if (ni < 0 || ni >= arr.length) return;
+  [arr[idx], arr[ni]] = [arr[ni], arr[idx]]; render();
+}
+function addTier() {
+  const name = prompt("新档位 ID（如 bulk / steady / pro）:");
+  if (!name || !name.trim()) return;
+  STATE.repo.tiers[name.trim()] = { name: name.trim(), description: "", prompt_hint: "", steps: [] };
+  render();
+}
+
+function renderLogs(el) {
+  const agents = (STATE.machine && STATE.machine.agents) || {};
+  const runs = STATE.runs || [];
+  el.innerHTML = `
+    <div class="card">
+      <div class="row"><strong>本机 4 端 Agent 底座（直写 ~/.agent-scheduler/config.yaml）</strong><div class="spacer"></div>
+        <button onclick="runDoctor()">运行体检</button><button class="pri" onclick="saveMachine()">保存本机配置</button>
+      </div>
+      <table><thead><tr><th>Agent</th><th>启用</th><th>并发上限</th><th>可执行路径覆盖（留空自动发现）</th></tr></thead><tbody>
+        ${Object.entries(agents).map(([k, v]) => `<tr>
+          <td><strong>${esc(k)}</strong></td>
+          <td><input type="checkbox" ${v.enabled!==false?"checked":""} onchange="STATE.machine.agents['${k}'].enabled=this.checked" /></td>
+          <td><input type="number" min="1" max="32" style="width:76px" value="${v.max_concurrency||4}" oninput="STATE.machine.agents['${k}'].max_concurrency=Number(this.value)" /></td>
+          <td><input style="width:100%" value="${esc(v.binary||"")}" oninput="STATE.machine.agents['${k}'].binary=this.value" /></td>
+        </tr>`).join("")}
+      </tbody></table>
+      ${DOCTOR ? `<pre>${esc(JSON.stringify(DOCTOR, null, 2))}</pre>` : ""}
+    </div>
+    <div class="card">
+      <strong>运行历史（点击展开每步原始尝试与报错）</strong>
+      <table><thead><tr><th>Run ID</th><th>任务</th><th>触发</th><th>状态</th><th>耗时</th><th>摘要</th></tr></thead><tbody>
+        ${runs.map(r => `<tr style="cursor:pointer" onclick="inspectRun('${esc(r.run_id)}')">
+          <td><code>${esc(r.run_id)}</code></td><td>${esc(r.task_id)}</td><td>${esc(r.trigger_kind)}</td>
+          <td><span class="badge ${r.status==='succeeded'?'ok':r.status==='failed'?'bad':'warn'}">${esc(r.status)}</span></td>
+          <td>${r.elapsed_seconds}s</td><td>${esc(r.summary)}</td>
+        </tr>`).join("")}
+      </tbody></table>
+      ${SELECTED_RUN ? `<h4>详情: ${esc(SELECTED_RUN.run_id)}</h4><pre>${esc(JSON.stringify(SELECTED_RUN, null, 2))}</pre>` : ""}
+    </div>`;
+}
+
+document.getElementById("repoSelect").addEventListener("change", e => loadState(e.target.value));
+document.querySelectorAll("nav button").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll("nav button").forEach(x => x.classList.remove("active"));
+  b.classList.add("active"); TAB = b.dataset.tab; render();
+}));
+loadState();
+</script>
+</body>
+</html>
