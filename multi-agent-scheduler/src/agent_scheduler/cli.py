@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -15,6 +13,7 @@ from .cron import parse_schedule_time, run_tick
 from .doctor import run_doctor
 from .executor import exec_tier
 from .pipeline import run_task
+from .process import spawn_detached_cli
 from .schema import (
     SUPPORTED_AGENTS,
     default_machine_config,
@@ -114,22 +113,6 @@ def _read_prompt_arg(args: argparse.Namespace) -> str:
     raise ValueError("Provide --prompt-file, --prompt, or pipe prompt via stdin.")
 
 
-def _spawn_detached_self(argv: list[str]) -> int:
-    kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-    }
-    if sys.platform == "win32":
-        kwargs["creationflags"] = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
-    else:
-        kwargs["start_new_session"] = True
-    proc = subprocess.Popen([sys.executable, "-m", "agent_scheduler.cli", *argv], **kwargs)
-    return proc.pid
-
-
 def _cmd_exec(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo).expanduser().resolve()
     prompt_text = _read_prompt_arg(args)
@@ -170,7 +153,7 @@ def _cmd_exec(args: argparse.Namespace) -> int:
             payload={"tier": args.tier, "prompt": prompt_text, "workspace": args.workspace},
         )
         tick_args = ["tick"] + (["--home", str(args.home)] if args.home else [])
-        pid = _spawn_detached_self(tick_args)
+        pid = spawn_detached_cli(tick_args)
         return _emit(
             {
                 "ok": True,
@@ -213,7 +196,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         repo_root=repo_root,
         task_id=args.task,
         home_dir=args.home,
-        trigger_kind="manual",
+        trigger_kind=args.trigger or "manual",
+        slot_key=args.slot or "",
         tier_override=args.tier or "",
     )
     return _emit(res, args.json)
@@ -282,16 +266,21 @@ def _cmd_once(args: argparse.Namespace) -> int:
             elif args.prompt:
                 payload["prompt"] = str(args.prompt)
         jid = args.id or f"once-{uuid.uuid4().hex[:8]}"
-        created = store.add_oneshot(job_id=jid, repo_id=repo_id, title=args.title or jid, run_at_utc=run_at_utc, payload=payload)
+        expires_utc = parse_schedule_time(delay=args.expires_in, timezone_name=tz_name) if args.expires_in else ""
+        on_int = "retry" if args.retry_on_interrupt else "abort"
+        created = store.add_oneshot(
+            job_id=jid, repo_id=repo_id, title=args.title or jid,
+            run_at_utc=run_at_utc, payload=payload, expires_at_utc=expires_utc, on_interrupt=on_int,
+        )
         if args.now:
-            tick_args = ["tick"] + (["--home", str(args.home)] if args.home else [])
-            created["worker_pid"] = _spawn_detached_self(tick_args)
+            tick_args = ["tick", "--sync"] + (["--home", str(args.home)] if args.home else [])
+            created["worker_pid"] = spawn_detached_cli(tick_args)
         return _emit({"ok": True, **created}, args.json)
     return _emit({"ok": False, "error": "Unknown once action"}, args.json)
 
 
 def _cmd_tick(args: argparse.Namespace) -> int:
-    res = run_tick(home_dir=args.home, window_minutes=args.window)
+    res = run_tick(home_dir=args.home, window_minutes=args.window, async_dispatch=not args.sync)
     return _emit(res, args.json)
 
 
@@ -320,95 +309,70 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="Emit structured JSON to stdout")
     sub = p.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Initialize .agent-scheduler/scheduler.yaml in a repo and register it")
-    p_init.add_argument("--repo", default=".")
-    p_init.add_argument("--id", default="")
-    p_init.add_argument("--name", default="")
-    p_init.add_argument("--timezone", default="UTC")
-    p_init.add_argument("--json", action="store_true")
-    p_init.set_defaults(func=_cmd_init)
+    def _add(parent: Any, name: str, help_txt: str, fn: Any) -> argparse.ArgumentParser:
+        sp = parent.add_parser(name, help=help_txt)
+        sp.add_argument("--json", action="store_true")
+        sp.set_defaults(func=fn)
+        return sp
 
-    p_doc = sub.add_parser("doctor", help="Audit 4-agent CLIs, live models, MCPs, and skill parity")
+    p_init = _add(sub, "init", "Initialize .agent-scheduler/scheduler.yaml in a repo and register it", _cmd_init)
+    for flag, default in (("--repo", "."), ("--id", ""), ("--name", ""), ("--timezone", "UTC")):
+        p_init.add_argument(flag, default=default)
+
+    p_doc = _add(sub, "doctor", "Audit 4-agent CLIs, live models, MCPs, and skill parity", _cmd_doctor)
     p_doc.add_argument("--repo", default=None)
     p_doc.add_argument("--sync-skills", action="store_true")
-    p_doc.add_argument("--json", action="store_true")
-    p_doc.set_defaults(func=_cmd_doctor)
 
-    p_mod = sub.add_parser("models", help="List real-time available models across 4 agent CLIs")
+    p_mod = _add(sub, "models", "List real-time available models across 4 agent CLIs", _cmd_models)
     p_mod.add_argument("--agent", choices=SUPPORTED_AGENTS, default=None)
-    p_mod.add_argument("--json", action="store_true")
-    p_mod.set_defaults(func=_cmd_models)
 
-    p_exec = sub.add_parser("exec", help="Execute a prompt via a repo tier (sync or --async)")
+    p_exec = _add(sub, "exec", "Execute a prompt via a repo tier (sync or --async)", _cmd_exec)
     p_exec.add_argument("--repo", default=".")
     p_exec.add_argument("--tier", required=True)
-    p_exec.add_argument("--prompt-file", default=None)
-    p_exec.add_argument("--prompt", default=None)
-    p_exec.add_argument("--input", default=None)
-    p_exec.add_argument("--out", default=None)
+    for flag in ("--prompt-file", "--prompt", "--input", "--out"):
+        p_exec.add_argument(flag, default=None)
     p_exec.add_argument("--task-id", default="adhoc-exec")
     p_exec.add_argument("--workspace", choices=("repo", "isolated", "worktree"), default=None)
-    p_exec.add_argument("--forbid-agent", action="append", default=[])
-    p_exec.add_argument("--skill", action="append", default=[])
-    p_exec.add_argument("--lock", action="append", default=[])
-    p_exec.add_argument("--require-key", action="append", default=[])
+    for flag in ("--forbid-agent", "--skill", "--lock", "--require-key"):
+        p_exec.add_argument(flag, action="append", default=[])
     p_exec.add_argument("--timeout", type=int, default=None)
     p_exec.add_argument("--async", dest="async_mode", action="store_true")
     p_exec.add_argument("--dry-run", action="store_true")
-    p_exec.add_argument("--json", action="store_true")
-    p_exec.set_defaults(func=_cmd_exec)
 
-    p_run = sub.add_parser("run", help="Run a declared task from scheduler.yaml")
+    p_run = _add(sub, "run", "Run a declared task from scheduler.yaml", _cmd_run)
     p_run.add_argument("--repo", default=".")
     p_run.add_argument("--task", required=True)
-    p_run.add_argument("--tier", default="")
+    for flag, default in (("--tier", ""), ("--slot", ""), ("--trigger", "manual")):
+        p_run.add_argument(flag, default=default)
     p_run.add_argument("--dry-run", action="store_true")
-    p_run.add_argument("--json", action="store_true")
-    p_run.set_defaults(func=_cmd_run)
 
-    p_ins = sub.add_parser("inspect", help="Inspect run status, artifacts, and raw attempt errors")
+    p_ins = _add(sub, "inspect", "Inspect run status, artifacts, and raw attempt errors", _cmd_inspect)
     p_ins.add_argument("run_id")
     p_ins.add_argument("--full", action="store_true")
-    p_ins.add_argument("--json", action="store_true")
-    p_ins.set_defaults(func=_cmd_inspect)
 
     p_once = sub.add_parser("once", help="Manage silent one-shot jobs")
     once_sub = p_once.add_subparsers(dest="once_action", required=True)
-    oa = once_sub.add_parser("add")
-    oa.add_argument("--repo", default=".")
-    oa.add_argument("--id", default="")
-    oa.add_argument("--title", default="")
-    oa.add_argument("--at", default="")
+    oa = _add(once_sub, "add", "Add a one-shot job", _cmd_once)
+    for flag, default in (("--repo", "."), ("--id", ""), ("--title", ""), ("--at", ""), ("--cmd", ""), ("--task", ""), ("--tier", ""), ("--prompt-file", ""), ("--prompt", "")):
+        oa.add_argument(flag, default=default)
     oa.add_argument("--in", dest="delay", default="")
-    oa.add_argument("--now", action="store_true")
-    oa.add_argument("--cmd", default="")
-    oa.add_argument("--task", default="")
-    oa.add_argument("--tier", default="")
-    oa.add_argument("--prompt-file", default="")
-    oa.add_argument("--prompt", default="")
+    oa.add_argument("--expires-in", dest="expires_in", default="")
     oa.add_argument("--workspace", choices=("repo", "isolated", "worktree"), default=None)
-    oa.add_argument("--json", action="store_true")
-    oa.set_defaults(func=_cmd_once)
+    oa.add_argument("--now", action="store_true")
+    oa.add_argument("--retry-on-interrupt", action="store_true")
 
-    ol = once_sub.add_parser("list")
+    ol = _add(once_sub, "list", "List one-shot jobs", _cmd_once)
     ol.add_argument("--repo-id", default="")
     ol.add_argument("--all", action="store_true")
-    ol.add_argument("--json", action="store_true")
-    ol.set_defaults(func=_cmd_once)
 
-    oc = once_sub.add_parser("cancel")
+    oc = _add(once_sub, "cancel", "Cancel a pending one-shot job", _cmd_once)
     oc.add_argument("--id", required=True)
-    oc.add_argument("--json", action="store_true")
-    oc.set_defaults(func=_cmd_once)
 
-    p_tick = sub.add_parser("tick", help="Run one cron + oneshot tick across registered repos")
+    p_tick = _add(sub, "tick", "Run one cron + oneshot tick across registered repos", _cmd_tick)
     p_tick.add_argument("--window", type=int, default=5)
-    p_tick.add_argument("--json", action="store_true")
-    p_tick.set_defaults(func=_cmd_tick)
+    p_tick.add_argument("--sync", action="store_true", help="Run due tasks inline instead of detached workers")
 
-    p_gc = sub.add_parser("gc", help="Prune expired run directories and SQLite history")
-    p_gc.add_argument("--json", action="store_true")
-    p_gc.set_defaults(func=_cmd_gc)
+    _add(sub, "gc", "Prune expired run directories and SQLite history", _cmd_gc)
 
     p_ui = sub.add_parser("ui", help="Launch local YAML-backed Web console")
     p_ui.add_argument("--host", default=None)

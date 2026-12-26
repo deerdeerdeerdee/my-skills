@@ -1,15 +1,23 @@
-"""Common protocol, data structures, and safe process-tree runner for agent adapters."""
+"""Common protocol, data structures, and noise-filtered error extraction for agent adapters."""
 from __future__ import annotations
 
-import os
 import re
-import signal
-import subprocess
-import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
+
+from ..process import run_process_tree, terminate_process_tree
+
+__all__ = [
+    "AgentAdapter",
+    "ModelOption",
+    "RunRequest",
+    "RunResult",
+    "classify_error",
+    "first_meaningful_error",
+    "run_process_tree",
+    "terminate_process_tree",
+]
 
 
 @dataclass(frozen=True)
@@ -67,6 +75,11 @@ _MODEL_INVALID_RE = re.compile(
     r"(invalid\s+model|model\s+not\s+found|unknown\s+model|not\s+supported|unsupported_reasoning_effort)",
     re.IGNORECASE,
 )
+_NOISE_LINE_RE = re.compile(
+    r"(is available \(you have|update with:|release notes:|is deprecated\.|^\s*at\s+\S+\s+\(|warning:\s+1 entry did not activate)",
+    re.IGNORECASE,
+)
+_ERROR_SIGNAL_RE = re.compile(r"(error|exception|failed|fatal|refused|timed\s*out|unknown option|401|403|429|50[0234])", re.IGNORECASE)
 
 
 def classify_error(text: str, *, timed_out: bool = False) -> str:
@@ -79,76 +92,13 @@ def classify_error(text: str, *, timed_out: bool = False) -> str:
     return "cli_error"
 
 
-def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    if sys.platform == "win32":
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except Exception:
-            pass
-    else:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except Exception:
-            pass
-    if proc.poll() is None:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-
-
-def run_process_tree(
-    cmd: list[str],
-    *,
-    cwd: Path,
-    timeout_seconds: int,
-    stdin_text: str | None = None,
-) -> tuple[int, str, str, bool, float]:
-    """Execute a CLI command without console flash and kill the entire process tree on timeout."""
-    t0 = time.monotonic()
-    kwargs: dict[str, Any] = {
-        "cwd": str(cwd),
-        "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-    }
-    if sys.platform == "win32":
-        kwargs["creationflags"] = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
-    else:
-        kwargs["start_new_session"] = True
-
-    proc = subprocess.Popen(cmd, **kwargs)
-    try:
-        stdout, stderr = proc.communicate(input=stdin_text, timeout=max(5, int(timeout_seconds)))
-        return proc.returncode, stdout or "", stderr or "", False, time.monotonic() - t0
-    except subprocess.TimeoutExpired:
-        terminate_process_tree(proc)
-        try:
-            stdout, stderr = proc.communicate(timeout=5)
-        except Exception:
-            stdout, stderr = "", ""
-        return -1, stdout or "", stderr or f"timed out after {timeout_seconds}s", True, time.monotonic() - t0
-
-
 def first_meaningful_error(stderr: str, stdout: str, fallback: str) -> str:
+    """Extract the highest-signal error line while skipping update banners and deprecation noise."""
     for blob in (stderr, stdout):
-        for line in (blob or "").splitlines():
-            s = line.strip()
-            if s:
-                return s[:500]
+        cleaned = [ln.strip() for ln in (blob or "").splitlines() if ln.strip() and not _NOISE_LINE_RE.search(ln)]
+        for ln in reversed(cleaned):
+            if _ERROR_SIGNAL_RE.search(ln):
+                return ln[:500]
+        if cleaned:
+            return cleaned[-1][:500]
     return fallback[:500]

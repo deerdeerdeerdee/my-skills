@@ -17,6 +17,14 @@ Five WAL tables:
 4. `oneshot_jobs`: Delayed or immediate background jobs (`pending | running | succeeded | failed | cancelled`).
 5. `resource_locks`: Named mutual-exclusion locks (`res:<name>`) and per-agent concurrency slots (`agent:<name>:<slot>`).
 
+## Crash Safety, Reboot Recovery & Quota Boundaries (v3.1)
+
+- **Reboot & PID-Reuse Immunity**: Every `runs`, `oneshot_jobs`, and `resource_locks` row records `(host_boot_id, owner_pid)`. `reconcile_dead_owners()` runs automatically before lock acquisition, inspection, and `tick`, immediately releasing dead locks and marking crashed `running` rows as `aborted`.
+- **Power-Loss Durability**: SQLite uses `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL`, and YAML saves call `flush() + os.fsync()` before `os.replace()`.
+- **Explicit Interruption Policy (`on_interrupt`)**: Defaults to `abort` (never guesses whether external side effects already happened). Only idempotent tasks explicitly configured with `on_interrupt: retry` (or `once add --retry-on-interrupt`) auto-requeue once after reboot if unexpired (`expires_at_utc`).
+- **Atomic Anti-Duplicate Slots & Async Tick**: `(repo_id, task_id, slot_key)` is enforced by a SQLite partial unique index; CLI `tick` dispatches due cron tasks in detached workers to prevent head-of-line blocking.
+- **Strict Execution Atomicity & Quota Isolation**: A step succeeds only on clean process exit + valid output contract (never faking success on timeout). When every candidate in a tier fails with `auth_or_quota`, the run records `deferred_quota` without downgrading tiers or spamming false code-error alerts.
+
 ## Engineering Guardrails
 
 Enforced automatically by `tests/test_architecture_guards.py`:

@@ -86,7 +86,11 @@ class AgyAdapter:
 
         stdin_payload = json.dumps({"event": "user", "message": {"content": req.prompt}}, ensure_ascii=False) + "\n"
         rc, stdout, stderr, timed_out, elapsed = run_process_tree(
-            cmd, cwd=req.cwd, timeout_seconds=req.timeout_seconds + 30, stdin_text=stdin_payload
+            cmd,
+            cwd=req.cwd,
+            timeout_seconds=req.timeout_seconds,
+            stdin_text=stdin_payload,
+            log_path=req.output_dir / "attempt.log",
         )
         conv_id, status, response_text, err_text = _parse_stream(stdout)
         ok = (rc == 0) and (not timed_out) and status in {"SUCCESS", ""}

@@ -1,4 +1,4 @@
-"""Single SQLite WAL ledger for runs, steps, raw attempts, oneshots, and locks."""
+"""Single SQLite WAL ledger with power-loss durability, atomic slot dedup, and boot-ID dead-owner reaping."""
 from __future__ import annotations
 
 import datetime as dt
@@ -8,8 +8,9 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
+from .process import host_boot_id, is_pid_alive
 from .schema import resolve_home_dir
 
 
@@ -30,80 +31,57 @@ def db_path(home_dir: str | Path | None = None) -> Path:
 
 _DDL = """
 PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
 PRAGMA foreign_keys=ON;
 PRAGMA busy_timeout=10000;
-
 CREATE TABLE IF NOT EXISTS runs (
-    run_id TEXT PRIMARY KEY,
-    repo_id TEXT NOT NULL,
-    task_id TEXT NOT NULL,
-    trigger_kind TEXT NOT NULL,
-    slot_key TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL,
-    run_dir TEXT NOT NULL DEFAULT '',
-    output_path TEXT NOT NULL DEFAULT '',
-    artifacts_dir TEXT NOT NULL DEFAULT '',
-    summary TEXT NOT NULL DEFAULT '',
-    started_at_utc TEXT NOT NULL,
-    finished_at_utc TEXT NOT NULL DEFAULT '',
-    elapsed_seconds REAL NOT NULL DEFAULT 0.0
+    run_id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, task_id TEXT NOT NULL, trigger_kind TEXT NOT NULL,
+    slot_key TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, run_dir TEXT NOT NULL DEFAULT '',
+    output_path TEXT NOT NULL DEFAULT '', artifacts_dir TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '',
+    owner_pid INTEGER NOT NULL DEFAULT 0, host_boot_id TEXT NOT NULL DEFAULT '', on_interrupt TEXT NOT NULL DEFAULT 'abort',
+    started_at_utc TEXT NOT NULL, finished_at_utc TEXT NOT NULL DEFAULT '', elapsed_seconds REAL NOT NULL DEFAULT 0.0
 );
 CREATE INDEX IF NOT EXISTS idx_runs_repo_started ON runs(repo_id, started_at_utc DESC);
-CREATE INDEX IF NOT EXISTS idx_runs_slot ON runs(repo_id, task_id, slot_key);
-
+CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_slot_unique ON runs(repo_id, task_id, slot_key) WHERE slot_key != '';
 CREATE TABLE IF NOT EXISTS step_runs (
-    step_run_id TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
-    step_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    tier_used TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL,
-    retry_index INTEGER NOT NULL DEFAULT 0,
-    output_path TEXT NOT NULL DEFAULT '',
-    error_summary TEXT NOT NULL DEFAULT '',
-    started_at_utc TEXT NOT NULL,
-    finished_at_utc TEXT NOT NULL DEFAULT '',
-    elapsed_seconds REAL NOT NULL DEFAULT 0.0
+    step_run_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    step_id TEXT NOT NULL, kind TEXT NOT NULL, tier_used TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+    retry_index INTEGER NOT NULL DEFAULT 0, output_path TEXT NOT NULL DEFAULT '', error_summary TEXT NOT NULL DEFAULT '',
+    started_at_utc TEXT NOT NULL, finished_at_utc TEXT NOT NULL DEFAULT '', elapsed_seconds REAL NOT NULL DEFAULT 0.0
 );
 CREATE INDEX IF NOT EXISTS idx_step_runs_run ON step_runs(run_id, started_at_utc ASC);
-
 CREATE TABLE IF NOT EXISTS attempts (
-    attempt_id TEXT PRIMARY KEY,
-    step_run_id TEXT NOT NULL REFERENCES step_runs(step_run_id) ON DELETE CASCADE,
-    seq INTEGER NOT NULL,
-    agent TEXT NOT NULL,
-    model TEXT NOT NULL,
-    effort TEXT NOT NULL DEFAULT '',
-    exit_code INTEGER NOT NULL DEFAULT 0,
-    error_kind TEXT NOT NULL DEFAULT '',
-    raw_error TEXT NOT NULL DEFAULT '',
-    session_id TEXT NOT NULL DEFAULT '',
-    elapsed_seconds REAL NOT NULL DEFAULT 0.0,
-    started_at_utc TEXT NOT NULL
+    attempt_id TEXT PRIMARY KEY, step_run_id TEXT NOT NULL REFERENCES step_runs(step_run_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL, agent TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL DEFAULT '',
+    exit_code INTEGER NOT NULL DEFAULT 0, error_kind TEXT NOT NULL DEFAULT '', raw_error TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '', elapsed_seconds REAL NOT NULL DEFAULT 0.0, started_at_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_attempts_step ON attempts(step_run_id, seq ASC);
-
 CREATE TABLE IF NOT EXISTS oneshot_jobs (
-    job_id TEXT PRIMARY KEY,
-    repo_id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    run_at_utc TEXT NOT NULL,
-    payload_json TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',
-    run_id TEXT NOT NULL DEFAULT '',
-    created_at_utc TEXT NOT NULL,
-    updated_at_utc TEXT NOT NULL
+    job_id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, title TEXT NOT NULL, run_at_utc TEXT NOT NULL,
+    expires_at_utc TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+    run_id TEXT NOT NULL DEFAULT '', owner_pid INTEGER NOT NULL DEFAULT 0, host_boot_id TEXT NOT NULL DEFAULT '',
+    on_interrupt TEXT NOT NULL DEFAULT 'abort', retry_count INTEGER NOT NULL DEFAULT 0,
+    created_at_utc TEXT NOT NULL, updated_at_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_oneshot_due ON oneshot_jobs(status, run_at_utc ASC);
-
 CREATE TABLE IF NOT EXISTS resource_locks (
-    lock_name TEXT PRIMARY KEY,
-    owner_run_id TEXT NOT NULL,
-    owner_pid INTEGER NOT NULL,
-    acquired_at_utc TEXT NOT NULL,
-    expires_at_utc TEXT NOT NULL
+    lock_name TEXT PRIMARY KEY, owner_run_id TEXT NOT NULL, owner_pid INTEGER NOT NULL,
+    host_boot_id TEXT NOT NULL DEFAULT '', acquired_at_utc TEXT NOT NULL, expires_at_utc TEXT NOT NULL
 );
 """
+
+_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    ("runs", "owner_pid", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "host_boot_id", "TEXT NOT NULL DEFAULT ''"),
+    ("runs", "on_interrupt", "TEXT NOT NULL DEFAULT 'abort'"),
+    ("oneshot_jobs", "expires_at_utc", "TEXT NOT NULL DEFAULT ''"),
+    ("oneshot_jobs", "owner_pid", "INTEGER NOT NULL DEFAULT 0"),
+    ("oneshot_jobs", "host_boot_id", "TEXT NOT NULL DEFAULT ''"),
+    ("oneshot_jobs", "on_interrupt", "TEXT NOT NULL DEFAULT 'abort'"),
+    ("oneshot_jobs", "retry_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("resource_locks", "host_boot_id", "TEXT NOT NULL DEFAULT ''"),
+)
 
 
 class SchedulerStore:
@@ -113,12 +91,17 @@ class SchedulerStore:
         self.home_dir.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(_DDL)
+            for table, col, ddl_type in _MIGRATIONS:
+                cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl_type}")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.path), timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA synchronous=FULL;")
         try:
             yield conn
             conn.commit()
@@ -128,127 +111,111 @@ class SchedulerStore:
         finally:
             conn.close()
 
-    def create_run(
+    def reconcile_dead_owners(
         self,
         *,
-        repo_id: str,
-        task_id: str,
-        trigger_kind: str,
-        slot_key: str = "",
-        run_dir: str = "",
-        output_path: str = "",
-        artifacts_dir: str = "",
-        status: str = "running",
-        run_id: str | None = None,
         now_utc: dt.datetime | None = None,
+        boot_id: str | None = None,
+        pid_alive_fn: Callable[[int], bool] | None = None,
+    ) -> dict[str, int]:
+        """Reap locks & running records whose owning process died or predates current OS boot."""
+        now_iso = to_utc_iso(now_utc)
+        cur_boot = boot_id or host_boot_id()
+        alive = pid_alive_fn or is_pid_alive
+        counts = {"locks_reaped": 0, "runs_aborted": 0, "oneshots_aborted": 0, "oneshots_requeued": 0, "oneshots_expired": 0}
+
+        def _is_dead(rec_boot: str, rec_pid: int) -> tuple[bool, str]:
+            if rec_boot and rec_boot != cur_boot:
+                return True, f"aborted: host rebooted ({rec_boot} -> {cur_boot})"
+            if rec_pid > 0 and not alive(rec_pid):
+                return True, f"aborted: owner process {rec_pid} exited unexpectedly"
+            return False, ""
+
+        with self._connect() as conn:
+            for row in conn.execute("SELECT lock_name, owner_pid, host_boot_id, expires_at_utc FROM resource_locks").fetchall():
+                dead, _ = _is_dead(str(row["host_boot_id"] or ""), int(row["owner_pid"] or 0))
+                if str(row["expires_at_utc"] or "") <= now_iso or dead:
+                    conn.execute("DELETE FROM resource_locks WHERE lock_name=?", (row["lock_name"],))
+                    counts["locks_reaped"] += 1
+
+            for row in conn.execute("SELECT run_id, owner_pid, host_boot_id FROM runs WHERE status='running'").fetchall():
+                dead, reason = _is_dead(str(row["host_boot_id"] or ""), int(row["owner_pid"] or 0))
+                if dead:
+                    conn.execute("UPDATE runs SET status='aborted', summary=?, finished_at_utc=? WHERE run_id=?", (reason, now_iso, row["run_id"]))
+                    conn.execute("UPDATE step_runs SET status='aborted', error_summary=?, finished_at_utc=? WHERE run_id=? AND status='running'", (reason, now_iso, row["run_id"]))
+                    counts["runs_aborted"] += 1
+
+            counts["oneshots_expired"] = conn.execute(
+                "UPDATE oneshot_jobs SET status='expired', updated_at_utc=? WHERE status='pending' AND expires_at_utc != '' AND expires_at_utc <= ?",
+                (now_iso, now_iso),
+            ).rowcount
+
+            for row in conn.execute("SELECT job_id, owner_pid, host_boot_id, on_interrupt, retry_count, expires_at_utc FROM oneshot_jobs WHERE status='running'").fetchall():
+                dead, _ = _is_dead(str(row["host_boot_id"] or ""), int(row["owner_pid"] or 0))
+                if not dead:
+                    continue
+                exp = str(row["expires_at_utc"] or "")
+                if str(row["on_interrupt"] or "abort") == "retry" and int(row["retry_count"] or 0) < 1 and (not exp or exp > now_iso):
+                    conn.execute("UPDATE oneshot_jobs SET status='pending', retry_count=retry_count+1, owner_pid=0, host_boot_id='', updated_at_utc=? WHERE job_id=?", (now_iso, row["job_id"]))
+                    counts["oneshots_requeued"] += 1
+                else:
+                    conn.execute("UPDATE oneshot_jobs SET status='aborted', updated_at_utc=? WHERE job_id=?", (now_iso, row["job_id"]))
+                    counts["oneshots_aborted"] += 1
+        return counts
+
+    def create_run(
+        self, *, repo_id: str, task_id: str, trigger_kind: str, slot_key: str = "",
+        run_dir: str = "", output_path: str = "", artifacts_dir: str = "", status: str = "running",
+        on_interrupt: str = "abort", run_id: str | None = None, owner_pid: int | None = None,
+        boot_id: str | None = None, now_utc: dt.datetime | None = None,
     ) -> str:
         rid = run_id or f"run-{to_utc_iso(now_utc).replace('-', '').replace(':', '')}-{uuid.uuid4().hex[:6]}"
+        pid = os.getpid() if owner_pid is None else int(owner_pid)
+        bid = host_boot_id() if boot_id is None else boot_id
         with self._connect() as conn:
             conn.execute(
-                """INSERT INTO runs
-                   (run_id, repo_id, task_id, trigger_kind, slot_key, status,
-                    run_dir, output_path, artifacts_dir, summary, started_at_utc)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)""",
-                (rid, repo_id, task_id, trigger_kind, slot_key, status, run_dir, output_path, artifacts_dir, to_utc_iso(now_utc)),
+                "INSERT INTO runs (run_id, repo_id, task_id, trigger_kind, slot_key, status, run_dir, output_path, artifacts_dir, summary, owner_pid, host_boot_id, on_interrupt, started_at_utc) VALUES (?,?,?,?,?,?,?,?,?,'',?,?,?,?)",
+                (rid, repo_id, task_id, trigger_kind, slot_key, status, run_dir, output_path, artifacts_dir, pid, bid, on_interrupt, to_utc_iso(now_utc)),
             )
         return rid
 
-    def finish_run(
-        self,
-        run_id: str,
-        *,
-        status: str,
-        summary: str = "",
-        elapsed_seconds: float = 0.0,
-        output_path: str | None = None,
-        now_utc: dt.datetime | None = None,
-    ) -> None:
+    def finish_run(self, run_id: str, *, status: str, summary: str = "", elapsed_seconds: float = 0.0, output_path: str | None = None, now_utc: dt.datetime | None = None) -> None:
         with self._connect() as conn:
             if output_path is not None:
-                conn.execute(
-                    "UPDATE runs SET status=?, summary=?, elapsed_seconds=?, output_path=?, finished_at_utc=? WHERE run_id=?",
-                    (status, summary[:1200], round(elapsed_seconds, 3), output_path, to_utc_iso(now_utc), run_id),
-                )
+                conn.execute("UPDATE runs SET status=?, summary=?, elapsed_seconds=?, output_path=?, finished_at_utc=? WHERE run_id=?", (status, summary[:1200], round(elapsed_seconds, 3), output_path, to_utc_iso(now_utc), run_id))
             else:
-                conn.execute(
-                    "UPDATE runs SET status=?, summary=?, elapsed_seconds=?, finished_at_utc=? WHERE run_id=?",
-                    (status, summary[:1200], round(elapsed_seconds, 3), to_utc_iso(now_utc), run_id),
-                )
+                conn.execute("UPDATE runs SET status=?, summary=?, elapsed_seconds=?, finished_at_utc=? WHERE run_id=?", (status, summary[:1200], round(elapsed_seconds, 3), to_utc_iso(now_utc), run_id))
 
     def has_slot_run(self, repo_id: str, task_id: str, slot_key: str) -> bool:
         if not slot_key:
             return False
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM runs WHERE repo_id=? AND task_id=? AND slot_key=? LIMIT 1",
-                (repo_id, task_id, slot_key),
-            ).fetchone()
-            return row is not None
+            return conn.execute("SELECT 1 FROM runs WHERE repo_id=? AND task_id=? AND slot_key=? LIMIT 1", (repo_id, task_id, slot_key)).fetchone() is not None
 
-    def create_step_run(
-        self,
-        *,
-        run_id: str,
-        step_id: str,
-        kind: str,
-        tier_used: str = "",
-        retry_index: int = 0,
-        now_utc: dt.datetime | None = None,
-    ) -> str:
+    def create_step_run(self, *, run_id: str, step_id: str, kind: str, tier_used: str = "", retry_index: int = 0, now_utc: dt.datetime | None = None) -> str:
         srid = f"step-{uuid.uuid4().hex[:10]}"
         with self._connect() as conn:
             conn.execute(
-                """INSERT INTO step_runs
-                   (step_run_id, run_id, step_id, kind, tier_used, status, retry_index, started_at_utc)
-                   VALUES (?, ?, ?, ?, ?, 'running', ?, ?)""",
+                "INSERT INTO step_runs (step_run_id, run_id, step_id, kind, tier_used, status, retry_index, started_at_utc) VALUES (?,?,?,?,?,'running',?,?)",
                 (srid, run_id, step_id, kind, tier_used, retry_index, to_utc_iso(now_utc)),
             )
         return srid
 
-    def finish_step_run(
-        self,
-        step_run_id: str,
-        *,
-        status: str,
-        output_path: str = "",
-        error_summary: str = "",
-        elapsed_seconds: float = 0.0,
-        now_utc: dt.datetime | None = None,
-    ) -> None:
+    def finish_step_run(self, step_run_id: str, *, status: str, output_path: str = "", error_summary: str = "", elapsed_seconds: float = 0.0, now_utc: dt.datetime | None = None) -> None:
         with self._connect() as conn:
-            conn.execute(
-                """UPDATE step_runs SET status=?, output_path=?, error_summary=?, elapsed_seconds=?, finished_at_utc=?
-                   WHERE step_run_id=?""",
-                (status, output_path, error_summary[:1200], round(elapsed_seconds, 3), to_utc_iso(now_utc), step_run_id),
-            )
+            conn.execute("UPDATE step_runs SET status=?, output_path=?, error_summary=?, elapsed_seconds=?, finished_at_utc=? WHERE step_run_id=?", (status, output_path, error_summary[:1200], round(elapsed_seconds, 3), to_utc_iso(now_utc), step_run_id))
 
-    def record_attempt(
-        self,
-        *,
-        step_run_id: str,
-        seq: int,
-        agent: str,
-        model: str,
-        effort: str,
-        exit_code: int,
-        error_kind: str,
-        raw_error: str,
-        session_id: str,
-        elapsed_seconds: float,
-        now_utc: dt.datetime | None = None,
-    ) -> str:
+    def record_attempt(self, *, step_run_id: str, seq: int, agent: str, model: str, effort: str, exit_code: int, error_kind: str, raw_error: str, session_id: str, elapsed_seconds: float, now_utc: dt.datetime | None = None) -> str:
         aid = f"att-{uuid.uuid4().hex[:10]}"
         with self._connect() as conn:
             conn.execute(
-                """INSERT INTO attempts
-                   (attempt_id, step_run_id, seq, agent, model, effort, exit_code,
-                    error_kind, raw_error, session_id, elapsed_seconds, started_at_utc)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                "INSERT INTO attempts (attempt_id, step_run_id, seq, agent, model, effort, exit_code, error_kind, raw_error, session_id, elapsed_seconds, started_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (aid, step_run_id, seq, agent, model, effort, int(exit_code), error_kind, raw_error[:1000], session_id, round(elapsed_seconds, 3), to_utc_iso(now_utc)),
             )
         return aid
 
     def inspect_run(self, run_id: str) -> dict[str, Any] | None:
+        self.reconcile_dead_owners()
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if not row:
@@ -256,51 +223,47 @@ class SchedulerStore:
             run = dict(row)
             steps = [dict(r) for r in conn.execute("SELECT * FROM step_runs WHERE run_id=? ORDER BY started_at_utc ASC", (run_id,)).fetchall()]
             for st in steps:
-                atts = [dict(a) for a in conn.execute("SELECT * FROM attempts WHERE step_run_id=? ORDER BY seq ASC", (st["step_run_id"],)).fetchall()]
-                st["attempts"] = atts
+                st["attempts"] = [dict(a) for a in conn.execute("SELECT * FROM attempts WHERE step_run_id=? ORDER BY seq ASC", (st["step_run_id"],)).fetchall()]
             run["steps"] = steps
             return run
 
     def list_runs(self, *, repo_id: str = "", task_id: str = "", status: str = "", limit: int = 40) -> list[dict[str, Any]]:
+        self.reconcile_dead_owners()
         clauses, params = [], []
-        if repo_id:
-            clauses.append("repo_id=?")
-            params.append(repo_id)
-        if task_id:
-            clauses.append("task_id=?")
-            params.append(task_id)
-        if status:
-            clauses.append("status=?")
-            params.append(status)
+        for col, val in (("repo_id", repo_id), ("task_id", task_id), ("status", status)):
+            if val:
+                clauses.append(f"{col}=?")
+                params.append(val)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         params.append(max(1, min(200, int(limit))))
         with self._connect() as conn:
             return [dict(r) for r in conn.execute(f"SELECT * FROM runs {where} ORDER BY started_at_utc DESC LIMIT ?", params).fetchall()]
 
-    def recent_consecutive_failures(self, repo_id: str, task_id: str, limit: int = 10) -> int:
+    def recent_consecutive_failures(self, repo_id: str, task_id: str, limit: int = 10, *, include_deferred_quota: bool = False) -> int:
+        bad = ("failed", "deferred_quota") if include_deferred_quota else ("failed",)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT status FROM runs WHERE repo_id=? AND task_id=? AND status IN ('succeeded', 'failed') ORDER BY started_at_utc DESC LIMIT ?",
+                "SELECT status FROM runs WHERE repo_id=? AND task_id=? AND status IN ('succeeded', 'failed', 'deferred_quota') ORDER BY started_at_utc DESC LIMIT ?",
                 (repo_id, task_id, limit),
             ).fetchall()
         streak = 0
         for r in rows:
-            if r["status"] == "failed":
+            if r["status"] in bad:
                 streak += 1
             else:
                 break
         return streak
 
-    def acquire_lock(self, lock_name: str, owner_run_id: str, ttl_seconds: int = 1800, now_utc: dt.datetime | None = None) -> bool:
+    def acquire_lock(self, lock_name: str, owner_run_id: str, ttl_seconds: int = 1800, now_utc: dt.datetime | None = None, owner_pid: int | None = None, boot_id: str | None = None) -> bool:
+        self.reconcile_dead_owners(now_utc=now_utc, boot_id=boot_id)
         now = now_utc or utc_now()
-        now_iso = to_utc_iso(now)
-        exp_iso = to_utc_iso(now + dt.timedelta(seconds=max(30, ttl_seconds)))
+        pid = os.getpid() if owner_pid is None else int(owner_pid)
+        bid = host_boot_id() if boot_id is None else boot_id
         with self._connect() as conn:
-            conn.execute("DELETE FROM resource_locks WHERE expires_at_utc <= ?", (now_iso,))
             try:
                 conn.execute(
-                    "INSERT INTO resource_locks (lock_name, owner_run_id, owner_pid, acquired_at_utc, expires_at_utc) VALUES (?, ?, ?, ?, ?)",
-                    (lock_name, owner_run_id, os.getpid(), now_iso, exp_iso),
+                    "INSERT INTO resource_locks (lock_name, owner_run_id, owner_pid, host_boot_id, acquired_at_utc, expires_at_utc) VALUES (?,?,?,?,?,?)",
+                    (lock_name, owner_run_id, pid, bid, to_utc_iso(now), to_utc_iso(now + dt.timedelta(seconds=max(30, ttl_seconds)))),
                 )
                 return True
             except sqlite3.IntegrityError:
@@ -310,24 +273,17 @@ class SchedulerStore:
         with self._connect() as conn:
             conn.execute("DELETE FROM resource_locks WHERE lock_name=? AND owner_run_id=?", (lock_name, owner_run_id))
 
-    def count_active_slots(self, prefix: str, now_utc: dt.datetime | None = None) -> int:
-        now_iso = to_utc_iso(now_utc)
-        with self._connect() as conn:
-            conn.execute("DELETE FROM resource_locks WHERE expires_at_utc <= ?", (now_iso,))
-            row = conn.execute("SELECT COUNT(*) AS c FROM resource_locks WHERE lock_name LIKE ?", (f"{prefix}%",)).fetchone()
-            return int(row["c"]) if row else 0
-
-    def add_oneshot(self, *, job_id: str, repo_id: str, title: str, run_at_utc: str, payload: dict[str, Any], now_utc: dt.datetime | None = None) -> dict[str, Any]:
+    def add_oneshot(self, *, job_id: str, repo_id: str, title: str, run_at_utc: str, payload: dict[str, Any], expires_at_utc: str = "", on_interrupt: str = "abort", now_utc: dt.datetime | None = None) -> dict[str, Any]:
         ts = to_utc_iso(now_utc)
         with self._connect() as conn:
             conn.execute(
-                """INSERT INTO oneshot_jobs (job_id, repo_id, title, run_at_utc, payload_json, status, created_at_utc, updated_at_utc)
-                   VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)""",
-                (job_id, repo_id, title, run_at_utc, json.dumps(payload, ensure_ascii=False), ts, ts),
+                "INSERT INTO oneshot_jobs (job_id, repo_id, title, run_at_utc, expires_at_utc, payload_json, status, on_interrupt, created_at_utc, updated_at_utc) VALUES (?,?,?,?,?,?,'pending',?,?,?)",
+                (job_id, repo_id, title, run_at_utc, expires_at_utc, json.dumps(payload, ensure_ascii=False), on_interrupt, ts, ts),
             )
-        return {"job_id": job_id, "repo_id": repo_id, "title": title, "run_at_utc": run_at_utc, "status": "pending"}
+        return {"job_id": job_id, "repo_id": repo_id, "title": title, "run_at_utc": run_at_utc, "expires_at_utc": expires_at_utc, "on_interrupt": on_interrupt, "status": "pending"}
 
     def list_oneshots(self, *, repo_id: str = "", include_finished: bool = False) -> list[dict[str, Any]]:
+        self.reconcile_dead_owners()
         clauses, params = [], []
         if repo_id:
             clauses.append("repo_id=?")
@@ -341,24 +297,27 @@ class SchedulerStore:
             r["payload"] = json.loads(r.pop("payload_json"))
         return rows
 
-    def claim_due_oneshots(self, now_utc: dt.datetime | None = None) -> list[dict[str, Any]]:
+    def claim_due_oneshots(self, now_utc: dt.datetime | None = None, *, owner_pid: int | None = None, boot_id: str | None = None) -> list[dict[str, Any]]:
+        self.reconcile_dead_owners(now_utc=now_utc, boot_id=boot_id)
         now_iso = to_utc_iso(now_utc)
+        pid = os.getpid() if owner_pid is None else int(owner_pid)
+        bid = host_boot_id() if boot_id is None else boot_id
         with self._connect() as conn:
             rows = [dict(r) for r in conn.execute("SELECT * FROM oneshot_jobs WHERE status='pending' AND run_at_utc <= ? ORDER BY run_at_utc ASC", (now_iso,)).fetchall()]
             for r in rows:
-                conn.execute("UPDATE oneshot_jobs SET status='running', updated_at_utc=? WHERE job_id=?", (now_iso, r["job_id"]))
+                conn.execute("UPDATE oneshot_jobs SET status='running', owner_pid=?, host_boot_id=?, updated_at_utc=? WHERE job_id=?", (pid, bid, now_iso, r["job_id"]))
                 r["payload"] = json.loads(r.pop("payload_json"))
         return rows
 
     def update_oneshot_status(self, job_id: str, status: str, *, run_id: str = "", now_utc: dt.datetime | None = None) -> bool:
         with self._connect() as conn:
-            cur = conn.execute(
+            return conn.execute(
                 "UPDATE oneshot_jobs SET status=?, run_id=CASE WHEN ?!='' THEN ? ELSE run_id END, updated_at_utc=? WHERE job_id=?",
                 (status, run_id, run_id, to_utc_iso(now_utc), job_id),
-            )
-            return cur.rowcount > 0
+            ).rowcount > 0
 
     def prune(self, *, db_retention_days: int = 90, now_utc: dt.datetime | None = None) -> dict[str, int]:
+        self.reconcile_dead_owners(now_utc=now_utc)
         cutoff = to_utc_iso((now_utc or utc_now()) - dt.timedelta(days=max(1, db_retention_days)))
         with self._connect() as conn:
             r_del = conn.execute("DELETE FROM runs WHERE started_at_utc < ? AND status != 'running'", (cutoff,)).rowcount

@@ -127,4 +127,6 @@ def prune_run_dirs(repo_root: str | Path, *, retention_days: int = 14, now_utc: 
                 removed += 1
         except OSError:
             continue
+    if removed > 0:
+        _git(Path(repo_root).resolve(), "worktree", "prune")
     return removed

@@ -4,9 +4,6 @@ from __future__ import annotations
 import concurrent.futures
 import datetime as dt
 import json
-import os
-import subprocess
-import sys
 import time
 import uuid
 from pathlib import Path
@@ -14,6 +11,7 @@ from typing import Any
 
 from .adapters import AgentAdapter, build_adapters
 from .executor import execute_tier_step
+from .process import run_process_tree
 from .prompt_builder import build_prompt
 from .schema import load_machine_config, load_repo_config
 from .store import SchedulerStore
@@ -21,27 +19,10 @@ from .workspace import RunWorkspace, finalize_workspace, prepare_workspace, writ
 
 
 def _run_shell_cmd(cmd: str, *, cwd: Path, env_extra: dict[str, str], timeout_seconds: int) -> tuple[int, str, str, float]:
-    t0 = time.monotonic()
-    env = os.environ.copy()
-    env.update(env_extra)
-    kwargs: dict[str, Any] = {
-        "shell": True,
-        "cwd": str(cwd),
-        "env": env,
-        "stdin": subprocess.DEVNULL,
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": max(5, int(timeout_seconds)),
-    }
-    if sys.platform == "win32":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    try:
-        proc = subprocess.run(cmd, **kwargs)
-        return proc.returncode, proc.stdout or "", proc.stderr or "", time.monotonic() - t0
-    except subprocess.TimeoutExpired:
-        return -1, "", f"shell command timed out after {timeout_seconds}s", time.monotonic() - t0
+    rc, stdout, stderr, _, elapsed = run_process_tree(
+        cmd, cwd=cwd, timeout_seconds=timeout_seconds, shell=True, env_extra=env_extra
+    )
+    return rc, stdout, stderr, elapsed
 
 
 def _try_parse_json(text: str) -> dict[str, Any] | None:
@@ -107,6 +88,7 @@ def run_task(
         run_dir=str(ws.run_dir),
         output_path=str(ws.output_path),
         artifacts_dir=str(ws.artifacts_dir),
+        on_interrupt=str(task_obj.get("on_interrupt") or "abort"),
         now_utc=now_utc,
     )
 
@@ -250,7 +232,8 @@ def run_task(
                     kind=kind, now_utc=now_utc,
                 )
                 if not a_res["ok"]:
-                    return _finalize_failure(store, r_cfg, root, ws, run_id, repo_id, task_id, str(a_res.get("error") or "agent step failed"), step_summaries, t0, now_utc)
+                    fail_st = str(a_res.get("status") or "failed")
+                    return _finalize_failure(store, r_cfg, root, ws, run_id, repo_id, task_id, str(a_res.get("error") or "agent step failed"), step_summaries, t0, now_utc, final_status=fail_st)
                 last_agent_step = step
                 last_agent_winner = str((a_res.get("winner") or {}).get("agent") or "")
                 step_summaries.append({"step_id": sid, "kind": kind, "status": a_res["status"], "winner": a_res.get("winner")})
@@ -321,22 +304,24 @@ def _finalize_failure(
     step_summaries: list[dict[str, Any]],
     t0: float,
     now_utc: dt.datetime | None,
+    *,
+    final_status: str = "failed",
 ) -> dict[str, Any]:
     elapsed = time.monotonic() - t0
-    store.finish_run(run_id, status="failed", summary=error, elapsed_seconds=elapsed, now_utc=now_utc)
+    store.finish_run(run_id, status=final_status, summary=error, elapsed_seconds=elapsed, now_utc=now_utc)
     defaults = r_cfg.get("defaults") or {}
-    streak = store.recent_consecutive_failures(repo_id, task_id)
+    streak = store.recent_consecutive_failures(repo_id, task_id, include_deferred_quota=(final_status == "deferred_quota"))
     alert_threshold = int(defaults.get("consecutive_failures_alert") or 3)
     hook_cmd = str(defaults.get("on_failure_cmd") or "").strip()
     if hook_cmd and streak >= alert_threshold:
         _run_shell_cmd(
             hook_cmd,
             cwd=root,
-            env_extra={"SCHED_RUN_ID": run_id, "SCHED_TASK_ID": task_id, "SCHED_ERROR": error[:500], "SCHED_STREAK": str(streak)},
+            env_extra={"SCHED_RUN_ID": run_id, "SCHED_TASK_ID": task_id, "SCHED_ERROR": error[:500], "SCHED_STREAK": str(streak), "SCHED_STATUS": final_status},
             timeout_seconds=60,
         )
     out = {
-        "ok": False, "run_id": run_id, "repo_id": repo_id, "task_id": task_id, "status": "failed",
+        "ok": False, "run_id": run_id, "repo_id": repo_id, "task_id": task_id, "status": final_status,
         "elapsed_seconds": round(elapsed, 3), "run_dir": str(ws.run_dir), "summary": error,
         "consecutive_failures": streak, "steps": step_summaries,
     }

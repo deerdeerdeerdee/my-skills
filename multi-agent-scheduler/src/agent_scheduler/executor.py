@@ -138,8 +138,14 @@ def execute_tier_step(
 
     attempts_log: list[dict[str, Any]] = []
     error_parts: list[str] = []
+    deadline_mono = time.monotonic() + max(5.0, float(timeout_seconds))
 
     for seq, target in enumerate(candidates, 1):
+        remaining_s = deadline_mono - time.monotonic()
+        if remaining_s < 2.0:
+            raw_err = f"overall deadline ({timeout_seconds}s) exhausted before attempt {seq}"
+            error_parts.append(f"{target['agent']}/{target['model']}: {raw_err}")
+            break
         agent_name = str(target["agent"]).strip().lower()
         acfg = agents_cfg.get(agent_name) or {}
         if acfg.get("enabled", True) is False:
@@ -182,29 +188,22 @@ def execute_tier_step(
             if ws.output_path.is_file():
                 ws.output_path.unlink()
             att_dir = ws.run_dir / f"attempt-{step_id}-{retry_index}-{seq}"
+            attempt_budget = max(5, int(min(timeout_seconds, max(5.0, deadline_mono - time.monotonic()))))
             req = RunRequest(
                 model=resolved_model,
                 effort=effort,
                 prompt=prompt_text,
                 cwd=ws.cwd,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=attempt_budget,
                 output_dir=att_dir,
             )
             res: RunResult = adapter.run(req, binary_override=binary_override)
         finally:
             store.release_lock(slot_lock, slot_owner)
 
-        payload = extract_json_output(ws.output_path, res.output_text) if (res.ok or res.error_kind == "timeout") else None
-        contract_errs = check_output_contract(payload, output_contract) if payload is not None or res.ok else []
-        recovered_timeout = (
-            not res.ok
-            and res.error_kind == "timeout"
-            and ws.output_path.is_file()
-            and isinstance(payload, dict)
-            and str(payload.get("status") or "").strip().upper() in {"OK", "NEEDS_HUMAN", "NEEDS_HUMAN_INPUT"}
-            and not contract_errs
-        )
-        att_ok = (res.ok and not contract_errs) or recovered_timeout
+        payload = extract_json_output(ws.output_path, res.output_text) if res.ok else None
+        contract_errs = check_output_contract(payload, output_contract) if res.ok else []
+        att_ok = res.ok and not contract_errs
         raw_err = "" if att_ok else ("; ".join(contract_errs) if contract_errs else res.raw_error)
         err_kind = "" if att_ok else ("contract_error" if contract_errs else res.error_kind)
 
@@ -256,16 +255,19 @@ def execute_tier_step(
         error_parts.append(f"{agent_name}/{resolved_model}: {raw_err or f'exit={res.exit_code}'}")
 
     joined_err = " | ".join(error_parts)
+    exec_attempts = [a for a in attempts_log if a.get("error_kind")]
+    all_quota = bool(exec_attempts) and all(a.get("error_kind") == "auth_or_quota" for a in exec_attempts)
+    final_fail_status = "deferred_quota" if all_quota else "failed"
     store.finish_step_run(
         step_run_id,
-        status="failed",
+        status=final_fail_status,
         error_summary=joined_err,
         elapsed_seconds=time.monotonic() - t_step,
         now_utc=now_utc,
     )
     return {
         "ok": False,
-        "status": "failed",
+        "status": final_fail_status,
         "step_run_id": step_run_id,
         "error": joined_err,
         "attempts": attempts_log,

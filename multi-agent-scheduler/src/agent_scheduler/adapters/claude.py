@@ -86,7 +86,11 @@ class ClaudeAdapter:
             cmd.extend(["--effort", req.effort])
 
         rc, stdout, stderr, timed_out, elapsed = run_process_tree(
-            cmd, cwd=req.cwd, timeout_seconds=req.timeout_seconds + 30, stdin_text=req.prompt
+            cmd,
+            cwd=req.cwd,
+            timeout_seconds=req.timeout_seconds,
+            stdin_text=req.prompt,
+            log_path=req.output_dir / "attempt.log",
         )
         sid, is_err, response_text, err_text = _parse_stream(stdout)
         ok = (rc == 0) and (not timed_out) and (not is_err)

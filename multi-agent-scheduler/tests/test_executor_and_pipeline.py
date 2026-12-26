@@ -99,26 +99,37 @@ class ExecutorAndPipelineTests(unittest.TestCase):
             self.assertIn("dsh timeout 60s", res2["summary"])
             self.assertIn("codex tool JSON parse error", res2["summary"])
 
-            # Timeout AFTER valid OUTPUT_PATH is written should recover cleanly (e.g. MCP teardown hang)
-            out_file = repo / "recovered.json"
+            # Strict atomicity: timeout MUST fail even if partial output.json exists on disk
+            out_file = repo / "partial.json"
 
             def timeout_after_write(req: RunRequest) -> RunResult:
                 out_file.write_text('{"status":"OK","val":7}', encoding="utf-8")
                 return RunResult(False, "", "s-t", -1, 60.0, "timeout", "timed out after 60s")
 
-            rec_adapters = {
+            strict_adapters = {
                 "dsh": _FakeAdapter("dsh", timeout_after_write),
-                "codex": _FakeAdapter("codex", lambda req: RunResult(False, "", "", 1, 0.1, "cli_error", "unused")),
+                "codex": _FakeAdapter("codex", lambda req: RunResult(False, "", "", -1, 60.0, "timeout", "timed out after 60s")),
                 "claude": _FakeAdapter("claude", lambda req: RunResult(False, "", "", 1, 0.1, "cli_error", "unused")),
                 "agy": _FakeAdapter("agy", lambda req: RunResult(False, "", "", 1, 0.1, "cli_error", "unused")),
             }
             res3 = exec_tier(
                 repo_root=repo, tier_name="bulk", prompt_text="Return JSON",
                 home_dir=home, explicit_output_path=out_file,
-                output_contract={"required_keys": ["status", "val"]}, adapters=rec_adapters,
+                output_contract={"required_keys": ["status", "val"]}, adapters=strict_adapters,
             )
-            self.assertTrue(res3["ok"])
-            self.assertEqual(res3["winner"]["agent"], "dsh")
+            self.assertFalse(res3["ok"])
+            self.assertEqual(res3["status"], "failed")
+
+            # All attempts hitting auth_or_quota MUST return status='deferred_quota' (not generic failed)
+            quota_adapters = {
+                "dsh": _FakeAdapter("dsh", lambda req: RunResult(False, "", "", 1, 0.1, "auth_or_quota", "429 rate limit exceeded")),
+                "codex": _FakeAdapter("codex", lambda req: RunResult(False, "", "", 1, 0.1, "auth_or_quota", "403 insufficient_quota")),
+                "claude": _FakeAdapter("claude", lambda req: RunResult(False, "", "", 1, 0.1, "auth_or_quota", "429")),
+                "agy": _FakeAdapter("agy", lambda req: RunResult(False, "", "", 1, 0.1, "auth_or_quota", "429")),
+            }
+            res4 = exec_tier(repo_root=repo, tier_name="bulk", prompt_text="Return JSON", home_dir=home, adapters=quota_adapters)
+            self.assertFalse(res4["ok"])
+            self.assertEqual(res4["status"], "deferred_quota")
 
     def test_pipeline_skip_and_verify_retry_and_cross_agent_review(self) -> None:
         with tempfile.TemporaryDirectory() as td:

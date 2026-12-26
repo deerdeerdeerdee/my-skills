@@ -90,7 +90,11 @@ class CodexAdapter:
         cmd.extend(["-C", str(req.cwd), "-o", str(last_msg), "-"])
 
         rc, stdout, stderr, timed_out, elapsed = run_process_tree(
-            cmd, cwd=req.cwd, timeout_seconds=req.timeout_seconds + 30, stdin_text=req.prompt
+            cmd,
+            cwd=req.cwd,
+            timeout_seconds=req.timeout_seconds,
+            stdin_text=req.prompt,
+            log_path=req.output_dir / "attempt.log",
         )
         sid, err_text, response_text = _parse_stream(stdout, last_msg)
         ok = (rc == 0) and (not timed_out) and (not err_text)

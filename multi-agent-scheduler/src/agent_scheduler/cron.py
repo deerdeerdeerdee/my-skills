@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -10,6 +11,7 @@ from zoneinfo import ZoneInfo
 from .adapters import AgentAdapter
 from .executor import exec_tier
 from .pipeline import _run_shell_cmd, run_task
+from .process import spawn_detached_cli
 from .schema import load_machine_config, load_repo_config
 from .store import SchedulerStore, to_utc_iso, utc_now
 
@@ -96,14 +98,17 @@ def run_tick(
     *,
     home_dir: str | Path | None = None,
     window_minutes: int = 5,
+    async_dispatch: bool = False,
     adapters: dict[str, AgentAdapter] | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Evaluate all registered repos' due cron slots and due oneshot jobs."""
+    """Reap dead owners, then dispatch due cron slots and due oneshot jobs."""
     now = (now_utc or utc_now()).replace(second=0, microsecond=0)
     m_cfg = load_machine_config(home_dir).data
     store = SchedulerStore(home_dir)
+    reaped = store.reconcile_dead_owners(now_utc=now)
     triggered: list[dict[str, Any]] = []
+    home_args = ["--home", str(home_dir)] if home_dir else []
 
     # 1. Cron tasks across enabled registered repos
     for repo_id, meta in (m_cfg.get("repos") or {}).items():
@@ -122,20 +127,28 @@ def run_tick(
                 continue
             tz = ZoneInfo(str(task.get("timezone") or default_tz))
             tid = str(task["id"])
+            grace = max(1, int(task.get("misfire_grace_minutes") or window_minutes))
             matched_slot = ""
-            for offset in range(max(1, window_minutes)):
+            for offset in range(grace):
                 cand_utc = now - dt.timedelta(minutes=offset)
                 if cron_matches(sched, cand_utc.astimezone(tz)):
                     matched_slot = cand_utc.strftime("%Y-%m-%dT%H:%MZ")
                     break
             if not matched_slot or store.has_slot_run(repo_id, tid, matched_slot):
                 continue
-            res = run_task(
-                repo_root=rpath, task_id=tid, home_dir=home_dir,
-                trigger_kind="cron", slot_key=matched_slot,
-                adapters=adapters, now_utc=now,
-            )
-            triggered.append({"kind": "cron", "repo_id": repo_id, "task_id": tid, "slot_key": matched_slot, "status": res.get("status"), "run_id": res.get("run_id")})
+            if async_dispatch:
+                pid = spawn_detached_cli([*home_args, "run", "--repo", str(rpath), "--task", tid, "--slot", matched_slot, "--trigger", "cron"])
+                triggered.append({"kind": "cron", "repo_id": repo_id, "task_id": tid, "slot_key": matched_slot, "status": "dispatched_async", "worker_pid": pid})
+            else:
+                try:
+                    res = run_task(
+                        repo_root=rpath, task_id=tid, home_dir=home_dir,
+                        trigger_kind="cron", slot_key=matched_slot,
+                        adapters=adapters, now_utc=now,
+                    )
+                    triggered.append({"kind": "cron", "repo_id": repo_id, "task_id": tid, "slot_key": matched_slot, "status": res.get("status"), "run_id": res.get("run_id")})
+                except sqlite3.IntegrityError:
+                    continue
 
     # 2. Due oneshot jobs
     for job in store.claim_due_oneshots(now_utc=now):
@@ -179,4 +192,4 @@ def run_tick(
             store.update_oneshot_status(jid, "failed", now_utc=now)
             triggered.append({"kind": "once", "job_id": jid, "status": "failed", "error": "empty oneshot payload"})
 
-    return {"ok": True, "checked_at_utc": to_utc_iso(now), "triggered_count": len(triggered), "triggered": triggered}
+    return {"ok": True, "checked_at_utc": to_utc_iso(now), "reaped": reaped, "triggered_count": len(triggered), "triggered": triggered}

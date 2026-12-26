@@ -125,7 +125,11 @@ class DshAdapter:
         cmd.extend(["--json", "--permission-mode", "danger-full-access", "-"])
 
         rc, stdout, stderr, timed_out, elapsed = run_process_tree(
-            cmd, cwd=req.cwd, timeout_seconds=req.timeout_seconds + 30, stdin_text=req.prompt
+            cmd,
+            cwd=req.cwd,
+            timeout_seconds=req.timeout_seconds,
+            stdin_text=req.prompt,
+            log_path=req.output_dir / "attempt.log",
         )
         sid, saw_final, response_text, err_text = _parse_stream(stdout)
         ok = (rc == 0) and (not timed_out) and (saw_final or not err_text)

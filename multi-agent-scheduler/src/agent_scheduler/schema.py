@@ -111,7 +111,10 @@ def _write_yaml_atomic(path: Path, data: dict[str, Any], expected_mtime: float |
             )
     text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120)
     tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(tmp, path)
     return path.stat().st_mtime
 
@@ -210,6 +213,11 @@ def validate_repo_config(data: dict[str, Any]) -> dict[str, Any]:
         ws = str(tm.get("workspace") or ws_def)
         if ws not in VALID_WORKSPACES:
             raise ConfigError(f"tasks.{tid}.workspace must be one of {VALID_WORKSPACES}")
+        on_int = str(tm.get("on_interrupt") or "abort").strip().lower()
+        if on_int not in ("abort", "retry"):
+            raise ConfigError(f"tasks.{tid}.on_interrupt must be 'abort' or 'retry'")
+        if "misfire_grace_minutes" in tm:
+            _require_pos_int(tm["misfire_grace_minutes"], f"tasks.{tid}.misfire_grace_minutes")
         tsteps = tm.get("steps")
         if not isinstance(tsteps, list) or not tsteps:
             raise ConfigError(f"tasks.{tid}.steps must be a non-empty list")
