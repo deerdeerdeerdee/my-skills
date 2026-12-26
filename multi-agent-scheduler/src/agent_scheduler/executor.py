@@ -194,9 +194,17 @@ def execute_tier_step(
         finally:
             store.release_lock(slot_lock, slot_owner)
 
-        payload = extract_json_output(ws.output_path, res.output_text) if res.ok else None
-        contract_errs = check_output_contract(payload, output_contract) if res.ok else []
-        att_ok = res.ok and not contract_errs
+        payload = extract_json_output(ws.output_path, res.output_text) if (res.ok or res.error_kind == "timeout") else None
+        contract_errs = check_output_contract(payload, output_contract) if payload is not None or res.ok else []
+        recovered_timeout = (
+            not res.ok
+            and res.error_kind == "timeout"
+            and ws.output_path.is_file()
+            and isinstance(payload, dict)
+            and str(payload.get("status") or "").strip().upper() in {"OK", "NEEDS_HUMAN", "NEEDS_HUMAN_INPUT"}
+            and not contract_errs
+        )
+        att_ok = (res.ok and not contract_errs) or recovered_timeout
         raw_err = "" if att_ok else ("; ".join(contract_errs) if contract_errs else res.raw_error)
         err_kind = "" if att_ok else ("contract_error" if contract_errs else res.error_kind)
 
