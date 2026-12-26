@@ -2886,6 +2886,65 @@ class TestV23LifecycleAndOneshot(unittest.TestCase):
                 finally:
                     srv.server_close()
 
+    def test_local_gateway_pooled_group_isolation_and_bounded_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gdir = Path(td) / "global"
+            gdir.mkdir()
+            t0 = dt.datetime(2026, 12, 26, 6, 0, tzinfo=dt.timezone.utc)
+
+            # Upstream 403/504 on a Magpie pooled group must NOT disable dsh:magpie globally
+            r1 = runner_engine.record_endpoint_outcome(
+                gdir,
+                "dsh",
+                "magpie",
+                "group/deepseek-v4.1-flash",
+                ok=False,
+                error_text="API error (403): Insufficient account balance",
+                now_utc=t0,
+            )
+            self.assertEqual(r1["provider_key"], "dsh:magpie::group/deepseek-v4.1-flash")
+            self.assertEqual(r1["status"], "cooldown")
+
+            hmap = runner_engine.get_provider_health(gdir, now_utc=t0 + dt.timedelta(minutes=2))
+            self.assertNotIn("dsh:magpie", hmap)
+            ok_sib, _ = runner_engine.check_endpoint_availability(hmap, "dsh", "magpie", "group/gpt-6.2-sol")
+            self.assertTrue(ok_sib)
+            ok_bad, why_bad = runner_engine.check_endpoint_availability(hmap, "dsh", "magpie", "group/deepseek-v4.1-flash")
+            self.assertFalse(ok_bad)
+            self.assertEqual(why_bad, "model:in_cooldown")
+
+            # After short cooldown expires, group recovers automatically (never permanently disabled)
+            hmap_later = runner_engine.get_provider_health(gdir, now_utc=t0 + dt.timedelta(minutes=12))
+            ok_recovered, _ = runner_engine.check_endpoint_availability(hmap_later, "dsh", "magpie", "group/deepseek-v4.1-flash")
+            self.assertTrue(ok_recovered)
+
+            # ECONNREFUSED (local daemon down) DOES mark provider-wide cooldown
+            r_down = runner_engine.record_endpoint_outcome(
+                gdir,
+                "dsh",
+                "magpie",
+                "group/deepseek-v4.1-flash",
+                ok=False,
+                error_text="WinError 10061: ECONNREFUSED 127.0.0.1:3425",
+                now_utc=t0 + dt.timedelta(minutes=15),
+            )
+            self.assertEqual(r_down["provider_key"], "dsh:magpie")
+            self.assertEqual(r_down["status"], "cooldown")
+
+            # Bounded concurrency wait acquires slot cleanly once holder releases
+            s1 = runner_engine.try_acquire_provider_slot(gdir, "dsh:magpie", 1, owner="holder", ttl_seconds=60)
+            self.assertIsNotNone(s1)
+
+            def _release_soon() -> None:
+                time.sleep(0.35)
+                runner_engine.release_provider_slot(gdir, s1)
+
+            th = threading.Thread(target=_release_soon, daemon=True)
+            th.start()
+            with runner_engine.provider_slot_context(gdir, "dsh:magpie", 1, owner="waiter", ttl_seconds=60, wait_seconds=2.0) as s2:
+                self.assertIsNotNone(s2)
+            th.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

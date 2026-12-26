@@ -276,10 +276,16 @@ def run_with_quality_gate(
     discover_providers_fn: Callable[[], dict[str, Any]] | None = None,
     input_summary: str = "",
     output_summary_fn: Callable[[], str] | None = None,
+    concurrency_wait_seconds: float | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     gdir = resolve_global_dir(global_dir)
     ref = now_utc or utc_now()
+    slot_wait_s = (
+        float(concurrency_wait_seconds)
+        if concurrency_wait_seconds is not None
+        else (float(global_cfg.get("concurrency_wait_seconds", 120.0)) if now_utc is None else 0.0)
+    )
     prof_name = str(routing_info["profile_name"])
     esc_profile = str(routing_info.get("escalation_profile") or global_cfg.get("default_escalation_profile") or "escalation-pro")
     primary_name = str(global_cfg.get("single_primary_profile") or "all-agy")
@@ -310,6 +316,7 @@ def run_with_quality_gate(
         owner=f"{repo_slug}:{task_id}",
         invoke_target_fn=invoke_target_fn,
         discover_providers_fn=discover_providers_fn,
+        concurrency_wait_seconds=slot_wait_s,
         now_utc=ref,
     )
 
@@ -467,6 +474,7 @@ def run_with_quality_gate(
                 owner=f"{repo_slug}:{task_id}:l2-rerun",
                 invoke_target_fn=invoke_target_fn,
                 discover_providers_fn=discover_providers_fn,
+                concurrency_wait_seconds=slot_wait_s,
                 now_utc=ref,
             )
             if esc_res2.get("ok"):

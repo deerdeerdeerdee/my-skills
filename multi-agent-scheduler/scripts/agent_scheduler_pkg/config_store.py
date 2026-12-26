@@ -687,8 +687,16 @@ def _merge_with_defaults(raw: Any) -> dict[str, Any]:
             pools: dict[str, Any] = {}
             for pool_name, pool_val in val.items():
                 pools[str(pool_name)] = _normalize_pool_entry(str(pool_name), pool_val, merged_ps)
+            # Only backfill legacy default pools if an active profile actually references them
+            referenced_pools: set[str] = set()
+            raw_profs = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else merged.get("profiles") or {}
+            for pobj in raw_profs.values():
+                if isinstance(pobj, dict):
+                    for t in pobj.get("targets") or []:
+                        if isinstance(t, dict) and str(t.get("route_mode") or "").lower() == "pool" and t.get("provider_pool"):
+                            referenced_pools.add(str(t["provider_pool"]))
             for kpool, vpool in merged["provider_pools"].items():
-                if kpool not in pools:
+                if kpool not in pools and kpool in referenced_pools:
                     pools[kpool] = copy.deepcopy(vpool)
             merged["provider_pools"] = pools
         else:

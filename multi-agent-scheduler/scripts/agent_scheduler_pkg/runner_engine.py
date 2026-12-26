@@ -60,10 +60,21 @@ MODEL_SPECIFIC_RE = re.compile(
 )
 
 
+LOCAL_GATEWAY_PROVIDERS = frozenset({"magpie", "gateway", "local-gateway", "cc-switch"})
+POOLED_GROUP_PREFIXES = ("group/", "auto/")
+
+
 def endpoint_health_key(agent: str, provider: str, model: str = "") -> str:
     base = f"{(agent or '').strip().lower()}:{(provider or '').strip()}"
     mod = (model or "").strip()
     return f"{base}::{mod}" if mod else base
+
+
+def is_pooled_gateway_endpoint(provider: str, model: str = "") -> bool:
+    """Return True when targeting a multi-upstream virtual routing group behind a local gateway (e.g. Magpie)."""
+    return (provider or "").strip().lower() in LOCAL_GATEWAY_PROVIDERS and (model or "").strip().startswith(
+        POOLED_GROUP_PREFIXES
+    )
 
 
 def is_provider_wide_error(err_text: str, *, err_kind: str = "") -> bool:
@@ -84,11 +95,18 @@ def classify_provider_error(err_text: str, *, provider_key: str = "") -> str:
     pkey = (provider_key or "").strip().lower()
     if (pkey == "agy" or pkey.startswith("agy:")) and AGY_ROLLING_CREDITS_RE.search(txt) and not AUTH_HARD_RE.search(txt):
         return "rolling_quota"
+    # Pooled local-gateway routing groups (e.g. dsh:magpie::group/deepseek-v4.1-flash) back multiple
+    # relays & daily-resetting quotas: treat upstream 403/402/balance as temporary rolling cooldown, never permanent disable.
+    if "::" in pkey:
+        base_part, mod_part = pkey.split("::", 1)
+        prov_part = base_part.split(":", 1)[1] if ":" in base_part else base_part
+        if is_pooled_gateway_endpoint(prov_part, mod_part) and BALANCE_OR_AUTH_RE.search(txt):
+            return "rolling_quota"
     if BALANCE_OR_AUTH_RE.search(txt):
         return "balance_or_auth"
     if MODEL_SPECIFIC_RE.search(txt):
         return "model_error"
-    if RATE_OR_TRANSIENT_RE.search(txt):
+    if PROVIDER_WIDE_CONN_RE.search(txt) or RATE_OR_TRANSIENT_RE.search(txt):
         return "rate_or_transient"
     if TIMEOUT_RE.search(txt):
         return "timeout"
@@ -305,6 +323,31 @@ def record_endpoint_outcome(
             if has_ep:
                 record_provider_outcome(global_dir, ep_key, ok=True, now_utc=ref)
         return res
+
+    if is_pooled_gateway_endpoint(prov, mod):
+        # Local gateway (Magpie): only ECONNREFUSED (local daemon down) marks the whole gateway unhealthy.
+        # Upstream 403/502/503/504 stays strictly isolated to the specific group endpoint with a short cooldown.
+        if PROVIDER_WIDE_CONN_RE.search(error_text or ""):
+            return record_provider_outcome(
+                global_dir,
+                prov_key,
+                ok=False,
+                error_text=error_text,
+                cooldown_minutes=min(10, cooldown_minutes),
+                error_cooldown_minutes=min(10, error_cooldown_minutes),
+                rolling_quota_cooldown_minutes=min(10, rolling_quota_cooldown_minutes),
+                now_utc=ref,
+            )
+        return record_provider_outcome(
+            global_dir,
+            ep_key,
+            ok=False,
+            error_text=error_text,
+            cooldown_minutes=min(15, cooldown_minutes),
+            error_cooldown_minutes=min(10, error_cooldown_minutes),
+            rolling_quota_cooldown_minutes=min(10, error_cooldown_minutes),
+            now_utc=ref,
+        )
 
     err_kind = classify_provider_error(error_text, provider_key=prov_key)
     target_key = prov_key if (ep_key == prov_key or is_provider_wide_error(error_text, err_kind=err_kind)) else ep_key
@@ -974,6 +1017,7 @@ def execute_profile_targets(
                     attempts.append({"target_id": target_id, "provider_key": prov_key, "model": c_model, "skipped": "at_max_concurrency"})
                     continue
 
+                gw_tier = str(tgt.get("gateway_key_tier") or ("pro" if profile_name == "escalation-pro" else "bulk")).strip().lower()
                 spec = {
                     "target_id": target_id,
                     "agent": agent,
@@ -981,6 +1025,7 @@ def execute_profile_targets(
                     "provider_key": prov_key,
                     "model": c_model,
                     "effort": c_effort,
+                    "gateway_key_tier": gw_tier,
                     "profile_cfg": tgt,
                     "prompt": prompt,
                     "repo_root": repo_root,
