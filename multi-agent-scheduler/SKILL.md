@@ -47,7 +47,8 @@ agent-scheduler exec --repo . --tier pro --prompt-file review.md --forbid-agent 
 agent-scheduler run --repo . --task my-task --dry-run --json
 agent-scheduler run --repo . --task my-task --resume-from <failed_run_id> --json
 
-# 6. Run an ad-hoc multi-step workflow without editing scheduler.yaml (parallel bulk shards -> pro synth -> cross-agent review)
+# 6. Scaffold, validate (--dry-run), and run ad-hoc multi-step workflows without editing scheduler.yaml
+agent-scheduler workflow scaffold --pattern map-reduce --out job.json --json
 agent-scheduler workflow run --repo . --spec job.json --dry-run --json
 agent-scheduler workflow run --repo . --spec job.json --async --json
 agent-scheduler workflow run --repo . --spec job.json --resume-from <failed_run_id> --json
@@ -76,7 +77,13 @@ Operational helpers:
    - `repo` (default): Read-only research or scripts writing to shared repo databases.
    - `isolated`: Clean empty working dir inside `runs/<run_id>/work/` so scratch files never pollute the repo.
    - `worktree`: Automatic temporary Git worktree (`sched/<run_id>`) + `artifacts/diff.patch` for unattended code edits without colliding with the active branch.
-4. **Slice heavy workloads for low-cost models (Pit of Success)**: Never dump a 30+ minute or 50-item batch (research, lead enrichment, cataloging, code audit) into one monolithic `exec`. Slice into clean bounded shards (e.g. 5–10 items or 3–5 angles per shard) and dispatch via `agent-scheduler workflow run --spec <job.json> [--async]`: `parallel` (`bulk` tier, fast/cheap) -> deterministic `shell` verify -> `agent` synthesis (`pro` tier) -> `review` (`forbid_agent: "$prev.agent"`). Use `--idle-timeout 480` on slow frontier reasoning steps and `--resume-from <run_id>` if a late stage needs retry without re-burning earlier shards.
+4. **Slice heavy workloads via the 5-row routing table (Pit of Success)**:
+   - Small job (`<= 3` items, single target, `< 3m`) -> run inline or single `exec`; do NOT over-slice.
+   - Independent batch or multi-angle research (`>= 5` items or `>= 3` angles) -> `workflow scaffold --pattern map-reduce` or `chunked-batch` (`parallel` `bulk` shards -> `shell` commit / `pro` synthesis -> `review`).
+   - Sequential long-horizon edits/writing (shared files, chaptered report, multi-module refactor) -> `workflow scaffold --pattern relay` (shared `worktree`, fresh context per baton, mandatory 5-field `handoff` + `DONE_ALL` early exit).
+   - High-stakes outbound/report/code delivery -> `draft-gate-review` (`shell` 0-Token gate + `review` with `forbid_agent: "$prev.agent"` and `inputs: ["<raw_step>", "<draft_step>"]`).
+   - Always validate with `workflow run --spec job.json --dry-run --json` before running; resume partial failures with `--resume-from <run_id>` (skips succeeded shards/batons).
+   - **3 Hard Redlines**: (a) NEVER loop multiple `exec --async` calls to fake fan-out (causes dashboard inflation); (b) NEVER let `parallel` shards write directly to shared DBs/CSVs/same repo files (single-writer `shell` commit or `relay` only); (c) NEVER run low-cost `bulk` models without `output_contract`.
 5. **Cross-agent verification**: For blind reviews, use `--forbid-agent <author_agent>` (or `kind: review` with `forbid_agent: "$prev.agent"` in `scheduler.yaml` / workflow specs).
 6. **Token discipline on inspection**: Read `inspect <run_id> --json` first (compact summary + `output_path`), then read `output_path` directly instead of dumping raw stdout logs into context.
 

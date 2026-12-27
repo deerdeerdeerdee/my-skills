@@ -91,6 +91,50 @@ def prepare_workspace(
     )
 
 
+def prepare_shard_workspace(
+    *,
+    parent_ws: RunWorkspace,
+    step_id: str,
+    shard_id: str,
+    mode: str = "repo",
+    input_data: Any = None,
+) -> RunWorkspace:
+    """Create a child shard/baton directory strictly inside `<parent_ws.run_dir>/shards/<step>/<shard>/`."""
+    if mode == "worktree":
+        raise ValueError("Shard workspace cannot use mode='worktree'; use parent relay workspace='worktree' instead.")
+    safe_step = re.sub(r"[^A-Za-z0-9._-]+", "_", step_id).strip("_") or "step"
+    safe_shard = re.sub(r"[^A-Za-z0-9._-]+", "_", shard_id).strip("_") or "shard"
+    shard_dir = parent_ws.run_dir / "shards" / safe_step / safe_shard
+    artifacts_dir = shard_dir / "artifacts"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+    input_path = shard_dir / "input.json"
+    if input_data is not None:
+        if isinstance(input_data, (dict, list)):
+            input_path.write_text(json.dumps(input_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        else:
+            input_path.write_text(str(input_data), encoding="utf-8")
+
+    if mode == "isolated":
+        cwd = shard_dir / "work"
+        cwd.mkdir(parents=True, exist_ok=True)
+    else:
+        cwd = parent_ws.cwd
+
+    return RunWorkspace(
+        mode=mode,
+        repo_root=parent_ws.repo_root,
+        cwd=cwd,
+        run_dir=shard_dir,
+        input_path=input_path,
+        output_path=shard_dir / "output.json",
+        artifacts_dir=artifacts_dir,
+        trace_path=shard_dir / "trace.json",
+        worktree_branch="",
+    )
+
+
 def finalize_workspace(ws: RunWorkspace, *, cleanup_worktree: bool = False) -> dict[str, Any]:
     """Capture diff patch for worktree runs and optionally clean up the worktree checkout."""
     meta: dict[str, Any] = {"mode": ws.mode, "cwd": str(ws.cwd)}

@@ -228,6 +228,7 @@ def create_server(
                         repo_id=(qs.get("repo") or [""])[0],
                         task_id=(qs.get("task") or [""])[0],
                         status=(qs.get("status") or [""])[0],
+                        trigger_kind=(qs.get("trigger") or [""])[0],
                         query=(qs.get("q") or [""])[0],
                         page=int((qs.get("page") or ["1"])[0] or 1),
                         page_size=int((qs.get("page_size") or ["25"])[0] or 25),

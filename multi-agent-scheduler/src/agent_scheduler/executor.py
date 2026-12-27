@@ -7,7 +7,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .adapters import AgentAdapter, RunRequest, RunResult, build_adapters
 from .prompt_builder import build_prompt
@@ -95,12 +95,14 @@ def execute_tier_step(
     timeout_seconds: int,
     retry_index: int = 0,
     forbid_agents: set[str] | None = None,
+    required_mcps: list[str] | None = None,
     output_contract: dict[str, Any] | None = None,
     adapters: dict[str, AgentAdapter] | None = None,
     concurrency_wait_seconds: float | None = None,
     kind: str = "agent",
     allow_timeout_recovery: bool = False,
     idle_timeout_seconds: int | None = None,
+    progress_callback: Callable[[str], None] | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     tiers = repo_cfg.get("tiers") or {}
@@ -191,6 +193,20 @@ def execute_tier_step(
 
         effort = str(target.get("effort") or "").strip()
         binary_override = str(acfg.get("binary") or "").strip()
+        req_mcp_set = {str(m).strip() for m in (required_mcps or []) if str(m).strip()}
+        if req_mcp_set:
+            avail_mcps = set(adapter.list_mcps(binary_override)) if hasattr(adapter, "list_mcps") else set()
+            missing_mcps = sorted(req_mcp_set - avail_mcps)
+            if missing_mcps:
+                raw_err = f"missing required MCP(s): {', '.join(missing_mcps)}"
+                store.record_attempt(
+                    step_run_id=step_run_id, seq=seq, agent=agent_name, model=resolved_model,
+                    effort=effort, exit_code=-5, error_kind="missing_mcp",
+                    raw_error=raw_err, session_id="", elapsed_seconds=0.0, now_utc=now_utc,
+                )
+                attempts_log.append({"seq": seq, "agent": agent_name, "model": resolved_model, "effort": effort, "error_kind": "missing_mcp", "raw_error": raw_err})
+                error_parts.append(f"{agent_name}/{resolved_model}: {raw_err}")
+                continue
         max_conc = int(acfg.get("max_concurrency") or 4)
         explicit_cap = target.get("timeout_seconds")
         attempt_budget = max(5, int(explicit_cap)) if isinstance(explicit_cap, (int, float)) and explicit_cap > 0 else max(5, int(timeout_seconds))
@@ -218,7 +234,10 @@ def execute_tier_step(
             last_prog_t[0] = now_m
             lbl = f"{agent_name} · Step {step_n}" + (f" · {tool_n}" if tool_n else "")
             try:
-                store.update_run_progress(run_id, lbl)
+                if progress_callback is not None:
+                    progress_callback(lbl)
+                else:
+                    store.update_run_progress(run_id, lbl)
             except Exception:
                 pass
 
@@ -365,6 +384,7 @@ def exec_tier(
             ws=ws,
             tier_prompt_hint=tier_hint,
             preload_skills=preload_skills,
+            output_contract=output_contract,
             timeout_seconds=timeout_s,
             now_utc=now_utc,
             timezone_name=tz_name,

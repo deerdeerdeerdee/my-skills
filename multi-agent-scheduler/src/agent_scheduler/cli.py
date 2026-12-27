@@ -14,6 +14,7 @@ from .doctor import run_doctor
 from .executor import exec_tier
 from .pipeline import run_task, run_workflow_spec
 from .process import spawn_detached_cli
+from .workflow import scaffold_workflow, validate_workflow_spec
 from .schema import (
     SUPPORTED_AGENTS,
     default_machine_config,
@@ -203,16 +204,28 @@ def _cmd_exec(args: argparse.Namespace) -> int:
 def _cmd_workflow(args: argparse.Namespace) -> int:
     import yaml
 
+    if args.wf_action == "scaffold":
+        spec = scaffold_workflow(args.pattern, workflow_id=args.id or "")
+        if args.out:
+            out_p = Path(args.out).expanduser().resolve()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return _emit({"ok": True, "pattern": args.pattern, "out": str(out_p), "steps": [s["id"] for s in spec["steps"]]}, args.json)
+        return _emit({"ok": True, "pattern": args.pattern, "spec": spec}, args.json)
+
     repo_root = Path(args.repo).expanduser().resolve()
     spec_path = Path(args.spec).expanduser().resolve()
     spec = yaml.safe_load(spec_path.read_text(encoding="utf-8-sig"))
     if not isinstance(spec, dict) or not isinstance(spec.get("steps"), list):
         raise ValueError(f"Invalid workflow spec file: {spec_path}")
+    m_cfg, r_cfg = load_machine_config(args.home).data, load_repo_config(repo_root).data
+    chk = validate_workflow_spec(spec, repo_root=repo_root, machine_cfg=m_cfg, repo_cfg=r_cfg)
     if args.dry_run:
-        return _emit({"ok": True, "dry_run": True, "repo_root": str(repo_root), "id": spec.get("id", ""), "steps": [s.get("id") for s in spec["steps"]], "shards": len(spec.get("shards") or [])}, args.json)
+        return _emit({"ok": chk["ok"], "dry_run": True, "repo_root": str(repo_root), "id": spec.get("id", ""), **chk}, args.json)
+    if not chk["ok"]:
+        return _emit({"ok": False, "error": "Pre-flight validation failed", **chk}, args.json)
     if args.async_mode:
         jid = f"wf-{uuid.uuid4().hex[:8]}"
-        r_cfg = load_repo_config(repo_root).data
         repo_id = str((r_cfg.get("project") or {}).get("id") or repo_root.name)
         store = SchedulerStore(args.home)
         store.add_oneshot(
@@ -222,7 +235,7 @@ def _cmd_workflow(args: argparse.Namespace) -> int:
         )
         tick_args = ["tick", "--sync"] + (["--home", str(args.home)] if args.home else [])
         pid = spawn_detached_cli(tick_args)
-        return _emit({"ok": True, "status": "queued", "job_id": jid, "worker_pid": pid}, args.json)
+        return _emit({"ok": True, "status": "queued", "job_id": jid, "worker_pid": pid, "warnings": chk["warnings"]}, args.json)
     res = run_workflow_spec(repo_root=repo_root, spec=spec, home_dir=args.home, trigger_kind="workflow", resume_from=args.resume_from or "")
     return _emit(res, args.json)
 
@@ -392,9 +405,13 @@ def build_parser() -> argparse.ArgumentParser:
         p_run.add_argument(flag, default=default)
     p_run.add_argument("--dry-run", action="store_true")
 
-    p_wf = sub.add_parser("workflow", help="Run ad-hoc multi-step workflows (parallel shards -> synthesize -> cross-agent review)")
+    p_wf = sub.add_parser("workflow", help="Scaffold, validate, and run multi-step workflows (parallel / relay / review)")
     wf_sub = p_wf.add_subparsers(dest="wf_action", required=True)
-    wfr = _add(wf_sub, "run", "Run a workflow spec JSON/YAML file", _cmd_workflow)
+    wfs = _add(wf_sub, "scaffold", "Generate a standard workflow starter spec", _cmd_workflow)
+    wfs.add_argument("--pattern", required=True, choices=("map-reduce", "draft-gate-review", "chunked-batch", "relay"))
+    wfs.add_argument("--id", default="")
+    wfs.add_argument("--out", default="")
+    wfr = _add(wf_sub, "run", "Validate or run a workflow spec JSON/YAML file", _cmd_workflow)
     wfr.add_argument("--repo", default=".")
     wfr.add_argument("--spec", required=True)
     wfr.add_argument("--resume-from", dest="resume_from", default="")

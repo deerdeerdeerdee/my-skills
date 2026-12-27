@@ -1,9 +1,11 @@
-"""Unified Job -> Steps pipeline engine (shell / agent / parallel / review + verify retry & escalation)."""
+"""Unified Job -> Steps pipeline engine (shell / agent / parallel / relay / review + checkpoint resume)."""
 from __future__ import annotations
 
 import concurrent.futures
 import datetime as dt
 import json
+import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -15,13 +17,16 @@ from .process import run_process_tree
 from .prompt_builder import build_prompt
 from .schema import load_machine_config, load_repo_config
 from .store import SchedulerStore
-from .workspace import RunWorkspace, finalize_workspace, prepare_workspace, write_trace
+from .workflow import build_parallel_merge, run_relay_step, validate_workflow_spec
+from .workspace import RunWorkspace, finalize_workspace, prepare_shard_workspace, prepare_workspace, write_trace
+
+
+def _safe_name(val: str, fallback: str = "step") -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(val or "")).strip("_") or fallback
 
 
 def _run_shell_cmd(cmd: str, *, cwd: Path, env_extra: dict[str, str], timeout_seconds: int) -> tuple[int, str, str, float]:
-    rc, stdout, stderr, _, elapsed = run_process_tree(
-        cmd, cwd=cwd, timeout_seconds=timeout_seconds, shell=True, env_extra=env_extra
-    )
+    rc, stdout, stderr, _, elapsed = run_process_tree(cmd, cwd=cwd, timeout_seconds=timeout_seconds, shell=True, env_extra=env_extra)
     return rc, stdout, stderr, elapsed
 
 
@@ -43,78 +48,79 @@ def _load_step_prompt(step: dict[str, Any], repo_root: Path) -> str:
     if str(step.get("prompt") or "").strip():
         return str(step["prompt"])
     pf = Path(str(step["prompt_file"]))
-    full = pf if pf.is_absolute() else (repo_root / pf)
-    return full.read_text(encoding="utf-8-sig")
+    return (pf if pf.is_absolute() else (repo_root / pf)).read_text(encoding="utf-8-sig")
+
+
+def _snapshot_step(ws: RunWorkspace, step_id: str, step_outputs: dict[str, Path], src_path: Path | None = None, payload: Any = None) -> Path | None:
+    snap = ws.artifacts_dir / f"step-{_safe_name(step_id)}.json"
+    if src_path and src_path.is_file():
+        snap.write_bytes(src_path.read_bytes())
+        ws.input_path.write_bytes(src_path.read_bytes())
+        step_outputs[step_id] = snap
+        return snap
+    if payload is not None:
+        raw = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        snap.write_text(raw, encoding="utf-8")
+        step_outputs[step_id] = snap
+        return snap
+    return None
+
+
+def _resolve_inputs(step: dict[str, Any], step_outputs: dict[str, Path]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for dep in step.get("inputs") or []:
+        p = step_outputs.get(str(dep))
+        if p and p.is_file():
+            out[str(dep)] = str(p)
+    return out
 
 
 def run_task(
-    *,
-    repo_root: str | Path,
-    task_id: str,
-    home_dir: str | Path | None = None,
-    trigger_kind: str = "manual",
-    slot_key: str = "",
-    tier_override: str = "",
-    resume_from: str = "",
-    adapters: dict[str, AgentAdapter] | None = None,
-    concurrency_wait_seconds: float | None = None,
-    now_utc: dt.datetime | None = None,
+    *, repo_root: str | Path, task_id: str, home_dir: str | Path | None = None, trigger_kind: str = "manual",
+    slot_key: str = "", tier_override: str = "", resume_from: str = "", adapters: dict[str, AgentAdapter] | None = None,
+    concurrency_wait_seconds: float | None = None, now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Execute a declared task from `<repo>/.agent-scheduler/scheduler.yaml`."""
     r_cfg = load_repo_config(repo_root).data
     root = Path(repo_root).expanduser().resolve()
     task_obj = next((t for t in (r_cfg.get("tasks") or []) if t.get("id") == task_id), None)
     if not isinstance(task_obj, dict):
         raise ValueError(f"Task '{task_id}' not found in {root}/.agent-scheduler/scheduler.yaml")
     return _execute_task_spec(
-        repo_root=root, task_obj=task_obj, home_dir=home_dir, trigger_kind=trigger_kind,
-        slot_key=slot_key, tier_override=tier_override, resume_from=resume_from,
-        adapters=adapters, concurrency_wait_seconds=concurrency_wait_seconds, now_utc=now_utc,
+        repo_root=root, task_obj=task_obj, home_dir=home_dir, trigger_kind=trigger_kind, slot_key=slot_key,
+        tier_override=tier_override, resume_from=resume_from, adapters=adapters,
+        concurrency_wait_seconds=concurrency_wait_seconds, now_utc=now_utc,
     )
 
 
 def run_workflow_spec(
-    *,
-    repo_root: str | Path,
-    spec: dict[str, Any],
-    home_dir: str | Path | None = None,
-    trigger_kind: str = "workflow",
-    resume_from: str = "",
-    adapters: dict[str, AgentAdapter] | None = None,
-    concurrency_wait_seconds: float | None = None,
-    now_utc: dt.datetime | None = None,
+    *, repo_root: str | Path, spec: dict[str, Any], home_dir: str | Path | None = None, trigger_kind: str = "workflow",
+    resume_from: str = "", adapters: dict[str, AgentAdapter] | None = None,
+    concurrency_wait_seconds: float | None = None, now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Execute an ad-hoc multi-step workflow spec (fan-out parallel -> synthesize -> cross-agent review) without editing scheduler.yaml."""
     if not isinstance(spec, dict) or not isinstance(spec.get("steps"), list) or not spec["steps"]:
         raise ValueError("Workflow spec must be an object with a non-empty 'steps' list")
+    root = Path(repo_root).expanduser().resolve()
+    m_cfg, r_cfg = load_machine_config(home_dir).data, load_repo_config(root).data
+    chk = validate_workflow_spec(spec, repo_root=root, machine_cfg=m_cfg, repo_cfg=r_cfg, adapters=adapters)
+    if not chk["ok"]:
+        raise ValueError("Invalid workflow spec: " + "; ".join(chk["errors"]))
     task_obj = dict(spec)
     task_obj.setdefault("id", f"wf-{uuid.uuid4().hex[:6]}")
     return _execute_task_spec(
-        repo_root=Path(repo_root).expanduser().resolve(), task_obj=task_obj, home_dir=home_dir,
-        trigger_kind=trigger_kind, slot_key="", tier_override="", resume_from=resume_from,
-        adapters=adapters, concurrency_wait_seconds=concurrency_wait_seconds, now_utc=now_utc,
+        repo_root=root, task_obj=task_obj, home_dir=home_dir, trigger_kind=trigger_kind, slot_key="",
+        tier_override="", resume_from=resume_from, adapters=adapters,
+        concurrency_wait_seconds=concurrency_wait_seconds, now_utc=now_utc,
     )
 
 
 def _execute_task_spec(
-    *,
-    repo_root: Path,
-    task_obj: dict[str, Any],
-    home_dir: str | Path | None = None,
-    trigger_kind: str = "manual",
-    slot_key: str = "",
-    tier_override: str = "",
-    resume_from: str = "",
-    adapters: dict[str, AgentAdapter] | None = None,
-    concurrency_wait_seconds: float | None = None,
-    now_utc: dt.datetime | None = None,
+    *, repo_root: Path, task_obj: dict[str, Any], home_dir: str | Path | None = None, trigger_kind: str = "manual",
+    slot_key: str = "", tier_override: str = "", resume_from: str = "", adapters: dict[str, AgentAdapter] | None = None,
+    concurrency_wait_seconds: float | None = None, now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    m_cfg = load_machine_config(home_dir).data
-    r_cfg = load_repo_config(repo_root).data
-    store = SchedulerStore(home_dir)
-    root = repo_root
+    m_cfg, r_cfg = load_machine_config(home_dir).data, load_repo_config(repo_root).data
+    store, root = SchedulerStore(home_dir), repo_root
     task_id = str(task_obj.get("id") or "workflow")
-
     repo_id = str((r_cfg.get("project") or {}).get("id") or root.name)
     tz_name = str(task_obj.get("timezone") or (r_cfg.get("project") or {}).get("timezone") or "UTC")
     ws_mode = str(task_obj.get("workspace") or (r_cfg.get("defaults") or {}).get("workspace") or "repo")
@@ -124,26 +130,17 @@ def _execute_task_spec(
     default_tier = tier_override or str(task_obj.get("tier") or "")
     escalate_tier = str(task_obj.get("escalate_tier") or "")
     preload_skills = list(task_obj.get("preload_skills") or [])
+    task_ctx_files = list(task_obj.get("context_files") or [])
+    task_req_mcps = list(task_obj.get("required_mcps") or [])
 
     run_id = f"run-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
-    ws = prepare_workspace(
-        repo_root=root, run_id=run_id, mode=ws_mode,
-        input_data=task_obj.get("input"), explicit_output_path=task_obj.get("output_path"),
-    )
+    ws = prepare_workspace(repo_root=root, run_id=run_id, mode=ws_mode, input_data=task_obj.get("input"), explicit_output_path=task_obj.get("output_path"))
     store.create_run(
-        run_id=run_id,
-        repo_id=repo_id,
-        task_id=task_id,
-        trigger_kind=trigger_kind,
-        slot_key=slot_key,
-        run_dir=str(ws.run_dir),
-        output_path=str(ws.output_path),
-        artifacts_dir=str(ws.artifacts_dir),
-        on_interrupt=str(task_obj.get("on_interrupt") or "abort"),
-        now_utc=now_utc,
+        run_id=run_id, repo_id=repo_id, task_id=task_id, trigger_kind=trigger_kind, slot_key=slot_key,
+        run_dir=str(ws.run_dir), output_path=str(ws.output_path), artifacts_dir=str(ws.artifacts_dir),
+        on_interrupt=str(task_obj.get("on_interrupt") or "abort"), now_utc=now_utc,
     )
 
-    # Load prior succeeded steps for checkpoint resume
     prior_steps: dict[str, dict[str, Any]] = {}
     prior_run_output = ""
     if resume_from:
@@ -169,33 +166,32 @@ def _execute_task_spec(
         ctx_vars: dict[str, Any] = dict(task_obj.get("vars") or {})
         ctx_md = str(task_obj.get("context_md") or "")
         shards: list[dict[str, Any]] = [s for s in (task_obj.get("shards") or []) if isinstance(s, dict)]
+        step_outputs: dict[str, Path] = {}
+        if ws.input_path.is_file():
+            step_outputs["initial"] = ws.input_path
         last_agent_step: dict[str, Any] | None = None
-        last_agent_winner: str = ""
+        last_agent_winner = ""
         step_summaries: list[dict[str, Any]] = []
-
         base_env = {
-            "SCHED_RUN_ID": run_id,
-            "SCHED_REPO_ROOT": str(root),
-            "SCHED_RUN_DIR": str(ws.run_dir),
-            "SCHED_INPUT_PATH": str(ws.input_path),
-            "SCHED_OUTPUT_PATH": str(ws.output_path),
-            "SCHED_ARTIFACTS_DIR": str(ws.artifacts_dir),
+            "SCHED_RUN_ID": run_id, "SCHED_REPO_ROOT": str(root), "SCHED_RUN_DIR": str(ws.run_dir),
+            "SCHED_INPUT_PATH": str(ws.input_path), "SCHED_OUTPUT_PATH": str(ws.output_path), "SCHED_ARTIFACTS_DIR": str(ws.artifacts_dir),
         }
 
         for step in task_obj.get("steps") or []:
-            sid = str(step.get("id") or "step")
-            kind = str(step.get("kind") or "shell")
+            sid, kind = str(step.get("id") or "step"), str(step.get("kind") or "shell")
             step_idle_s = int(step["idle_timeout_seconds"]) if isinstance(step.get("idle_timeout_seconds"), int) else task_idle_s
             step_recover = bool(step.get("allow_timeout_recovery", task_recover))
+            step_ctx_files = list(step.get("context_files") or task_ctx_files)
+            step_req_mcps = list(step.get("required_mcps") if step.get("required_mcps") is not None else task_req_mcps)
+            step_in_map = _resolve_inputs(step, step_outputs)
 
-            # Checkpoint resume: adopt already-succeeded step output from `resume_from` run
             if sid in prior_steps:
                 pst = prior_steps[sid]
                 p_out = str(pst.get("output_path") or prior_run_output)
                 if p_out and Path(p_out).is_file():
                     ws.output_path.parent.mkdir(parents=True, exist_ok=True)
                     ws.output_path.write_bytes(Path(p_out).read_bytes())
-                    ws.input_path.write_bytes(Path(p_out).read_bytes())
+                    _snapshot_step(ws, sid, step_outputs, src_path=ws.output_path)
                 atts = pst.get("attempts") or []
                 if atts and atts[-1].get("agent"):
                     last_agent_winner = str(atts[-1]["agent"])
@@ -209,7 +205,6 @@ def _execute_task_spec(
                 rc, out, err, el = _run_shell_cmd(str(step["cmd"]), cwd=ws.cwd, env_extra=base_env, timeout_seconds=timeout_s)
                 parsed = _try_parse_json(out)
 
-                # Zero-token precheck skip protocol
                 if rc == 0 and isinstance(parsed, dict) and str(parsed.get("action") or "").lower() == "skip":
                     reason = str(parsed.get("reason") or "skipped by precheck")
                     store.finish_step_run(srid, status="skipped", elapsed_seconds=el, now_utc=now_utc)
@@ -223,52 +218,49 @@ def _execute_task_spec(
                         ctx_md = parsed["context_md"]
                     if "input" in parsed:
                         ws.input_path.write_text(json.dumps(parsed["input"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                        _snapshot_step(ws, sid, step_outputs, payload=parsed["input"])
+                    elif parsed:
+                        _snapshot_step(ws, sid, step_outputs, payload=parsed)
                     if isinstance(parsed.get("shards"), list):
                         shards = [s for s in parsed["shards"] if isinstance(s, dict)]
 
                 verify_failed = (rc != 0) or (isinstance(parsed, dict) and parsed.get("ok") is False)
                 if not verify_failed:
-                    store.finish_step_run(srid, status="succeeded", elapsed_seconds=el, now_utc=now_utc)
+                    snap_p = str(step_outputs[sid]) if sid in step_outputs else ""
+                    store.finish_step_run(srid, status="succeeded", output_path=snap_p, elapsed_seconds=el, now_utc=now_utc)
                     step_summaries.append({"step_id": sid, "kind": "shell", "status": "succeeded"})
                     continue
 
-                # Verification failed -> retry previous agent step with appended errors, then optionally escalate
                 errs = list(parsed.get("errors") or []) if isinstance(parsed, dict) else [err.strip() or out.strip() or f"exit={rc}"]
                 store.finish_step_run(srid, status="failed", error_summary="; ".join(errs), elapsed_seconds=el, now_utc=now_utc)
 
                 retries = int(step.get("retry_on_fail") or 0)
                 recovered = False
                 if last_agent_step is not None and (retries > 0 or escalate_tier):
-                    retry_plans: list[tuple[str, int]] = []
                     active_tier = str(last_agent_step.get("tier") or default_tier)
-                    for r_idx in range(1, retries + 1):
-                        retry_plans.append((active_tier, r_idx))
+                    retry_plans = [(active_tier, i) for i in range(1, retries + 1)]
                     if escalate_tier and escalate_tier != active_tier:
                         retry_plans.append((escalate_tier, retries + 1))
-
                     for retry_tier, r_idx in retry_plans:
                         tier_hint = str(((r_cfg.get("tiers") or {}).get(retry_tier) or {}).get("prompt_hint") or "")
                         retry_prompt = build_prompt(
-                            base_prompt=_load_step_prompt(last_agent_step, root),
-                            ws=ws,
-                            tier_prompt_hint=tier_hint,
+                            base_prompt=_load_step_prompt(last_agent_step, root), ws=ws, tier_prompt_hint=tier_hint,
                             preload_skills=list(last_agent_step.get("preload_skills") or preload_skills),
-                            dynamic_vars=ctx_vars,
-                            dynamic_context_md=ctx_md,
-                            retry_errors=errs,
-                            now_utc=now_utc,
-                            timezone_name=tz_name,
+                            context_files=list(last_agent_step.get("context_files") or task_ctx_files),
+                            output_contract=last_agent_step.get("output_contract"), step_inputs=_resolve_inputs(last_agent_step, step_outputs),
+                            dynamic_vars=ctx_vars, dynamic_context_md=ctx_md, retry_errors=errs, now_utc=now_utc, timezone_name=tz_name,
                         )
                         re_res = execute_tier_step(
                             store=store, machine_cfg=m_cfg, repo_cfg=r_cfg, run_id=run_id,
-                            step_id=str(last_agent_step.get("id") or "agent"), tier_name=retry_tier,
-                            prompt_text=retry_prompt, ws=ws, timeout_seconds=timeout_s,
-                            retry_index=r_idx, output_contract=last_agent_step.get("output_contract"),
+                            step_id=str(last_agent_step.get("id") or "agent"), tier_name=retry_tier, prompt_text=retry_prompt, ws=ws,
+                            timeout_seconds=timeout_s, retry_index=r_idx, output_contract=last_agent_step.get("output_contract"),
+                            required_mcps=list(last_agent_step.get("required_mcps") or task_req_mcps),
                             adapters=adapter_map, concurrency_wait_seconds=concurrency_wait_seconds, now_utc=now_utc,
                         )
                         if not re_res["ok"]:
                             continue
                         last_agent_winner = str((re_res.get("winner") or {}).get("agent") or last_agent_winner)
+                        _snapshot_step(ws, str(last_agent_step.get("id") or "agent"), step_outputs, src_path=ws.output_path)
                         srid2 = store.create_step_run(run_id=run_id, step_id=sid, kind="shell", retry_index=r_idx, now_utc=now_utc)
                         rc2, out2, err2, el2 = _run_shell_cmd(str(step["cmd"]), cwd=ws.cwd, env_extra=base_env, timeout_seconds=timeout_s)
                         p2 = _try_parse_json(out2)
@@ -281,46 +273,31 @@ def _execute_task_spec(
                         store.finish_step_run(srid2, status="failed", error_summary="; ".join(errs), elapsed_seconds=el2, now_utc=now_utc)
 
                 if not recovered:
-                    fail_msg = f"step '{sid}' failed: {'; '.join(errs)}"
-                    return _finalize_failure(store, r_cfg, root, ws, run_id, repo_id, task_id, fail_msg, step_summaries, t0, now_utc)
+                    return _finalize_failure(store, r_cfg, root, ws, run_id, repo_id, task_id, f"step '{sid}' failed: {'; '.join(errs)}", step_summaries, t0, now_utc)
 
             elif kind in ("agent", "review"):
                 step_tier = str(step.get("tier") or default_tier)
-                forbid: set[str] = set()
-                for fa in step.get("forbid_agents") or ([step["forbid_agent"]] if step.get("forbid_agent") else []):
-                    val = last_agent_winner if str(fa).strip() == "$prev.agent" else str(fa).strip()
-                    if val:
-                        forbid.add(val)
-
+                forbid = {last_agent_winner if str(fa).strip() == "$prev.agent" else str(fa).strip() for fa in (step.get("forbid_agents") or ([step["forbid_agent"]] if step.get("forbid_agent") else [])) if str(fa).strip()}
+                forbid.discard("")
                 tier_hint = str(((r_cfg.get("tiers") or {}).get(step_tier) or {}).get("prompt_hint") or "")
                 step_to = int(step.get("timeout_seconds") or timeout_s)
                 assembled = build_prompt(
-                    base_prompt=_load_step_prompt(step, root),
-                    ws=ws,
-                    tier_prompt_hint=tier_hint,
-                    preload_skills=list(step.get("preload_skills") or preload_skills),
-                    dynamic_vars=ctx_vars,
-                    dynamic_context_md=ctx_md,
-                    timeout_seconds=step_to,
-                    now_utc=now_utc,
-                    timezone_name=tz_name,
+                    base_prompt=_load_step_prompt(step, root), ws=ws, tier_prompt_hint=tier_hint,
+                    preload_skills=list(step.get("preload_skills") or preload_skills), context_files=step_ctx_files,
+                    output_contract=step.get("output_contract"), step_inputs=step_in_map, role_hint=str(step.get("role_hint") or ""),
+                    dynamic_vars=ctx_vars, dynamic_context_md=ctx_md, timeout_seconds=step_to, now_utc=now_utc, timezone_name=tz_name,
                 )
                 a_res = execute_tier_step(
-                    store=store, machine_cfg=m_cfg, repo_cfg=r_cfg, run_id=run_id,
-                    step_id=sid, tier_name=step_tier, prompt_text=assembled, ws=ws,
-                    timeout_seconds=step_to,
-                    forbid_agents=forbid, output_contract=step.get("output_contract"),
-                    adapters=adapter_map, concurrency_wait_seconds=concurrency_wait_seconds,
+                    store=store, machine_cfg=m_cfg, repo_cfg=r_cfg, run_id=run_id, step_id=sid, tier_name=step_tier,
+                    prompt_text=assembled, ws=ws, timeout_seconds=step_to, forbid_agents=forbid, required_mcps=step_req_mcps,
+                    output_contract=step.get("output_contract"), adapters=adapter_map, concurrency_wait_seconds=concurrency_wait_seconds,
                     kind=kind, allow_timeout_recovery=step_recover, idle_timeout_seconds=step_idle_s, now_utc=now_utc,
                 )
                 if not a_res["ok"]:
-                    fail_st = str(a_res.get("status") or "failed")
-                    return _finalize_failure(store, r_cfg, root, ws, run_id, repo_id, task_id, str(a_res.get("error") or "agent step failed"), step_summaries, t0, now_utc, final_status=fail_st)
+                    return _finalize_failure(store, r_cfg, root, ws, run_id, repo_id, task_id, str(a_res.get("error") or "agent step failed"), step_summaries, t0, now_utc, final_status=str(a_res.get("status") or "failed"))
                 last_agent_step = step
                 last_agent_winner = str((a_res.get("winner") or {}).get("agent") or "")
-                # Feed this step's structured output forward as next step's INPUT_PATH
-                if ws.output_path.is_file():
-                    ws.input_path.write_bytes(ws.output_path.read_bytes())
+                _snapshot_step(ws, sid, step_outputs, src_path=ws.output_path)
                 step_summaries.append({"step_id": sid, "kind": kind, "status": a_res["status"], "winner": a_res.get("winner")})
                 if a_res.get("status") == "needs_human":
                     store.finish_run(run_id, status="needs_human", summary="Paused for human verification", elapsed_seconds=time.monotonic() - t0, now_utc=now_utc)
@@ -331,41 +308,104 @@ def _execute_task_spec(
                 max_workers = max(1, int(step.get("max_workers") or 3))
                 items = step.get("shards") or shards or [{"id": "w1", "input": {}}]
                 base_p = _load_step_prompt(step, root)
-                tier_hint = str(((r_cfg.get("tiers") or {}).get(step_tier) or {}).get("prompt_hint") or "")
-                shard_to = int(step.get("timeout_seconds") or timeout_s)
+                default_sh_mode = str(step.get("workspace") or "repo")
+                prog_lock, prog_state = threading.Lock(), {"done": 0, "active": 0, "total": len(items)}
+
+                def _emit_par_prog() -> None:
+                    with prog_lock:
+                        txt = f"并发 {sid}：已完成 {prog_state['done']}/{prog_state['total']} · 运行中 {prog_state['active']} 路"
+                    try:
+                        store.update_run_progress(run_id, txt)
+                    except Exception:
+                        pass
 
                 def _run_shard(idx_item: tuple[int, dict[str, Any]]) -> dict[str, Any]:
                     idx, sh = idx_item
                     sh_id = str(sh.get("id") or f"w{idx}")
-                    sh_ws = prepare_workspace(repo_root=root, run_id=f"{run_id}-{sh_id}", mode="repo", input_data=sh.get("input", sh))
+                    sh_key = f"{sid}:{sh_id}"
+                    sh_mode = str(sh.get("workspace") or default_sh_mode)
+                    sh_ws = prepare_shard_workspace(parent_ws=ws, step_id=sid, shard_id=sh_id, mode=sh_mode, input_data=sh.get("input", sh))
+                    if sh_key in prior_steps:
+                        p_out = Path(str(prior_steps[sh_key].get("output_path") or ""))
+                        if p_out.is_file():
+                            try:
+                                parsed_prev = json.loads(p_out.read_text(encoding="utf-8-sig"))
+                                sh_ws.output_path.write_bytes(p_out.read_bytes())
+                                srid_r = store.create_step_run(run_id=run_id, step_id=sh_key, kind="parallel", tier_used=str(prior_steps[sh_key].get("tier_used") or step_tier), now_utc=now_utc)
+                                store.finish_step_run(srid_r, status="succeeded", output_path=str(sh_ws.output_path), elapsed_seconds=0.0, now_utc=now_utc)
+                                with prog_lock:
+                                    prog_state["done"] += 1
+                                _emit_par_prog()
+                                return {"shard_id": sh_id, "ok": True, "resumed": True, "output_path": str(sh_ws.output_path), "output": parsed_prev, "error": ""}
+                            except Exception:
+                                pass
+
+                    sh_tier = str(sh.get("tier") or step_tier)
+                    sh_to = int(sh.get("timeout_seconds") or step.get("timeout_seconds") or timeout_s)
+                    sh_idle = int(sh["idle_timeout_seconds"]) if isinstance(sh.get("idle_timeout_seconds"), int) else step_idle_s
+                    sh_skills = list(sh.get("preload_skills") if sh.get("preload_skills") is not None else (step.get("preload_skills") or preload_skills))
+                    sh_mcps = list(sh.get("required_mcps") if sh.get("required_mcps") is not None else step_req_mcps)
+                    tier_hint = str(((r_cfg.get("tiers") or {}).get(sh_tier) or {}).get("prompt_hint") or "")
                     p_txt = build_prompt(
-                        base_prompt=base_p, ws=sh_ws, tier_prompt_hint=tier_hint,
-                        preload_skills=list(step.get("preload_skills") or preload_skills),
+                        base_prompt=base_p, ws=sh_ws, tier_prompt_hint=tier_hint, preload_skills=sh_skills,
+                        context_files=step_ctx_files, output_contract=step.get("output_contract"), execution_mode="parallel",
+                        step_inputs=step_in_map, role_hint=str(sh.get("role_hint") or ""),
                         dynamic_vars={**ctx_vars, "shard_id": sh_id}, dynamic_context_md=ctx_md,
-                        timeout_seconds=shard_to, now_utc=now_utc, timezone_name=tz_name,
+                        timeout_seconds=sh_to, now_utc=now_utc, timezone_name=tz_name,
                     )
-                    res = execute_tier_step(
-                        store=store, machine_cfg=m_cfg, repo_cfg=r_cfg, run_id=run_id,
-                        step_id=f"{sid}:{sh_id}", tier_name=step_tier, prompt_text=p_txt, ws=sh_ws,
-                        timeout_seconds=shard_to, output_contract=step.get("output_contract"),
-                        adapters=adapter_map, concurrency_wait_seconds=concurrency_wait_seconds,
-                        kind="parallel", allow_timeout_recovery=step_recover, idle_timeout_seconds=step_idle_s, now_utc=now_utc,
-                    )
+                    with prog_lock:
+                        prog_state["active"] += 1
+                    _emit_par_prog()
+                    try:
+                        res = execute_tier_step(
+                            store=store, machine_cfg=m_cfg, repo_cfg=r_cfg, run_id=run_id, step_id=sh_key,
+                            tier_name=sh_tier, prompt_text=p_txt, ws=sh_ws, timeout_seconds=sh_to, required_mcps=sh_mcps,
+                            output_contract=step.get("output_contract"), adapters=adapter_map,
+                            concurrency_wait_seconds=concurrency_wait_seconds, kind="parallel",
+                            allow_timeout_recovery=step_recover, idle_timeout_seconds=sh_idle,
+                            progress_callback=lambda _: _emit_par_prog(), now_utc=now_utc,
+                        )
+                    finally:
+                        with prog_lock:
+                            prog_state["active"] = max(0, prog_state["active"] - 1)
+                            prog_state["done"] += 1
+                        _emit_par_prog()
                     return {"shard_id": sh_id, "ok": res["ok"], "output_path": str(sh_ws.output_path), "output": res.get("output_json"), "error": res.get("error", "")}
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
                     shard_results = list(pool.map(_run_shard, enumerate(items, 1)))
-                ok_count = sum(1 for r in shard_results if r["ok"])
                 min_ok = max(1, int(step.get("min_ok_shards") or 1))
-                merged = json.dumps({"status": "OK" if ok_count >= min_ok else "FAILED", "ok_shards": ok_count, "total_shards": len(items), "shards": shard_results}, ensure_ascii=False, indent=2) + "\n"
-                ws.output_path.write_text(merged, encoding="utf-8")
-                ws.input_path.write_text(merged, encoding="utf-8")
-                if ok_count < min_ok:
+                merged_obj = build_parallel_merge(shard_results, min_ok=min_ok)
+                merged_txt = json.dumps(merged_obj, ensure_ascii=False, indent=2) + "\n"
+                ws.output_path.write_text(merged_txt, encoding="utf-8")
+                snap = _snapshot_step(ws, sid, step_outputs, src_path=ws.output_path)
+                if merged_obj["ok_shards"] < min_ok:
                     err = " | ".join(f"{r['shard_id']}: {r['error']}" for r in shard_results if not r["ok"])
                     return _finalize_failure(store, r_cfg, root, ws, run_id, repo_id, task_id, err, step_summaries, t0, now_utc)
                 srid_p = store.create_step_run(run_id=run_id, step_id=sid, kind="parallel", tier_used=step_tier, now_utc=now_utc)
-                store.finish_step_run(srid_p, status="succeeded", output_path=str(ws.output_path), elapsed_seconds=time.monotonic() - t0, now_utc=now_utc)
-                step_summaries.append({"step_id": sid, "kind": "parallel", "status": "succeeded", "ok_shards": ok_count, "total_shards": len(items)})
+                store.finish_step_run(srid_p, status="succeeded", output_path=str(snap or ws.output_path), elapsed_seconds=time.monotonic() - t0, now_utc=now_utc)
+                step_summaries.append({"step_id": sid, "kind": "parallel", "status": "succeeded", "merge_mode": merged_obj["merge_mode"], "ok_shards": merged_obj["ok_shards"], "total_shards": len(items)})
+
+            elif kind == "relay":
+                rel_res = run_relay_step(
+                    step=step, sid=sid, base_prompt=_load_step_prompt(step, root), store=store, m_cfg=m_cfg, r_cfg=r_cfg,
+                    ws=ws, run_id=run_id, default_tier=default_tier, escalate_tier=escalate_tier, preload_skills=preload_skills,
+                    step_ctx_files=step_ctx_files, step_req_mcps=step_req_mcps, step_in_map=step_in_map, ctx_vars=ctx_vars,
+                    ctx_md=ctx_md, timeout_s=timeout_s, step_idle_s=step_idle_s, step_recover=step_recover, tz_name=tz_name,
+                    base_env=base_env, prior_steps=prior_steps, adapter_map=adapter_map,
+                    concurrency_wait_seconds=concurrency_wait_seconds, now_utc=now_utc, try_parse_json=_try_parse_json,
+                )
+                if not rel_res["ok"]:
+                    return _finalize_failure(store, r_cfg, root, ws, run_id, repo_id, task_id, str(rel_res["error"]), step_summaries, t0, now_utc)
+                last_agent_winner = str(rel_res.get("last_winner") or last_agent_winner)
+                ws.output_path.write_text(json.dumps(rel_res["payload"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                snap = _snapshot_step(ws, sid, step_outputs, src_path=ws.output_path)
+                if rel_res["status"] == "needs_human":
+                    store.finish_run(run_id, status="needs_human", summary=f"Relay '{sid}' paused at baton '{rel_res.get('baton_id')}' for human action", elapsed_seconds=time.monotonic() - t0, now_utc=now_utc)
+                    return {"ok": True, "run_id": run_id, "status": "needs_human", "output_path": str(ws.output_path), "steps": step_summaries}
+                srid_rel = store.create_step_run(run_id=run_id, step_id=sid, kind="relay", tier_used=str(rel_res.get("step_tier") or default_tier), now_utc=now_utc)
+                store.finish_step_run(srid_rel, status="succeeded", output_path=str(snap or ws.output_path), elapsed_seconds=time.monotonic() - t0, now_utc=now_utc)
+                step_summaries.append({"step_id": sid, "kind": "relay", "status": "succeeded", "completed_batons": rel_res["completed_batons"], "stopped_early": rel_res["stopped_early"]})
 
         elapsed = time.monotonic() - t0
         ws_meta = finalize_workspace(ws)
@@ -384,37 +424,16 @@ def _execute_task_spec(
 
 
 def _finalize_failure(
-    store: SchedulerStore,
-    r_cfg: dict[str, Any],
-    root: Path,
-    ws: RunWorkspace,
-    run_id: str,
-    repo_id: str,
-    task_id: str,
-    error: str,
-    step_summaries: list[dict[str, Any]],
-    t0: float,
-    now_utc: dt.datetime | None,
-    *,
-    final_status: str = "failed",
+    store: SchedulerStore, r_cfg: dict[str, Any], root: Path, ws: RunWorkspace, run_id: str, repo_id: str,
+    task_id: str, error: str, step_summaries: list[dict[str, Any]], t0: float, now_utc: dt.datetime | None, *, final_status: str = "failed",
 ) -> dict[str, Any]:
     elapsed = time.monotonic() - t0
     store.finish_run(run_id, status=final_status, summary=error, elapsed_seconds=elapsed, now_utc=now_utc)
     defaults = r_cfg.get("defaults") or {}
     streak = store.recent_consecutive_failures(repo_id, task_id, include_deferred_quota=(final_status == "deferred_quota"))
-    alert_threshold = int(defaults.get("consecutive_failures_alert") or 3)
     hook_cmd = str(defaults.get("on_failure_cmd") or "").strip()
-    if hook_cmd and streak >= alert_threshold:
-        _run_shell_cmd(
-            hook_cmd,
-            cwd=root,
-            env_extra={"SCHED_RUN_ID": run_id, "SCHED_TASK_ID": task_id, "SCHED_ERROR": error[:500], "SCHED_STREAK": str(streak), "SCHED_STATUS": final_status},
-            timeout_seconds=60,
-        )
-    out = {
-        "ok": False, "run_id": run_id, "repo_id": repo_id, "task_id": task_id, "status": final_status,
-        "elapsed_seconds": round(elapsed, 3), "run_dir": str(ws.run_dir), "summary": error,
-        "consecutive_failures": streak, "steps": step_summaries,
-    }
+    if hook_cmd and streak >= int(defaults.get("consecutive_failures_alert") or 3):
+        _run_shell_cmd(hook_cmd, cwd=root, env_extra={"SCHED_RUN_ID": run_id, "SCHED_TASK_ID": task_id, "SCHED_ERROR": error[:500], "SCHED_STREAK": str(streak), "SCHED_STATUS": final_status}, timeout_seconds=60)
+    out = {"ok": False, "run_id": run_id, "repo_id": repo_id, "task_id": task_id, "status": final_status, "elapsed_seconds": round(elapsed, 3), "run_dir": str(ws.run_dir), "summary": error, "consecutive_failures": streak, "steps": step_summaries}
     write_trace(ws, out)
     return out

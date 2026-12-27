@@ -34,7 +34,7 @@ Write a compact internal **Research Brief** (4–6 bullets) before searching:
 Follow [references/tool-routing-and-citation.md](references/tool-routing-and-citation.md) to probe available search/fetch tools in the current runtime (prefer local unified web gateways and host-native zero-cost tools first; never invent CLI calls or require paid scraper keys if absent).
 
 Adapt orchestration to host capabilities cleanly:
-- **Local `agent-scheduler` available for `Exhaustive` / heavy multi-angle runs**: Prefer dispatching a 3-stage `agent-scheduler workflow run --spec <job.json> --async` pipeline (`parallel` `bulk` shards for clean per-angle discovery -> `pro` synthesis with `--idle-timeout 480` -> `review` with `forbid_agent: "$prev.agent"` for blind citation/contrarian audit), keeping the interactive session clean and resuming via `--resume-from <run_id>` if a late step fails.
+- **Local `agent-scheduler` available for `Exhaustive` / heavy multi-angle runs**: Prefer scaffolding and dispatching a 3-stage `agent-scheduler workflow scaffold --pattern map-reduce` -> `workflow run --spec <job.json> --dry-run` -> `--async` pipeline (`parallel` `bulk` shards for clean per-angle discovery -> `pro` synthesis with `--idle-timeout 480` -> `review` with `forbid_agent: "$prev.agent"` and `inputs: ["gather", "synth"]` so the blind reviewer cross-checks raw shard evidence against the synthesized draft), resuming failed shards/steps via `--resume-from <run_id>`.
 - **Parallel subagents available**: Dispatch read-only research workers concurrently — one per perspective — each operating in its own clean context.
 - **Single-session or subagent-restricted**: Execute the exact same perspectives sequentially in bounded batches, purging irrelevant boilerplate as you go.
 

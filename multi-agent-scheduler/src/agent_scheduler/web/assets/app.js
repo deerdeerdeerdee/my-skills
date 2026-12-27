@@ -15,6 +15,7 @@ let TASK_CAT = "all";
 let TASK_STATUS = "all";
 let TASK_QUERY = "";
 let RUN_STATUS_FILTER = "all";
+let RUN_SOURCE_FILTER = "all";
 let RUN_TASK_FILTER = "all";
 let RUN_QUERY = "";
 let RUN_PAGE = 1;
@@ -198,6 +199,7 @@ async function loadRunsPage(page = 1) {
       page_size: String(RUN_PAGE_SIZE),
     });
     if (RUN_STATUS_FILTER !== "all") qs.set("status", RUN_STATUS_FILTER);
+    if (RUN_SOURCE_FILTER !== "all") qs.set("trigger", RUN_SOURCE_FILTER);
     if (RUN_TASK_FILTER !== "all") qs.set("task", RUN_TASK_FILTER);
     if (RUN_QUERY.trim()) qs.set("q", RUN_QUERY.trim());
     RUNS_PAGED = await api("/api/runs?" + qs.toString());
@@ -805,12 +807,17 @@ function renderRuns(el) {
           `<button type="button" class="chip ${RUN_STATUS_FILTER === v ? "active" : ""}" onclick="RUN_STATUS_FILTER='${v}';loadRunsPage(1)">${l}</button>`
         ).join("")}
       </div>
+      <div class="chip-group">
+        ${[["all", "全部来源"], ["scheduled", "定时常规"], ["workflow", "工作流"]].map(([v, l]) =>
+          `<button type="button" class="chip ${RUN_SOURCE_FILTER === v ? "active" : ""}" onclick="RUN_SOURCE_FILTER='${v}';loadRunsPage(1)">${l}</button>`
+        ).join("")}
+      </div>
       <div style="flex:1"></div>
-      <select aria-label="按任务筛选" onchange="RUN_TASK_FILTER=this.value;loadRunsPage(1)">
+      <select aria-label="按任务筛选" style="max-width:175px" onchange="RUN_TASK_FILTER=this.value;loadRunsPage(1)">
         <option value="all">全部任务</option>
         ${tasks.map(t => `<option value="${esc(t.id)}" ${RUN_TASK_FILTER === t.id ? "selected" : ""}>${esc(t.name || t.id)}</option>`).join("")}
       </select>
-      <input type="search" class="search-input" style="min-width:190px" placeholder="搜 Run ID / 摘要…" value="${esc(RUN_QUERY)}" onkeydown="if(event.key==='Enter'){RUN_QUERY=this.value;loadRunsPage(1)}" oninput="RUN_QUERY=this.value" />
+      <input type="search" class="search-input" style="width:155px;min-width:130px" placeholder="搜 Run ID / 摘要…" value="${esc(RUN_QUERY)}" onkeydown="if(event.key==='Enter'){RUN_QUERY=this.value;loadRunsPage(1)}" oninput="RUN_QUERY=this.value" />
       <button type="button" class="btn btn-sm" onclick="loadRunsPage(1)">查询</button>
     </div>
 
@@ -833,7 +840,7 @@ function renderRuns(el) {
             return `<tr class="clickable" onclick="openRunDrawer('${esc(r.run_id)}')">
               <td class="num" style="white-space:nowrap">${fmtTime(r.started_at_utc, { withDate: true })}</td>
               <th>
-                <div class="cell-title">${esc(t.name || r.task_id)}</div>
+                <div class="cell-title">${esc(t.name || r.task_id)}${r.trigger_kind === "workflow" ? ` <span class="pill tier">工作流</span>` : (!tMap[r.task_id] ? ` <span class="pill">临时</span>` : "")}</div>
                 <div class="cell-id">${esc(r.run_id)}</div>
               </th>
               <td>
@@ -1143,33 +1150,82 @@ async function openRunDrawer(runId) {
     const { run } = await api("/api/runs/" + encodeURIComponent(runId));
     const t = getTaskMap()[run.task_id] || {};
     const sm = statusMeta(run.status);
-    const stepsHtml = (run.steps || []).map(st => {
+    const renderAttempts = st => {
       const atts = st.attempts || [];
+      return atts.map(a => {
+        const isOk = a.exit_code === 0;
+        return `<div class="attempt-card ${isOk ? "ok" : "bad"}">
+          <div class="attempt-top">
+            <div>
+              <strong>顺位 #${a.seq} · ${AGENT_LABELS[a.agent] || a.agent}</strong>
+              <span class="mono" style="margin-left:6px">${esc(a.model)}</span>
+              ${a.effort ? `<span class="effort-tag" style="margin-left:4px">${esc(a.effort)}</span>` : ""}
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span class="pill ${isOk ? "ok" : "bad"}">${isOk ? (a.error_kind === "recovered_timeout" ? "超时抢救成功" : "成功") : (a.error_kind || `exit ${a.exit_code}`)}</span>
+              <span class="muted num">${fmtDur(a.elapsed_seconds)}</span>
+            </div>
+          </div>
+          ${a.raw_error ? `<div class="attempt-err">${esc(a.raw_error)}</div>` : ""}
+        </div>`;
+      }).join("") || `<div class="muted">（Shell 步骤，无模型顺位尝试）${st.error_summary ? `：${esc(st.error_summary)}` : ""}</div>`;
+    };
+
+    const groupedChildren = {};
+    const topSteps = [];
+    for (const st of (run.steps || [])) {
+      const idx = String(st.step_id || "").indexOf(":");
+      if (idx > 0 && (st.kind === "parallel" || st.kind === "relay")) {
+        const parentId = st.step_id.slice(0, idx);
+        (groupedChildren[parentId] = groupedChildren[parentId] || []).push(st);
+      } else {
+        topSteps.push(st);
+      }
+    }
+    const parentIdsSeen = new Set(topSteps.map(s => s.step_id));
+    for (const [pid, kids] of Object.entries(groupedChildren)) {
+      if (!parentIdsSeen.has(pid)) {
+        const anyFail = kids.some(k => k.status !== "succeeded");
+        topSteps.push({ step_id: pid, kind: kids[0].kind, tier_used: kids[0].tier_used, status: anyFail ? "failed" : "running", elapsed_seconds: 0, attempts: [] });
+      }
+    }
+
+    const stepsHtml = topSteps.map(st => {
+      const kids = groupedChildren[st.step_id] || [];
+      if (kids.length) {
+        const okN = kids.filter(k => k.status === "succeeded").length;
+        const hasFail = kids.some(k => k.status !== "succeeded");
+        const modeLbl = st.kind === "relay" ? "接力棒次" : "并发分片";
+        return `
+          <details class="disclosure" ${hasFail ? "open" : ""}>
+            <summary>
+              <span><strong>步骤：${esc(st.step_id)}</strong> · ${modeLbl} ${okN}/${kids.length} 成功</span>
+              <span class="pill ${hasFail ? "bad" : "ok"}">${hasFail ? "有异常（已展开）" : "全部通过"}</span>
+            </summary>
+            <div style="padding:10px 12px;display:flex;flex-direction:column;gap:10px">
+              ${kids.map(k => {
+                const ksm = statusMeta(k.status);
+                return `<div style="border-left:2px solid var(--border);padding-left:10px">
+                  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+                    <span class="mono" style="font-size:12px"><strong>${esc(k.step_id.split(":").slice(1).join(":"))}</strong></span>
+                    <div style="display:flex;align-items:center;gap:6px">
+                      <span class="pill ${ksm.cls}">${ksm.label}</span>
+                      <span class="muted num">${fmtDur(k.elapsed_seconds)}</span>
+                    </div>
+                  </div>
+                  <div style="display:flex;flex-direction:column;gap:6px">${renderAttempts(k)}</div>
+                </div>`;
+              }).join("")}
+            </div>
+          </details>`;
+      }
       return `
         <div>
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
             <strong>步骤：${esc(st.step_id)}</strong>
             <span class="muted">档位 ${esc(st.tier_used || "shell")} · 耗时 ${fmtDur(st.elapsed_seconds)}</span>
           </div>
-          <div style="display:flex;flex-direction:column;gap:8px">
-            ${atts.map(a => {
-              const isOk = a.exit_code === 0;
-              return `<div class="attempt-card ${isOk ? "ok" : "bad"}">
-                <div class="attempt-top">
-                  <div>
-                    <strong>顺位 #${a.seq} · ${AGENT_LABELS[a.agent] || a.agent}</strong>
-                    <span class="mono" style="margin-left:6px">${esc(a.model)}</span>
-                    ${a.effort ? `<span class="effort-tag" style="margin-left:4px">${esc(a.effort)}</span>` : ""}
-                  </div>
-                  <div style="display:flex;align-items:center;gap:6px">
-                    <span class="pill ${isOk ? "ok" : "bad"}">${isOk ? (a.error_kind === "recovered_timeout" ? "超时抢救成功" : "成功") : (a.error_kind || `exit ${a.exit_code}`)}</span>
-                    <span class="muted num">${fmtDur(a.elapsed_seconds)}</span>
-                  </div>
-                </div>
-                ${a.raw_error ? `<div class="attempt-err">${esc(a.raw_error)}</div>` : ""}
-              </div>`;
-            }).join("") || `<div class="muted">（Shell 步骤，无模型顺位尝试）${st.error_summary ? `：${esc(st.error_summary)}` : ""}</div>`}
-          </div>
+          <div style="display:flex;flex-direction:column;gap:8px">${renderAttempts(st)}</div>
         </div>`;
     }).join("");
 

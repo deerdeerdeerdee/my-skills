@@ -276,13 +276,21 @@ class SchedulerStore:
             conn.execute("UPDATE runs SET progress_text=? WHERE run_id=? AND status='running'", (progress_text[:200], run_id))
 
     def list_runs_paginated(
-        self, *, repo_id: str = "", task_id: str = "", status: str = "", query: str = "", page: int = 1, page_size: int = 25,
+        self, *, repo_id: str = "", task_id: str = "", status: str = "", trigger_kind: str = "", query: str = "", page: int = 1, page_size: int = 25,
     ) -> dict[str, Any]:
         self.reconcile_dead_owners()
         ps = max(5, min(100, int(page_size)))
         pg = max(1, int(page))
         clauses = [f"{c}=?" for c, v in (("repo_id", repo_id), ("task_id", task_id), ("status", status)) if v]
         params: list[Any] = [v for v in (repo_id, task_id, status) if v]
+        tk = (trigger_kind or "").strip().lower()
+        if tk == "scheduled":
+            clauses.append("trigger_kind != 'workflow'")
+        elif tk == "adhoc":
+            clauses.append("trigger_kind IN ('workflow','exec','oneshot')")
+        elif tk:
+            clauses.append("trigger_kind=?")
+            params.append(tk)
         if query.strip():
             like = f"%{query.strip()}%"
             clauses.append("(task_id LIKE ? OR run_id LIKE ? OR summary LIKE ?)")

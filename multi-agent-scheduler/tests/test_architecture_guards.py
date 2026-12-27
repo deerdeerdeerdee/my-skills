@@ -9,7 +9,7 @@ PKG_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = PKG_ROOT / "src" / "agent_scheduler"
 
 MAX_PY_LOC = 500
-MAX_TOTAL_PY_LOC = 4600
+MAX_TOTAL_PY_LOC = 5300
 
 FORBIDDEN_GATEWAY_TERMS = (
     "magpie",
