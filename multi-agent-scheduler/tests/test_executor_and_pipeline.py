@@ -120,6 +120,39 @@ class ExecutorAndPipelineTests(unittest.TestCase):
             self.assertFalse(res3["ok"])
             self.assertEqual(res3["status"], "failed")
 
+            # Opt-in timeout recovery salvages valid contract-passing OUTPUT_PATH JSON
+            res3_rec = exec_tier(
+                repo_root=repo, tier_name="bulk", prompt_text="Return JSON",
+                home_dir=home, explicit_output_path=out_file,
+                output_contract={"required_keys": ["status", "val"]}, adapters=strict_adapters,
+                allow_timeout_recovery=True,
+            )
+            self.assertTrue(res3_rec["ok"])
+            self.assertEqual(res3_rec["winner"]["agent"], "dsh")
+
+            # Budget splitting: when backup candidate exists, attempt 1 gets <= 65% of total timeout
+            seen_budgets: list[int] = []
+            def record_budget_fail(req: RunRequest) -> RunResult:
+                seen_budgets.append(req.timeout_seconds)
+                return RunResult(False, "", "s1", -1, 1.0, "timeout", "timed out")
+            def record_budget_ok(req: RunRequest) -> RunResult:
+                seen_budgets.append(req.timeout_seconds)
+                return RunResult(True, '{"status":"OK","val":9}', "s2", 0, 1.0)
+            budget_adapters = {
+                "dsh": _FakeAdapter("dsh", record_budget_fail),
+                "codex": _FakeAdapter("codex", record_budget_ok),
+                "claude": _FakeAdapter("claude", record_budget_ok),
+                "agy": _FakeAdapter("agy", record_budget_ok),
+            }
+            res_b = exec_tier(
+                repo_root=repo, tier_name="bulk", prompt_text="Return JSON",
+                home_dir=home, timeout_seconds=600, adapters=budget_adapters,
+            )
+            self.assertTrue(res_b["ok"])
+            self.assertEqual(len(seen_budgets), 2)
+            self.assertLessEqual(seen_budgets[0], 400)
+            self.assertGreaterEqual(seen_budgets[1], 180)
+
             # All attempts hitting auth_or_quota MUST return status='deferred_quota' (not generic failed)
             quota_adapters = {
                 "dsh": _FakeAdapter("dsh", lambda req: RunResult(False, "", "", 1, 0.1, "auth_or_quota", "429 rate limit exceeded")),

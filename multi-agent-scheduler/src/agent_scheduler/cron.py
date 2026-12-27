@@ -66,6 +66,43 @@ def cron_matches(expr: str, local_dt: dt.datetime) -> bool:
     )
 
 
+def next_run_utc(
+    expr: str,
+    tz_name: str = "UTC",
+    *,
+    after_utc: dt.datetime | None = None,
+    max_days: int = 14,
+) -> str:
+    """Compute the next matching UTC ISO timestamp strictly after `after_utc`."""
+    fields = (expr or "").strip().split()
+    if len(fields) != 5:
+        return ""
+    try:
+        mins = sorted(_expand_field(fields[0], 0, 59))
+        hours = sorted(_expand_field(fields[1], 0, 23))
+        doms, mons = _expand_field(fields[2], 1, 31), _expand_field(fields[3], 1, 12)
+        dows = _expand_field(fields[4], 0, 7)
+        if 7 in dows:
+            dows.add(0)
+        tz = ZoneInfo(tz_name or "UTC")
+    except Exception:
+        return ""
+    if not mins or not hours:
+        return ""
+    cur = ((after_utc or utc_now()) + dt.timedelta(minutes=1)).replace(second=0, microsecond=0).astimezone(tz)
+    end = cur + dt.timedelta(days=max(1, max_days))
+    day = cur.replace(hour=0, minute=0, second=0, microsecond=0)
+    while day <= end:
+        if day.month in mons and day.day in doms and ((day.weekday() + 1) % 7) in dows:
+            for h in hours:
+                for m in mins:
+                    cand = day.replace(hour=h, minute=m)
+                    if cand >= cur:
+                        return to_utc_iso(cand.astimezone(dt.timezone.utc))
+        day += dt.timedelta(days=1)
+    return ""
+
+
 def parse_schedule_time(
     *,
     run_at: str = "",

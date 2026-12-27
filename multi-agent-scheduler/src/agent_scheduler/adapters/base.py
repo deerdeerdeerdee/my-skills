@@ -76,7 +76,8 @@ _MODEL_INVALID_RE = re.compile(
     re.IGNORECASE,
 )
 _NOISE_LINE_RE = re.compile(
-    r"(is available \(you have|update with:|release notes:|is deprecated\.|^\s*at\s+\S+\s+\(|warning:\s+1 entry did not activate)",
+    r"(is available \(you have|update with:|release notes:|is deprecated\.|^\s*at\s+\S+\s+\(|warning:\s+1 entry did not activate"
+    r"|skipping profile bundle|is incompatible with dsh|TypeError:\s*Cannot convert undefined or null to object)",
     re.IGNORECASE,
 )
 _ERROR_SIGNAL_RE = re.compile(r"(error|exception|failed|fatal|refused|timed\s*out|unknown option|401|403|429|50[0234])", re.IGNORECASE)

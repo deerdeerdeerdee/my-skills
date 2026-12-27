@@ -75,6 +75,36 @@ class CliAndWebTests(unittest.TestCase):
                 reloaded = load_repo_config(repo).data
                 self.assertIn("fast", reloaded["tiers"])
                 self.assertEqual(reloaded["tiers"]["fast"]["prompt_hint"], "Keep it short")
+
+                # Surgical patch with stale mtime must return 409 Conflict (never silent overwrite)
+                patch_stale = json.dumps({
+                    "repo_id": "demo", "op": "update_tier",
+                    "payload": {"tier_id": "fast", "tier": reloaded["tiers"]["fast"]},
+                    "expected_mtime": state["repo_mtime"],  # stale!
+                }).encode("utf-8")
+                with self.assertRaises(urllib.error.HTTPError) as ctx409:
+                    urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/repo/patch",
+                        data=patch_stale,
+                        headers={"X-Scheduler-Token": token, "Content-Type": "application/json"},
+                        method="POST",
+                    ))
+                self.assertEqual(ctx409.exception.code, 409)
+
+                # Surgical patch with fresh mtime succeeds
+                patch_ok = json.dumps({
+                    "repo_id": "demo", "op": "update_defaults",
+                    "payload": {"first_attempt_budget_ratio": 0.7},
+                    "expected_mtime": saved["repo_mtime"],
+                }).encode("utf-8")
+                patched = json.loads(urllib.request.urlopen(urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/repo/patch",
+                    data=patch_ok,
+                    headers={"X-Scheduler-Token": token, "Content-Type": "application/json"},
+                    method="POST",
+                )).read().decode("utf-8"))
+                self.assertTrue(patched["ok"])
+                self.assertEqual(patched["repo"]["defaults"]["first_attempt_budget_ratio"], 0.7)
             finally:
                 server.shutdown()
                 server.server_close()

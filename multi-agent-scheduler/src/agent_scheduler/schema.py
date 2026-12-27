@@ -78,6 +78,7 @@ def default_repo_config(project_id: str, project_name: str = "", timezone: str =
             "workspace": "repo",
             "on_failure_cmd": "",
             "consecutive_failures_alert": 3,
+            "first_attempt_budget_ratio": 0.65,
         },
         "tiers": {
             "default": {
@@ -177,6 +178,10 @@ def validate_repo_config(data: dict[str, Any]) -> dict[str, Any]:
     ws_def = str(defaults.get("workspace") or "repo")
     if ws_def not in VALID_WORKSPACES:
         raise ConfigError(f"defaults.workspace must be one of {VALID_WORKSPACES}")
+    if "first_attempt_budget_ratio" in defaults:
+        ratio = defaults["first_attempt_budget_ratio"]
+        if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not (0.2 <= float(ratio) <= 1.0):
+            raise ConfigError("defaults.first_attempt_budget_ratio must be a number in [0.2, 1.0]")
 
     tiers = _require_mapping(cfg.get("tiers"), "scheduler.yaml.tiers")
     for tid, tcfg in tiers.items():
@@ -191,6 +196,8 @@ def validate_repo_config(data: dict[str, Any]) -> dict[str, Any]:
                 raise ConfigError(f"tiers.{tid}.steps[{idx}].agent must be one of {SUPPORTED_AGENTS}")
             if not str(sm.get("model") or "").strip():
                 raise ConfigError(f"tiers.{tid}.steps[{idx}].model is required")
+            if "timeout_seconds" in sm and sm["timeout_seconds"] not in (None, "", 0):
+                _require_pos_int(sm["timeout_seconds"], f"tiers.{tid}.steps[{idx}].timeout_seconds")
 
     tasks = cfg.get("tasks", [])
     if not isinstance(tasks, list):

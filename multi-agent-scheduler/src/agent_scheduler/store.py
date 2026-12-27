@@ -229,15 +229,34 @@ class SchedulerStore:
 
     def list_runs(self, *, repo_id: str = "", task_id: str = "", status: str = "", limit: int = 40) -> list[dict[str, Any]]:
         self.reconcile_dead_owners()
-        clauses, params = [], []
-        for col, val in (("repo_id", repo_id), ("task_id", task_id), ("status", status)):
-            if val:
-                clauses.append(f"{col}=?")
-                params.append(val)
+        clauses = [f"{c}=?" for c, v in (("repo_id", repo_id), ("task_id", task_id), ("status", status)) if v]
+        params: list[Any] = [v for v in (repo_id, task_id, status) if v] + [max(1, min(200, int(limit)))]
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        params.append(max(1, min(200, int(limit))))
         with self._connect() as conn:
-            return [dict(r) for r in conn.execute(f"SELECT * FROM runs {where} ORDER BY started_at_utc DESC LIMIT ?", params).fetchall()]
+            rows = [dict(r) for r in conn.execute(f"SELECT * FROM runs {where} ORDER BY started_at_utc DESC LIMIT ?", params).fetchall()]
+            if rows:
+                rids = [r["run_id"] for r in rows]
+                q = f"SELECT sr.run_id, sr.tier_used, a.agent, a.model, a.effort, a.error_kind FROM step_runs sr LEFT JOIN attempts a ON a.step_run_id=sr.step_run_id WHERE sr.run_id IN ({','.join('?'*len(rids))}) ORDER BY sr.started_at_utc ASC, a.seq ASC"
+                by_run: dict[str, list[dict[str, Any]]] = {}
+                for a in conn.execute(q, rids).fetchall():
+                    by_run.setdefault(a["run_id"], []).append(dict(a))
+                for r in rows:
+                    items = by_run.get(r["run_id"], [])
+                    atts = [x for x in items if x.get("agent")]
+                    last = atts[-1] if atts else {}
+                    r.update(attempts_count=len(atts), tier_used=next((x["tier_used"] for x in items if x.get("tier_used")), ""), last_agent=last.get("agent", ""), last_model=last.get("model", ""), last_effort=last.get("effort", ""), last_error_kind=last.get("error_kind", ""))
+            return rows
+
+    def list_locks(self, now_utc: dt.datetime | None = None) -> list[dict[str, Any]]:
+        self.reconcile_dead_owners(now_utc=now_utc)
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute("SELECT * FROM resource_locks ORDER BY acquired_at_utc ASC").fetchall()]
+
+    def latest_run_by_task(self, repo_id: str) -> dict[str, dict[str, Any]]:
+        self.reconcile_dead_owners()
+        with self._connect() as conn:
+            rows = conn.execute("SELECT r.* FROM runs r INNER JOIN (SELECT task_id, MAX(started_at_utc) AS mt FROM runs WHERE repo_id=? GROUP BY task_id) m ON r.task_id=m.task_id AND r.started_at_utc=m.mt WHERE r.repo_id=?", (repo_id, repo_id)).fetchall()
+            return {str(r["task_id"]): dict(r) for r in rows}
 
     def recent_consecutive_failures(self, repo_id: str, task_id: str, limit: int = 10, *, include_deferred_quota: bool = False) -> int:
         bad = ("failed", "deferred_quota") if include_deferred_quota else ("failed",)

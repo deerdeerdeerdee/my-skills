@@ -99,6 +99,7 @@ def execute_tier_step(
     adapters: dict[str, AgentAdapter] | None = None,
     concurrency_wait_seconds: float | None = None,
     kind: str = "agent",
+    allow_timeout_recovery: bool = False,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     tiers = repo_cfg.get("tiers") or {}
@@ -139,6 +140,8 @@ def execute_tier_step(
     attempts_log: list[dict[str, Any]] = []
     error_parts: list[str] = []
     deadline_mono = time.monotonic() + max(5.0, float(timeout_seconds))
+    raw_ratio = (repo_cfg.get("defaults") or {}).get("first_attempt_budget_ratio", 0.65)
+    budget_ratio = min(0.85, max(0.35, float(raw_ratio)))
 
     for seq, target in enumerate(candidates, 1):
         remaining_s = deadline_mono - time.monotonic()
@@ -188,7 +191,18 @@ def execute_tier_step(
             if ws.output_path.is_file():
                 ws.output_path.unlink()
             att_dir = ws.run_dir / f"attempt-{step_id}-{retry_index}-{seq}"
-            attempt_budget = max(5, int(min(timeout_seconds, max(5.0, deadline_mono - time.monotonic()))))
+            rem_now = max(5.0, deadline_mono - time.monotonic())
+            has_backup = any(
+                (agents_cfg.get(str(c.get("agent") or "").strip().lower()) or {}).get("enabled", True) is not False
+                for c in candidates[seq:]
+            )
+            explicit_cap = target.get("timeout_seconds")
+            if isinstance(explicit_cap, (int, float)) and explicit_cap > 0:
+                attempt_budget = max(5, int(min(rem_now, float(explicit_cap))))
+            elif has_backup and rem_now >= 120.0:
+                attempt_budget = max(60, int(rem_now * budget_ratio))
+            else:
+                attempt_budget = max(5, int(min(timeout_seconds, rem_now)))
             req = RunRequest(
                 model=resolved_model,
                 effort=effort,
@@ -201,57 +215,36 @@ def execute_tier_step(
         finally:
             store.release_lock(slot_lock, slot_owner)
 
-        payload = extract_json_output(ws.output_path, res.output_text) if res.ok else None
-        contract_errs = check_output_contract(payload, output_contract) if res.ok else []
-        att_ok = res.ok and not contract_errs
-        raw_err = "" if att_ok else ("; ".join(contract_errs) if contract_errs else res.raw_error)
-        err_kind = "" if att_ok else ("contract_error" if contract_errs else res.error_kind)
+        recovered_after_timeout = False
+        if res.ok:
+            payload = extract_json_output(ws.output_path, res.output_text)
+        elif allow_timeout_recovery and res.error_kind == "timeout" and ws.output_path.is_file():
+            salvaged = extract_json_output(ws.output_path, "")
+            recovered_after_timeout = isinstance(salvaged, dict) and not check_output_contract(salvaged, output_contract)
+            payload = salvaged if recovered_after_timeout else None
+        else:
+            payload = None
 
+        contract_errs = check_output_contract(payload, output_contract) if (res.ok or recovered_after_timeout) else []
+        att_ok = (res.ok or recovered_after_timeout) and not contract_errs
+        rec_msg = f"recovered valid OUTPUT_PATH JSON after {res.elapsed_seconds:.0f}s timeout"
+        raw_err = rec_msg if recovered_after_timeout else ("" if att_ok else ("; ".join(contract_errs) if contract_errs else res.raw_error))
+        err_kind = "recovered_timeout" if recovered_after_timeout else ("" if att_ok else ("contract_error" if contract_errs else res.error_kind))
+        rc_eff = 0 if recovered_after_timeout else res.exit_code
         store.record_attempt(
-            step_run_id=step_run_id,
-            seq=seq,
-            agent=agent_name,
-            model=resolved_model,
-            effort=effort,
-            exit_code=res.exit_code,
-            error_kind=err_kind,
-            raw_error=raw_err,
-            session_id=res.session_id,
-            elapsed_seconds=res.elapsed_seconds,
-            now_utc=now_utc,
+            step_run_id=step_run_id, seq=seq, agent=agent_name, model=resolved_model, effort=effort,
+            exit_code=rc_eff, error_kind=err_kind, raw_error=raw_err, session_id=res.session_id,
+            elapsed_seconds=res.elapsed_seconds, now_utc=now_utc,
         )
-        att_rec = {
-            "seq": seq,
-            "agent": agent_name,
-            "model": resolved_model,
-            "effort": effort,
-            "ok": att_ok,
-            "exit_code": res.exit_code,
-            "error_kind": err_kind,
-            "raw_error": raw_err,
-            "session_id": res.session_id,
-            "elapsed_seconds": round(res.elapsed_seconds, 3),
-        }
-        attempts_log.append(att_rec)
+        attempts_log.append({
+            "seq": seq, "agent": agent_name, "model": resolved_model, "effort": effort, "ok": att_ok,
+            "recovered_after_timeout": recovered_after_timeout, "exit_code": rc_eff, "error_kind": err_kind,
+            "raw_error": raw_err, "session_id": res.session_id, "elapsed_seconds": round(res.elapsed_seconds, 3),
+        })
         if att_ok:
-            needs_human = isinstance(payload, dict) and str(payload.get("status") or "").upper() == "NEEDS_HUMAN"
-            st_status = "needs_human" if needs_human else "succeeded"
-            store.finish_step_run(
-                step_run_id,
-                status=st_status,
-                output_path=str(ws.output_path) if ws.output_path.is_file() else "",
-                elapsed_seconds=time.monotonic() - t_step,
-                now_utc=now_utc,
-            )
-            return {
-                "ok": True,
-                "status": st_status,
-                "step_run_id": step_run_id,
-                "winner": {"agent": agent_name, "model": resolved_model, "effort": effort, "session_id": res.session_id},
-                "output_text": res.output_text,
-                "output_json": payload,
-                "attempts": attempts_log,
-            }
+            st_status = "needs_human" if (isinstance(payload, dict) and str(payload.get("status") or "").upper() == "NEEDS_HUMAN") else "succeeded"
+            store.finish_step_run(step_run_id, status=st_status, output_path=str(ws.output_path) if ws.output_path.is_file() else "", elapsed_seconds=time.monotonic() - t_step, now_utc=now_utc)
+            return {"ok": True, "status": st_status, "recovered_after_timeout": recovered_after_timeout, "step_run_id": step_run_id, "winner": {"agent": agent_name, "model": resolved_model, "effort": effort, "session_id": res.session_id}, "output_text": res.output_text, "output_json": payload, "attempts": attempts_log}
         error_parts.append(f"{agent_name}/{resolved_model}: {raw_err or f'exit={res.exit_code}'}")
 
     joined_err = " | ".join(error_parts)
@@ -291,6 +284,7 @@ def exec_tier(
     timeout_seconds: int | None = None,
     adapters: dict[str, AgentAdapter] | None = None,
     concurrency_wait_seconds: float | None = None,
+    allow_timeout_recovery: bool = False,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Unified single-step Agent execution primitive (`agent-scheduler exec`)."""
@@ -354,6 +348,7 @@ def exec_tier(
             output_contract=output_contract,
             adapters=adapters,
             concurrency_wait_seconds=concurrency_wait_seconds,
+            allow_timeout_recovery=allow_timeout_recovery,
             now_utc=now_utc,
         )
         elapsed = time.monotonic() - t0

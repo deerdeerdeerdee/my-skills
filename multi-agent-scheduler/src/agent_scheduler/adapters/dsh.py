@@ -131,10 +131,15 @@ class DshAdapter:
             stdin_text=req.prompt,
             log_path=req.output_dir / "attempt.log",
         )
-        sid, saw_final, response_text, err_text = _parse_stream(stdout)
+        sid, saw_final, response_text, err_text, last_step, last_tool = _parse_stream(stdout)
         ok = (rc == 0) and (not timed_out) and (saw_final or not err_text)
         if not ok:
-            raw_err = err_text or first_meaningful_error(stderr, stdout, f"dsh exit={rc}")
+            if timed_out:
+                step_hint = f" at step {last_step}" if last_step > 0 else ""
+                tool_hint = f" ({last_tool})" if last_tool else ""
+                raw_err = f"timed out after {elapsed:.0f}s{step_hint}{tool_hint}"
+            else:
+                raw_err = err_text or first_meaningful_error(stderr, stdout, f"dsh exit={rc}")
             return RunResult(
                 ok=False,
                 output_text=response_text,
@@ -147,10 +152,11 @@ class DshAdapter:
         return RunResult(ok=True, output_text=response_text, session_id=sid, exit_code=0, elapsed_seconds=elapsed)
 
 
-def _parse_stream(stdout_text: str) -> tuple[str, bool, str, str]:
-    sid = final_text = err = ""
+def _parse_stream(stdout_text: str) -> tuple[str, bool, str, str, int, str]:
+    sid = final_text = err = last_tool = ""
     parts: list[str] = []
     saw_final = False
+    last_step = 0
     for line in (stdout_text or "").splitlines():
         s = line.strip()
         if not s:
@@ -163,7 +169,13 @@ def _parse_stream(stdout_text: str) -> tuple[str, bool, str, str]:
             continue
         if ev.get("sessionId") or ev.get("session_id"):
             sid = str(ev.get("sessionId") or ev.get("session_id"))
+        if isinstance(ev.get("step"), int) and ev["step"] > last_step:
+            last_step = int(ev["step"])
         etype = str(ev.get("type") or "").lower()
+        if etype in {"tool_call", "tool_use"}:
+            tname = str(ev.get("tool") or ev.get("name") or "").strip()
+            if tname:
+                last_tool = tname
         if etype == "final" and not ev.get("error"):
             saw_final = True
             err = ""
@@ -178,4 +190,4 @@ def _parse_stream(stdout_text: str) -> tuple[str, bool, str, str]:
                     final_text = val
                 else:
                     parts.append(val)
-    return sid, saw_final, final_text or "\n".join(parts) or stdout_text, err
+    return sid, saw_final, final_text or "\n".join(parts) or stdout_text, err, last_step, last_tool
