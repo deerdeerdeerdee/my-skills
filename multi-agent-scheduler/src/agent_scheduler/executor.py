@@ -100,6 +100,7 @@ def execute_tier_step(
     concurrency_wait_seconds: float | None = None,
     kind: str = "agent",
     allow_timeout_recovery: bool = False,
+    idle_timeout_seconds: int | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     tiers = repo_cfg.get("tiers") or {}
@@ -140,7 +141,7 @@ def execute_tier_step(
     attempts_log: list[dict[str, Any]] = []
     error_parts: list[str] = []
     rt_cfg = machine_cfg.get("runtime") or {}
-    idle_s = int(rt_cfg.get("idle_timeout_seconds", 240))
+    idle_s = int(idle_timeout_seconds) if idle_timeout_seconds is not None else int(rt_cfg.get("idle_timeout_seconds", 240))
     loop_rep = int(rt_cfg.get("loop_repeat_threshold", 4))
     loop_err = int(rt_cfg.get("loop_error_threshold", 6))
 
@@ -313,6 +314,7 @@ def exec_tier(
     output_contract: dict[str, Any] | None = None,
     locks: list[str] | None = None,
     timeout_seconds: int | None = None,
+    idle_timeout_seconds: int | None = None,
     adapters: dict[str, AgentAdapter] | None = None,
     concurrency_wait_seconds: float | None = None,
     allow_timeout_recovery: bool = False,
@@ -381,6 +383,7 @@ def exec_tier(
             adapters=adapters,
             concurrency_wait_seconds=concurrency_wait_seconds,
             allow_timeout_recovery=allow_timeout_recovery,
+            idle_timeout_seconds=idle_timeout_seconds,
             now_utc=now_utc,
         )
         elapsed = time.monotonic() - t0

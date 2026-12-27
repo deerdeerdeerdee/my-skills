@@ -56,8 +56,10 @@ class StreamMonitor:
         self.last_step = 0
         self.last_tool = ""
         self._last_sig = ""
+        self._prev_err_sig = ""
         self._repeat_streak = 0
-        self._err_streak = 0
+        self._same_err_streak = 0
+        self._total_err_streak = 0
         self.stop_reason = ""  # "" | "stalled" | "loop_detected"
         self.stop_detail = ""
 
@@ -91,14 +93,26 @@ class StreamMonitor:
                         self.stop_detail = f"loop detected: repeated '{tname}' with identical args {self._repeat_streak}x (step {self.last_step})"
             elif ev.kind == "tool_result":
                 if ev.is_error:
-                    self._err_streak += 1
-                    if self._err_lim and self._err_streak >= self._err_lim:
+                    self._total_err_streak += 1
+                    cur_sig = self._last_sig or self.last_tool or "tool"
+                    if cur_sig == self._prev_err_sig:
+                        self._same_err_streak += 1
+                    else:
+                        self._prev_err_sig = cur_sig
+                        self._same_err_streak = 1
+                    if self._err_lim and self._same_err_streak >= self._err_lim:
                         self.stop_reason = "loop_detected"
-                        self.stop_detail = f"loop detected: {self._err_streak} consecutive tool errors (last={self.last_tool or 'tool'}, step {self.last_step})"
+                        self.stop_detail = f"loop detected: {self._same_err_streak} consecutive identical-target tool errors (tool={self.last_tool or 'tool'}, step {self.last_step})"
+                    elif self._err_lim and self._total_err_streak >= (self._err_lim * 3):
+                        self.stop_reason = "loop_detected"
+                        self.stop_detail = f"loop detected: {self._total_err_streak} consecutive tool errors with zero successes (last={self.last_tool or 'tool'}, step {self.last_step})"
                 else:
-                    self._err_streak = 0
+                    self._same_err_streak = 0
+                    self._total_err_streak = 0
+                    self._prev_err_sig = ""
             elif ev.kind == "final":
-                self._err_streak = 0
+                self._same_err_streak = 0
+                self._total_err_streak = 0
                 self._repeat_streak = 0
         if notify and self._on_progress:
             try:

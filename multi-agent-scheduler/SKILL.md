@@ -41,20 +41,24 @@ agent-scheduler models --agent codex --json
 
 # 4. Dispatch an ad-hoc headless task via a repo tier (sync or --async; use --prompt-file for long prompts)
 agent-scheduler exec --repo . --tier bulk --prompt-file prompt.md --workspace isolated --require-key status --json
-agent-scheduler exec --repo . --tier pro --prompt-file review.md --forbid-agent dsh --async --json
-agent-scheduler exec --repo . --tier bulk --prompt-file task.md --dry-run --json
+agent-scheduler exec --repo . --tier pro --prompt-file review.md --forbid-agent dsh --timeout 1800 --idle-timeout 480 --async --json
 
-# 5. Trigger a declared task from scheduler.yaml
+# 5. Trigger a declared task from scheduler.yaml (supports --resume-from <run_id> checkpoint resume)
 agent-scheduler run --repo . --task my-task --dry-run --json
-agent-scheduler run --repo . --task my-task --json
+agent-scheduler run --repo . --task my-task --resume-from <failed_run_id> --json
 
-# 6. Schedule or run a silent one-shot job (immediate --now, relative --in 2h, or absolute --at)
+# 6. Run an ad-hoc multi-step workflow without editing scheduler.yaml (parallel bulk shards -> pro synth -> cross-agent review)
+agent-scheduler workflow run --repo . --spec job.json --dry-run --json
+agent-scheduler workflow run --repo . --spec job.json --async --json
+agent-scheduler workflow run --repo . --spec job.json --resume-from <failed_run_id> --json
+
+# 7. Schedule or run a silent one-shot job (immediate --now, relative --in 2h, or absolute --at)
 agent-scheduler once add --repo . --id check-2h --title "Follow-up check" --in 2h --task my-task --json
 agent-scheduler once add --repo . --id bg-job --title "Background script" --now --cmd "uv run scripts/job.py" --json
 agent-scheduler once list --repo-id my-project --all --json
 agent-scheduler once cancel --id check-2h --json
 
-# 7. Inspect run outcome, output_path, artifacts_dir, and raw per-attempt errors (token-efficient by default)
+# 8. Inspect run outcome, output_path, artifacts_dir, and raw per-attempt errors (token-efficient by default)
 agent-scheduler inspect <run_id> --json
 agent-scheduler inspect <run_id> --full --json
 ```
@@ -72,8 +76,9 @@ Operational helpers:
    - `repo` (default): Read-only research or scripts writing to shared repo databases.
    - `isolated`: Clean empty working dir inside `runs/<run_id>/work/` so scratch files never pollute the repo.
    - `worktree`: Automatic temporary Git worktree (`sched/<run_id>`) + `artifacts/diff.patch` for unattended code edits without colliding with the active branch.
-4. **Cross-agent verification**: For blind reviews, use `--forbid-agent <author_agent>` (or `kind: review` with `forbid_agent: "$prev.agent"` in `scheduler.yaml`).
-5. **Token discipline on inspection**: Read `inspect <run_id> --json` first (compact summary + `output_path`), then read `output_path` directly instead of dumping raw stdout logs into context.
+4. **Slice heavy workloads for low-cost models (Pit of Success)**: Never dump a 30+ minute or 50-item batch (research, lead enrichment, cataloging, code audit) into one monolithic `exec`. Slice into clean bounded shards (e.g. 5–10 items or 3–5 angles per shard) and dispatch via `agent-scheduler workflow run --spec <job.json> [--async]`: `parallel` (`bulk` tier, fast/cheap) -> deterministic `shell` verify -> `agent` synthesis (`pro` tier) -> `review` (`forbid_agent: "$prev.agent"`). Use `--idle-timeout 480` on slow frontier reasoning steps and `--resume-from <run_id>` if a late stage needs retry without re-burning earlier shards.
+5. **Cross-agent verification**: For blind reviews, use `--forbid-agent <author_agent>` (or `kind: review` with `forbid_agent: "$prev.agent"` in `scheduler.yaml` / workflow specs).
+6. **Token discipline on inspection**: Read `inspect <run_id> --json` first (compact summary + `output_path`), then read `output_path` directly instead of dumping raw stdout logs into context.
 
 ## Reference Playbooks
 

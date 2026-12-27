@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .adapters import AgentAdapter
 from .executor import exec_tier
-from .pipeline import _run_shell_cmd, run_task
+from .pipeline import _run_shell_cmd, run_task, run_workflow_spec
 from .process import spawn_detached_cli
 from .schema import load_machine_config, load_repo_config
 from .store import SchedulerStore, to_utc_iso, utc_now
@@ -222,8 +222,21 @@ def run_tick(
             store.finish_run(run_id, status=st, summary=(out if ok else (err or out))[:500], elapsed_seconds=el, now_utc=now)
             store.update_oneshot_status(jid, st, run_id=run_id, now_utc=now)
             triggered.append({"kind": "once", "job_id": jid, "status": st, "run_id": run_id})
+        elif payload.get("workflow_spec"):
+            res = run_workflow_spec(
+                repo_root=rpath, spec=dict(payload["workflow_spec"]), home_dir=home_dir,
+                trigger_kind="once", resume_from=str(payload.get("resume_from") or ""),
+                adapters=adapters, now_utc=now,
+            )
+            st = str(res.get("status") or ("succeeded" if res.get("ok") else "failed"))
+            store.update_oneshot_status(jid, st, run_id=str(res.get("run_id") or ""), now_utc=now)
+            triggered.append({"kind": "once", "job_id": jid, "status": st, "run_id": res.get("run_id")})
         elif payload.get("task_id"):
-            res = run_task(repo_root=rpath, task_id=str(payload["task_id"]), home_dir=home_dir, trigger_kind="once", adapters=adapters, now_utc=now)
+            res = run_task(
+                repo_root=rpath, task_id=str(payload["task_id"]), home_dir=home_dir,
+                trigger_kind="once", resume_from=str(payload.get("resume_from") or ""),
+                adapters=adapters, now_utc=now,
+            )
             st = str(res.get("status") or ("succeeded" if res.get("ok") else "failed"))
             store.update_oneshot_status(jid, st, run_id=str(res.get("run_id") or ""), now_utc=now)
             triggered.append({"kind": "once", "job_id": jid, "status": st, "run_id": res.get("run_id")})
@@ -234,7 +247,17 @@ def run_tick(
                 ptxt = (pf if pf.is_absolute() else (rpath / pf)).read_text(encoding="utf-8-sig")
             res = exec_tier(
                 repo_root=rpath, tier_name=str(payload["tier"]), prompt_text=ptxt,
-                home_dir=home_dir, task_id=f"once:{jid}", workspace_mode=payload.get("workspace"),
+                home_dir=home_dir, task_id=str(payload.get("task_id") or f"once:{jid}"),
+                workspace_mode=payload.get("workspace"),
+                input_data=payload.get("input_data"),
+                explicit_output_path=payload.get("explicit_output_path"),
+                forbid_agents=payload.get("forbid_agents"),
+                preload_skills=payload.get("preload_skills"),
+                output_contract=payload.get("output_contract"),
+                locks=payload.get("locks"),
+                timeout_seconds=payload.get("timeout_seconds"),
+                idle_timeout_seconds=payload.get("idle_timeout_seconds"),
+                allow_timeout_recovery=bool(payload.get("allow_timeout_recovery", False)),
                 adapters=adapters, now_utc=now,
             )
             st = str(res.get("status") or ("succeeded" if res.get("ok") else "failed"))

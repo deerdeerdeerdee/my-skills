@@ -12,7 +12,7 @@ from .adapters import build_adapters
 from .cron import parse_schedule_time, run_tick
 from .doctor import run_doctor
 from .executor import exec_tier
-from .pipeline import run_task
+from .pipeline import run_task, run_workflow_spec
 from .process import spawn_detached_cli
 from .schema import (
     SUPPORTED_AGENTS,
@@ -140,6 +140,7 @@ def _cmd_exec(args: argparse.Namespace) -> int:
             args.json,
         )
 
+    contract = {"required_keys": args.require_key} if args.require_key else None
     if args.async_mode:
         jid = f"exec-{uuid.uuid4().hex[:8]}"
         r_cfg = load_repo_config(repo_root).data
@@ -150,9 +151,23 @@ def _cmd_exec(args: argparse.Namespace) -> int:
             repo_id=repo_id,
             title=args.task_id or f"async exec ({args.tier})",
             run_at_utc=parse_schedule_time(run_now=True),
-            payload={"tier": args.tier, "prompt": prompt_text, "workspace": args.workspace},
+            payload={
+                "tier": args.tier,
+                "prompt": prompt_text,
+                "task_id": args.task_id or f"once:{jid}",
+                "workspace": args.workspace,
+                "input_data": input_data,
+                "explicit_output_path": args.out,
+                "forbid_agents": args.forbid_agent or [],
+                "preload_skills": args.skill or [],
+                "output_contract": contract,
+                "locks": args.lock or [],
+                "timeout_seconds": args.timeout,
+                "idle_timeout_seconds": args.idle_timeout,
+                "allow_timeout_recovery": bool(args.allow_timeout_recovery),
+            },
         )
-        tick_args = ["tick"] + (["--home", str(args.home)] if args.home else [])
+        tick_args = ["tick", "--sync"] + (["--home", str(args.home)] if args.home else [])
         pid = spawn_detached_cli(tick_args)
         return _emit(
             {
@@ -160,12 +175,11 @@ def _cmd_exec(args: argparse.Namespace) -> int:
                 "status": "queued",
                 "job_id": jid,
                 "worker_pid": pid,
-                "next_action": f"Poll with `agent-scheduler once list --repo {repo_id} --all --json` then `inspect <run_id>`.",
+                "next_action": f"Poll with `agent-scheduler once list --repo-id {repo_id} --all --json` then `inspect <run_id>`.",
             },
             args.json,
         )
 
-    contract = {"required_keys": args.require_key} if args.require_key else None
     res = exec_tier(
         repo_root=repo_root,
         tier_name=args.tier,
@@ -180,7 +194,36 @@ def _cmd_exec(args: argparse.Namespace) -> int:
         output_contract=contract,
         locks=args.lock,
         timeout_seconds=args.timeout,
+        idle_timeout_seconds=args.idle_timeout,
+        allow_timeout_recovery=bool(args.allow_timeout_recovery),
     )
+    return _emit(res, args.json)
+
+
+def _cmd_workflow(args: argparse.Namespace) -> int:
+    import yaml
+
+    repo_root = Path(args.repo).expanduser().resolve()
+    spec_path = Path(args.spec).expanduser().resolve()
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(spec, dict) or not isinstance(spec.get("steps"), list):
+        raise ValueError(f"Invalid workflow spec file: {spec_path}")
+    if args.dry_run:
+        return _emit({"ok": True, "dry_run": True, "repo_root": str(repo_root), "id": spec.get("id", ""), "steps": [s.get("id") for s in spec["steps"]], "shards": len(spec.get("shards") or [])}, args.json)
+    if args.async_mode:
+        jid = f"wf-{uuid.uuid4().hex[:8]}"
+        r_cfg = load_repo_config(repo_root).data
+        repo_id = str((r_cfg.get("project") or {}).get("id") or repo_root.name)
+        store = SchedulerStore(args.home)
+        store.add_oneshot(
+            job_id=jid, repo_id=repo_id, title=str(spec.get("name") or spec.get("id") or jid),
+            run_at_utc=parse_schedule_time(run_now=True),
+            payload={"workflow_spec": spec, "resume_from": args.resume_from or ""},
+        )
+        tick_args = ["tick", "--sync"] + (["--home", str(args.home)] if args.home else [])
+        pid = spawn_detached_cli(tick_args)
+        return _emit({"ok": True, "status": "queued", "job_id": jid, "worker_pid": pid}, args.json)
+    res = run_workflow_spec(repo_root=repo_root, spec=spec, home_dir=args.home, trigger_kind="workflow", resume_from=args.resume_from or "")
     return _emit(res, args.json)
 
 
@@ -199,6 +242,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         trigger_kind=args.trigger or "manual",
         slot_key=args.slot or "",
         tier_override=args.tier or "",
+        resume_from=args.resume_from or "",
     )
     return _emit(res, args.json)
 
@@ -336,15 +380,26 @@ def build_parser() -> argparse.ArgumentParser:
     for flag in ("--forbid-agent", "--skill", "--lock", "--require-key"):
         p_exec.add_argument(flag, action="append", default=[])
     p_exec.add_argument("--timeout", type=int, default=None)
+    p_exec.add_argument("--idle-timeout", dest="idle_timeout", type=int, default=None)
+    p_exec.add_argument("--allow-timeout-recovery", dest="allow_timeout_recovery", action="store_true")
     p_exec.add_argument("--async", dest="async_mode", action="store_true")
     p_exec.add_argument("--dry-run", action="store_true")
 
     p_run = _add(sub, "run", "Run a declared task from scheduler.yaml", _cmd_run)
     p_run.add_argument("--repo", default=".")
     p_run.add_argument("--task", required=True)
-    for flag, default in (("--tier", ""), ("--slot", ""), ("--trigger", "manual")):
+    for flag, default in (("--tier", ""), ("--slot", ""), ("--trigger", "manual"), ("--resume-from", "")):
         p_run.add_argument(flag, default=default)
     p_run.add_argument("--dry-run", action="store_true")
+
+    p_wf = sub.add_parser("workflow", help="Run ad-hoc multi-step workflows (parallel shards -> synthesize -> cross-agent review)")
+    wf_sub = p_wf.add_subparsers(dest="wf_action", required=True)
+    wfr = _add(wf_sub, "run", "Run a workflow spec JSON/YAML file", _cmd_workflow)
+    wfr.add_argument("--repo", default=".")
+    wfr.add_argument("--spec", required=True)
+    wfr.add_argument("--resume-from", dest="resume_from", default="")
+    wfr.add_argument("--async", dest="async_mode", action="store_true")
+    wfr.add_argument("--dry-run", action="store_true")
 
     p_ins = _add(sub, "inspect", "Inspect run status, artifacts, and raw attempt errors", _cmd_inspect)
     p_ins.add_argument("run_id")
