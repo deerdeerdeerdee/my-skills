@@ -4,7 +4,9 @@ from __future__ import annotations
 from .cron import run_tick
 from .doctor import run_doctor, sync_project_skills
 from .executor import exec_tier
-from .pipeline import run_task
+from .pipeline import run_task, run_workflow_spec
+
+__version__ = "3.4.0"
 from .schema import (
     ConfigConflictError,
     ConfigError,
@@ -16,6 +18,7 @@ from .schema import (
 from .store import SchedulerStore
 
 __all__ = [
+    "__version__",
     "ConfigConflictError",
     "ConfigError",
     "SchedulerStore",
@@ -25,6 +28,7 @@ __all__ = [
     "run_doctor",
     "run_task",
     "run_tick",
+    "run_workflow_spec",
     "save_machine_config",
     "save_repo_config",
     "sync_project_skills",

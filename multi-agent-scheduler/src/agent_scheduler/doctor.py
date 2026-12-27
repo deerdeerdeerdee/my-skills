@@ -163,8 +163,12 @@ def run_doctor(
             "skill_parity": skill_parity,
         }
 
+    from . import __version__
+
     return {
         "ok": len(errors) == 0,
+        "scheduler_version": __version__,
+        "loaded_from": str(Path(__file__).resolve().parent),
         "errors": errors,
         "warnings": warnings,
         "agents": agents_report,

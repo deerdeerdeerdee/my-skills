@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-scheduler"
-version = "3.1.0"
+version = "3.4.0"
 description = "Clean, agent-first cross-repo multi-agent task scheduler, unified 4-agent adapter layer, and YAML-backed local Web console."
 readme = "README.md"
 requires-python = ">=3.12"
