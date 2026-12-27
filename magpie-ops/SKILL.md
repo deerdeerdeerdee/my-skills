@@ -1,6 +1,6 @@
 ---
 name: magpie-ops
-description: Manage local AI gateway operations in Magpie (and audit migrations from legacy cc-switch): onboard new free/wool plugins or commercial relay stations, run 3-gate production probes (strict JSON, Tool Calling, sub-12s latency), configure free-first drain waterfalls and daily USD budget fuses, maintain clean single-direction model sync across Claude Code, Codex, DSH, and temporary Antigravity takeover, and operate the decoupled weekly wool radar. Use whenever adding a new relay/key/wool plugin, updating dynamic group multipliers, fixing duplicate/stale models in client pickers, checking active gateway balances and health, or temporarily switching Antigravity to Magpie during subscription quota droughts. Do NOT use for scheduling repo tasks (use multi-agent-scheduler), generating images/videos (use media-forge), or general web search (use agent-web-gateway).
+description: Manage local AI gateway operations in Magpie (and audit migrations from legacy cc-switch): onboard new free/wool plugins or commercial relay stations, run 3-gate production probes (strict JSON, Tool Calling, sub-12s latency), configure strict free-first order waterfalls and daily USD budget fuses, maintain clean single-direction model sync across Claude Code, Codex, DSH, and temporary Antigravity takeover, and operate the decoupled weekly wool radar. Use whenever adding a new relay/key/wool plugin, updating dynamic group multipliers, fixing duplicate/stale models in client pickers, checking active gateway balances and health, or temporarily switching Antigravity to Magpie during subscription quota droughts. Do NOT use for scheduling repo tasks (use multi-agent-scheduler), generating images/videos (use media-forge), or general web search (use agent-web-gateway).
 ---
 
 # Magpie Local Gateway Operations (`magpie-ops`)
@@ -11,9 +11,9 @@ Standardized operating manual and read-only audit toolkit for running **Magpie (
 
 1. **Single-Direction Sync (Never Fight Magpie)**: Manage all models, groups, order, and visibility inside Magpie (`magpie` CLI / `~/.config/magpie/`). Never hand-edit client model pickers directly, because Magpie's sync will collide with manual entries and create duplicates.
 2. **One Unified Table, Zero Model Fragmentation**: Every logical model appears **once** in client pickers and scheduler dropdowns. Never expose channel/date-suffix fragments (e.g. `1017`, `1214`, `eco`, `free`, or relay names) as separate picker rows — fold all vetted channels of the same model into one `group/<model>` under `family: workspace`.
-3. **Free-First `drain`, Cost-Ordered `free-cheap`**:
-   - Open-weight / multi-wool models (e.g. DeepSeek, Kimi, GLM, MiniMax) use `routing: drain` ordered strictly: **0-cost daily free quotas → paid flat-rate subscriptions → at most 1 single paid relay fallback**.
-   - Commercial closed models (Claude, GPT) use `routing: free-cheap` across funded relays (`topUpRate × keyPriceRates`) with `stays: session` to preserve Prompt Cache.
+3. **Strict Free-First `order`, Cost-Ordered `free-cheap`**:
+   - Open-weight / multi-wool models (e.g. DeepSeek, Kimi, GLM, MiniMax) **must use `routing: order`** (strict 1→2→…→N waterfall: **0-cost daily free quotas → paid flat-rate subscriptions → at most 1 single paid relay fallback**). Do **not** use `routing: drain` for mixed free+paid pools — Magpie's `drain` locks onto whichever account is already partially used and refuses to switch back to newly added or refreshed free quotas (and can even rank a paid balance ahead of 0%-used free plugins). Always confirm the actual runtime sequence with `magpie route <id>`.
+   - Commercial closed models (Claude, GPT) use `routing: free-cheap` across funded relays (`topUpRate × keyPriceRates`, keeping `topUpRate` on the same currency/ratio scale across all active relays) with `stays: session` to preserve Prompt Cache.
 4. **Isolate First, 3-Gate Probe Before Production**: Every upstream provider stays `unlisted: true` so raw provider models never pollute client pickers. No new wool channel enters a production group until it passes the **3-Gate Promotion Check**: strict JSON + Tool Calling + latency `< 12s` (`PASS_PROD`).
 5. **Decouple Infrastructure from Business Repos**: Keep machine-local runtime state, weekly wool radar schedules, and reports under `~/.config/magpie/ops/` (registered in `agent-scheduler` as an independent project) — never inside business repositories. Keep image/video media keys isolated from text relays.
 
@@ -29,7 +29,7 @@ Trigger: User installed a new Magpie plugin/provider (e.g. WorkBuddy, SenseTime 
    ```
    Check which models map to existing `workspace` groups (even with vendor prefixes/hyphens) and confirm `PASS_PROD` (`json_ok=true`, `tool_ok=true`, `latency_s <= 12`).
 4. **Wire silently via native CLI**:
-   - **Matches an existing group** (90% of cases): Insert the passing `<provider>/<model>` at the **front** of `group/<id>` via `magpie group set <id> models=... routing=drain stays=session family=workspace`. Client pickers and `agent-scheduler` require zero edits.
+   - **Matches an existing group** (90% of cases): Insert the passing `<provider>/<model>` at the **front** of `group/<id>` via `magpie group set <id> models=... routing=order stays=session family=workspace`, then verify first-hop routing via `magpie route <id>`. Client pickers and `agent-scheduler` require zero edits.
    - **Genuinely new species worth trying**: Enforce a bounded bottom exploration tier (e.g. 2–4 slots, one-in / one-out) by creating `group/<species>` in `family: workspace`, then update `orderedModels` so core models stay pinned on top.
 
 ### Workflow B · Commercial Relay Top-Up, Standby Toggle, or Dynamic Rate Change
