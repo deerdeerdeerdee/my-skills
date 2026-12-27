@@ -1,28 +1,24 @@
-# media-forge (`mf`)
+# Media Forge v2.0 (`mf` / `media-forge`)
 
-Portable cross-agent AI image & video production CLI and universal Agent Skill (`Antigravity`, `Claude Code/Desktop`, `Codex`, `DeepSeek Harness`).
+Cross-agent self-evolving AI image & video production, QA, and delivery engine built for **Antigravity, Claude Code, Codex, DeepSeek Harness, and headless cron jobs**.
 
-## Features
-
-- **4-Tier Quota Waterfall**: Drains host-native subscription quotas (`mf register`) -> Magpie multi-account free pools (`ai-studio`, `workbuddy-ai`) -> low-rate paid GPT-Image relays -> specialist async video relays (`NewAPI /v1/videos/generations`), with automatic failure cooldowns.
-- **Two-Layer Media QA**: Layer 1 0-token deterministic checks (resolution, size limit, white-background corners, blank-frame detection, `ffprobe`) + Layer 2 `[REF | GEN + 2x crop]` diff sheets and 6-frame video contact sheets.
-- **Deterministic Post-Production & Composition**:
-  - `mf pack`: `<= 1.5 MB` iterative WebP compression & multi-ratio crops (`ig-3x4`, `hero-16x9`, `square-1x1`, `og-card`).
-  - `mf card`: zero-garble HTML/CSS spec cards, feature cards, and brand endcards via headless Edge/Chrome (with Pillow fallback).
-  - `mf tts`: free neural voiceover + `.srt` captions via `edge-tts`.
-  - `mf compose`: multi-clip + image-to-Ken-Burns + voiceover + auto-ducked BGM + burned-in SRT subtitles into 16:9 / 9:16 / 1:1 MP4 with automatic 6-frame QA contact sheet.
-- **Pluggable Domain Packs**: Project-agnostic core with dedicated SOPs for `foreign-trade` (B2B sourcing `6+3` kits, provenance & owner-led `risk_notes`) and `software-dev`.
+## Key Capabilities
+- **Two-Anchor Zero-Entropy Architecture**: machine-global `~/.media-forge/` (`global.db` SQLite WAL + `channels.d/` + `secrets.json`) strictly separated from project-local `.media-forge.yaml` + `ledger.db` with a write-fence blocking repo-root scatter.
+- **Dual-Source Channel Bus**: `mf channels sync` auto-discovers Magpie media models, while `channels.d/relays.yaml` supports direct OpenAI/Gemini/NewAPI/OpenAI-Video drivers plus zero-code `http_async_template` YAML onboarding.
+- **T0 Host-Native Quota Synergy**: `mf prep` + `mf ingest` fold free host subscription generators (e.g. Antigravity `image-generator`) into the exact same QA, packing, and provenance ledger.
+- **5 Composable Traits + Two-Tier Style Kits + DAG Batch Runner**: run single zero-ceremony commands (`mf image`, `mf video`, `mf real-prep`) or multi-shot `mf run shots.yaml` with `@ref` geometry locking, Flagship 2-candidate PK, `--wait` async polling, and idempotent `mf resume`.
+- **Closed-Loop 3-Layer QA & Self-Evolution**: low-false-positive L1 gates, automated HTTP Vision Blind Critic (`reviewer != generator`), root-cause recovery with immediate AI-physics stop-loss, 4-tier RMB budget fuses, ECPA empirical routing, Recharge Advisor, and `mf gc`.
 
 ## Quick Start
 
 ```bash
 uv tool install --reinstall --no-cache ./media-forge
 mf init
-mf doctor
+mf channels sync
+mf doctor --hygiene
 ```
 
-Run unit tests:
-
+Run tests:
 ```bash
-uv run --with pillow --with pyyaml --with httpx python -m unittest media-forge/scripts/test_media_forge.py
+uv run --project ./media-forge --extra dev pytest -v ./media-forge/tests
 ```

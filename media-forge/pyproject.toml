@@ -4,19 +4,20 @@ build-backend = "hatchling.build"
 
 [project]
 name = "media-forge"
-version = "0.4.0"
-description = "Portable cross-agent AI image & video production CLI with multi-tier quota waterfall (host subscriptions, Magpie free/paid pools, specialist video relays), two-layer QA, free neural TTS, HTML spec-card rendering, FFmpeg composition, and pluggable domain packs."
+version = "2.0.0"
+description = "Cross-agent self-evolving AI image & video production, QA, and delivery engine with SQLite WAL ledgers, dual-source Magpie+Direct routing, Style Kits, DAG batch pipelines, and closed-loop vision critic."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = [
-  "edge-tts>=7.0.0",
   "httpx>=0.28.0",
   "pillow>=11.0.0",
   "pyyaml>=6.0.2",
 ]
 
 [project.optional-dependencies]
+ocr = ["rapidocr-onnxruntime>=1.4.0"]
+tts = ["edge-tts>=7.0.0"]
 clean = ["rembg>=2.0.60", "onnxruntime>=1.19.0"]
 dev = ["pytest>=8.0.0"]
 
@@ -44,5 +45,5 @@ only-include = [
   "references",
   "scripts/media_forge_ctl.py",
   "scripts/media_forge_pkg",
-  "scripts/test_media_forge.py",
+  "tests",
 ]
