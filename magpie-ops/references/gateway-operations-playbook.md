@@ -24,6 +24,11 @@ Reference guide for Magpie internals, relay framework probing boundaries, 4-agen
 | **Live group multiplier** (`/api/pricing`) | Sometimes works | Often blocked (`403` / TLS timeout) | Unsupported | Do **not** build fragile CF scrapers; verify multiplier in relay dashboard on top-up and update `topUpRate` + `keyPriceRates` |
 | **Health & rate limits** | Live telemetry + `rests.json` | Live telemetry + `rests.json` | Live telemetry + `rests.json` | Enforce `firstToken: 20` (paid) / `12` (free) + daily `budgets` |
 
+### Verified Routing & Pricing Gotchas
+- **`routing=order` vs `routing=drain` (Critical)**: For mixed free+paid groups (DeepSeek, GLM, Kimi, MiniMax), always use `routing=order` (strict `1 -> 2 -> ... -> N` order). Magpie's `drain` stays pinned to whichever account is already partially used and refuses to return to newly added or daily-refreshed 0% free quotas, and can even rank a paid relay balance ahead of 0%-used free plugins. Verify the real runtime sequence with `magpie route <route_id>`.
+- **Effective rate calibration (`keyPriceRates` vs `topUpRate`)**: Magpie's `free-cheap` compares `keyPriceRates` directly as each key's effective multiplier (it does not double-multiply manual `keyPriceRates` by `topUpRate`). Keep `topUpRate` explicit per station (`1` for 1:1 RMB stations, `0.1` for 1:10 stations) for documentation/auto-probe alignment, and always verify cross-station ordering via `magpie route <route_id>`.
+- **One station = one provider (`keys[]`)**: Consolidate all text model-group keys sharing the same base URL inside one provider (`keys[]`); split into a second provider only when the endpoint URL differs (e.g., dedicated `<station>-image` domain) or when media generation requires longer timeouts / separate daily budgets than text's `firstToken: 20`.
+
 ## 3. Four-Agent Sync & Known Pitfalls
 
 | Agent | Managed Files | Common Pitfall & Root Fix |
