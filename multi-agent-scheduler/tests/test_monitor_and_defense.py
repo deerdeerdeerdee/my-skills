@@ -116,6 +116,7 @@ class MonitorAndDefenseTests(unittest.TestCase):
             fail_synth = [True]
 
             def dsh_fn(req: RunRequest) -> RunResult:
+                req.output_dir.mkdir(parents=True, exist_ok=True)
                 calls.append(("dsh", req.timeout_seconds, req.idle_timeout_seconds))
                 return RunResult(True, '{"status":"OK","shard":"done"}', "s-dsh", 0, 0.1)
 

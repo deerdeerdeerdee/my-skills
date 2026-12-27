@@ -225,7 +225,8 @@ def execute_tier_step(
         try:
             if ws.output_path.is_file():
                 ws.output_path.unlink()
-            att_dir = ws.run_dir / f"attempt-{step_id}-{retry_index}-{seq}"
+            safe_step = re.sub(r"[^A-Za-z0-9._-]+", "_", step_id).strip("_") or "step"
+            att_dir = ws.run_dir / f"attempt-{safe_step}-{retry_index}-{seq}"
             supports_stream = adapter.capabilities().supports_stream_events if hasattr(adapter, "capabilities") else True
             req = RunRequest(
                 model=resolved_model,

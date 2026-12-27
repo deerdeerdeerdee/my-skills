@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -48,7 +49,8 @@ def prepare_workspace(
     explicit_output_path: str | Path | None = None,
 ) -> RunWorkspace:
     root = Path(repo_root).expanduser().resolve()
-    run_dir = root / ".agent-scheduler" / "runs" / run_id
+    safe_run_id = re.sub(r"[^A-Za-z0-9._-]+", "_", run_id).strip("_") or "run"
+    run_dir = root / ".agent-scheduler" / "runs" / safe_run_id
     artifacts_dir = run_dir / "artifacts"
     run_dir.mkdir(parents=True, exist_ok=True)
     artifacts_dir.mkdir(parents=True, exist_ok=True)
