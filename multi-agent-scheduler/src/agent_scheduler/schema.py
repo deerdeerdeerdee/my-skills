@@ -50,6 +50,9 @@ def default_machine_config() -> dict[str, Any]:
         "runtime": {
             "concurrency_wait_seconds": 120,
             "default_timeout_seconds": 900,
+            "idle_timeout_seconds": 240,
+            "loop_repeat_threshold": 4,
+            "loop_error_threshold": 6,
             "run_retention_days": 14,
             "db_retention_days": 90,
             "ui_host": "127.0.0.1",
@@ -142,6 +145,9 @@ def validate_machine_config(data: dict[str, Any]) -> dict[str, Any]:
     rt = _require_mapping(cfg.get("runtime", {}), "config.yaml.runtime")
     _require_pos_int(rt.get("concurrency_wait_seconds", 120), "runtime.concurrency_wait_seconds", allow_zero=True)
     _require_pos_int(rt.get("default_timeout_seconds", 900), "runtime.default_timeout_seconds")
+    _require_pos_int(rt.get("idle_timeout_seconds", 240), "runtime.idle_timeout_seconds", allow_zero=True)
+    _require_pos_int(rt.get("loop_repeat_threshold", 4), "runtime.loop_repeat_threshold", allow_zero=True)
+    _require_pos_int(rt.get("loop_error_threshold", 6), "runtime.loop_error_threshold", allow_zero=True)
     _require_pos_int(rt.get("run_retention_days", 14), "runtime.run_retention_days")
     _require_pos_int(rt.get("db_retention_days", 90), "runtime.db_retention_days")
     _require_pos_int(rt.get("ui_port", 8787), "runtime.ui_port")

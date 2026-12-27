@@ -14,36 +14,43 @@ from .schema import (
 )
 
 
-def sync_project_skills(repo_root: str | Path, *, dry_run: bool = False) -> dict[str, Any]:
-    """Mirror `<repo>/.agents/skills/<name>` into `<repo>/.claude/skills/<name>`."""
+def sync_project_skills(
+    repo_root: str | Path,
+    *,
+    dry_run: bool = False,
+    target_dirs: tuple[str, ...] = (".claude/skills",),
+) -> dict[str, Any]:
+    """Mirror `<repo>/.agents/skills/<name>` into any secondary adapter-declared skill roots."""
     root = Path(repo_root).expanduser().resolve()
     src_root = root / ".agents" / "skills"
-    dst_root = root / ".claude" / "skills"
     if not src_root.is_dir():
         return {"ok": True, "source_exists": False, "synced": [], "drifted": []}
 
     src_skills = sorted(p.name for p in src_root.iterdir() if p.is_dir() and (p / "SKILL.md").is_file())
-    drifted: list[str] = []
-    synced: list[str] = []
+    drifted_set: set[str] = set()
+    synced_set: set[str] = set()
 
-    for name in src_skills:
-        s_dir = src_root / name
-        d_dir = dst_root / name
-        needs_sync = _dirs_differ(s_dir, d_dir)
-        if needs_sync:
-            drifted.append(name)
-            if not dry_run:
-                if d_dir.exists():
-                    shutil.rmtree(d_dir)
-                dst_root.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(s_dir, d_dir)
-                synced.append(name)
+    for rel_target in target_dirs:
+        dst_root = (root / rel_target).resolve()
+        if dst_root == src_root.resolve():
+            continue
+        for name in src_skills:
+            s_dir = src_root / name
+            d_dir = dst_root / name
+            if _dirs_differ(s_dir, d_dir):
+                drifted_set.add(name)
+                if not dry_run:
+                    if d_dir.exists():
+                        shutil.rmtree(d_dir)
+                    dst_root.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(s_dir, d_dir)
+                    synced_set.add(name)
     return {
         "ok": True,
         "source_exists": True,
         "skills_count": len(src_skills),
-        "drifted": drifted,
-        "synced": synced,
+        "drifted": sorted(drifted_set),
+        "synced": sorted(synced_set),
         "dry_run": dry_run,
     }
 
@@ -134,8 +141,12 @@ def run_doctor(
                     mcp_gaps.append({"task_id": task["id"], "agent": ag, "missing_mcps": missing})
                     warnings.append(f"Task '{task['id']}' requires MCP {missing}, missing on agent '{ag}'.")
 
-        # 3. Check or sync .agents/skills -> .claude/skills
-        skill_parity = sync_project_skills(root, dry_run=not sync_skills)
+        # 3. Check or sync skills dynamically across adapter-declared secondary skills_dir roots
+        sec_dirs = tuple(sorted({
+            (adapter_map[ag].capabilities().skills_dir if hasattr(adapter_map[ag], "capabilities") else ".agents/skills")
+            for ag in SUPPORTED_AGENTS
+        } - {".agents/skills"})) or (".claude/skills",)
+        skill_parity = sync_project_skills(root, dry_run=not sync_skills, target_dirs=sec_dirs)
         if skill_parity.get("drifted") and not sync_skills:
             warnings.append(
                 f"Project skills drifted between .agents/skills and .claude/skills: {skill_parity['drifted']} "

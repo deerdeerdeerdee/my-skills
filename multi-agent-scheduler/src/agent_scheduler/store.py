@@ -69,12 +69,25 @@ CREATE TABLE IF NOT EXISTS resource_locks (
     lock_name TEXT PRIMARY KEY, owner_run_id TEXT NOT NULL, owner_pid INTEGER NOT NULL,
     host_boot_id TEXT NOT NULL DEFAULT '', acquired_at_utc TEXT NOT NULL, expires_at_utc TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS circuit_breakers (
+    target_key TEXT PRIMARY KEY, agent TEXT NOT NULL, model TEXT NOT NULL,
+    error_kind TEXT NOT NULL DEFAULT '', consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    open_until_utc TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', updated_at_utc TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_versions (
+    agent TEXT PRIMARY KEY, version TEXT NOT NULL DEFAULT '', binary TEXT NOT NULL DEFAULT '',
+    contract_ok INTEGER NOT NULL DEFAULT 1, contract_error TEXT NOT NULL DEFAULT '', checked_at_utc TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta_kv (
+    k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at_utc TEXT NOT NULL
+);
 """
 
 _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("runs", "owner_pid", "INTEGER NOT NULL DEFAULT 0"),
     ("runs", "host_boot_id", "TEXT NOT NULL DEFAULT ''"),
     ("runs", "on_interrupt", "TEXT NOT NULL DEFAULT 'abort'"),
+    ("runs", "progress_text", "TEXT NOT NULL DEFAULT ''"),
     ("oneshot_jobs", "expires_at_utc", "TEXT NOT NULL DEFAULT ''"),
     ("oneshot_jobs", "owner_pid", "INTEGER NOT NULL DEFAULT 0"),
     ("oneshot_jobs", "host_boot_id", "TEXT NOT NULL DEFAULT ''"),
@@ -257,6 +270,111 @@ class SchedulerStore:
         with self._connect() as conn:
             rows = conn.execute("SELECT r.* FROM runs r INNER JOIN (SELECT task_id, MAX(started_at_utc) AS mt FROM runs WHERE repo_id=? GROUP BY task_id) m ON r.task_id=m.task_id AND r.started_at_utc=m.mt WHERE r.repo_id=?", (repo_id, repo_id)).fetchall()
             return {str(r["task_id"]): dict(r) for r in rows}
+
+    def update_run_progress(self, run_id: str, progress_text: str) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE runs SET progress_text=? WHERE run_id=? AND status='running'", (progress_text[:200], run_id))
+
+    def list_runs_paginated(
+        self, *, repo_id: str = "", task_id: str = "", status: str = "", query: str = "", page: int = 1, page_size: int = 25,
+    ) -> dict[str, Any]:
+        self.reconcile_dead_owners()
+        ps = max(5, min(100, int(page_size)))
+        pg = max(1, int(page))
+        clauses = [f"{c}=?" for c, v in (("repo_id", repo_id), ("task_id", task_id), ("status", status)) if v]
+        params: list[Any] = [v for v in (repo_id, task_id, status) if v]
+        if query.strip():
+            like = f"%{query.strip()}%"
+            clauses.append("(task_id LIKE ? OR run_id LIKE ? OR summary LIKE ?)")
+            params.extend([like, like, like])
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._connect() as conn:
+            total = int(conn.execute(f"SELECT COUNT(*) FROM runs {where}", params).fetchone()[0])
+            total_pages = max(1, (total + ps - 1) // ps)
+            pg = min(pg, total_pages)
+            rows = [dict(r) for r in conn.execute(f"SELECT * FROM runs {where} ORDER BY started_at_utc DESC LIMIT ? OFFSET ?", [*params, ps, (pg - 1) * ps]).fetchall()]
+            if rows:
+                rids = [r["run_id"] for r in rows]
+                q = f"SELECT sr.run_id, sr.tier_used, a.agent, a.model, a.effort, a.error_kind FROM step_runs sr LEFT JOIN attempts a ON a.step_run_id=sr.step_run_id WHERE sr.run_id IN ({','.join('?'*len(rids))}) ORDER BY sr.started_at_utc ASC, a.seq ASC"
+                by_run: dict[str, list[dict[str, Any]]] = {}
+                for a in conn.execute(q, rids).fetchall():
+                    by_run.setdefault(a["run_id"], []).append(dict(a))
+                for r in rows:
+                    items = by_run.get(r["run_id"], [])
+                    atts = [x for x in items if x.get("agent")]
+                    last = atts[-1] if atts else {}
+                    r.update(attempts_count=len(atts), tier_used=next((x["tier_used"] for x in items if x.get("tier_used")), ""), last_agent=last.get("agent", ""), last_model=last.get("model", ""), last_effort=last.get("effort", ""), last_error_kind=last.get("error_kind", ""))
+        return {"items": rows, "total": total, "page": pg, "page_size": ps, "total_pages": total_pages}
+
+    def is_breaker_open(self, agent: str, model: str, now_utc: dt.datetime | None = None) -> dict[str, Any] | None:
+        key = f"{agent}:{model}"
+        now_iso = to_utc_iso(now_utc)
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM circuit_breakers WHERE target_key=?", (key,)).fetchone()
+            if row and str(row["open_until_utc"] or "") > now_iso:
+                return dict(row)
+        return None
+
+    def record_breaker_failure(self, agent: str, model: str, error_kind: str, detail: str, now_utc: dt.datetime | None = None) -> dict[str, Any] | None:
+        policy = {"auth_or_quota": (2, 900), "protocol_broken": (1, 1800), "model_invalid": (1, 3600)}
+        if error_kind not in policy:
+            return None
+        threshold, cooldown_s = policy[error_kind]
+        key, now = f"{agent}:{model}", now_utc or utc_now()
+        now_iso = to_utc_iso(now)
+        with self._connect() as conn:
+            cur = conn.execute("SELECT consecutive_failures FROM circuit_breakers WHERE target_key=?", (key,)).fetchone()
+            fails = (int(cur["consecutive_failures"]) if cur else 0) + 1
+            open_until = to_utc_iso(now + dt.timedelta(seconds=cooldown_s)) if fails >= threshold else ""
+            conn.execute(
+                "INSERT INTO circuit_breakers (target_key, agent, model, error_kind, consecutive_failures, open_until_utc, last_error, updated_at_utc) VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(target_key) DO UPDATE SET error_kind=excluded.error_kind, consecutive_failures=excluded.consecutive_failures, open_until_utc=excluded.open_until_utc, last_error=excluded.last_error, updated_at_utc=excluded.updated_at_utc",
+                (key, agent, model, error_kind, fails, open_until, detail[:400], now_iso),
+            )
+            return {"target_key": key, "consecutive_failures": fails, "open_until_utc": open_until}
+
+    def record_breaker_success(self, agent: str, model: str, now_utc: dt.datetime | None = None) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM circuit_breakers WHERE target_key=?", (f"{agent}:{model}",))
+
+    def list_breakers(self, now_utc: dt.datetime | None = None) -> list[dict[str, Any]]:
+        now_iso = to_utc_iso(now_utc)
+        with self._connect() as conn:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM circuit_breakers ORDER BY updated_at_utc DESC").fetchall()]
+        for r in rows:
+            r["is_open"] = bool(r.get("open_until_utc") and str(r["open_until_utc"]) > now_iso)
+        return rows
+
+    def reset_breaker(self, target_key: str = "") -> int:
+        with self._connect() as conn:
+            if target_key:
+                return conn.execute("DELETE FROM circuit_breakers WHERE target_key=?", (target_key,)).rowcount
+            return conn.execute("DELETE FROM circuit_breakers").rowcount
+
+    def record_agent_version(self, agent: str, version: str, binary: str, *, contract_ok: bool = True, contract_error: str = "", now_utc: dt.datetime | None = None) -> bool:
+        now_iso = to_utc_iso(now_utc)
+        with self._connect() as conn:
+            prev = conn.execute("SELECT version FROM agent_versions WHERE agent=?", (agent,)).fetchone()
+            changed = bool(prev and prev["version"] and version and str(prev["version"]) != version)
+            conn.execute(
+                "INSERT INTO agent_versions (agent, version, binary, contract_ok, contract_error, checked_at_utc) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(agent) DO UPDATE SET version=excluded.version, binary=excluded.binary, contract_ok=excluded.contract_ok, contract_error=excluded.contract_error, checked_at_utc=excluded.checked_at_utc",
+                (agent, version[:120], binary[:260], 1 if contract_ok else 0, contract_error[:400], now_iso),
+            )
+        return changed
+
+    def list_agent_versions(self) -> dict[str, dict[str, Any]]:
+        with self._connect() as conn:
+            return {str(r["agent"]): {**dict(r), "contract_ok": bool(r["contract_ok"])} for r in conn.execute("SELECT * FROM agent_versions ORDER BY agent ASC").fetchall()}
+
+    def get_meta(self, key: str) -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT v FROM meta_kv WHERE k=?", (key,)).fetchone()
+            return str(row["v"]) if row else ""
+
+    def set_meta(self, key: str, value: str, now_utc: dt.datetime | None = None) -> None:
+        with self._connect() as conn:
+            conn.execute("INSERT INTO meta_kv (k, v, updated_at_utc) VALUES (?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at_utc=excluded.updated_at_utc", (key, value, to_utc_iso(now_utc)))
 
     def recent_consecutive_failures(self, repo_id: str, task_id: str, limit: int = 10, *, include_deferred_quota: bool = False) -> int:
         bad = ("failed", "deferred_quota") if include_deferred_quota else ("failed",)

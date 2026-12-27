@@ -130,11 +130,11 @@ class ExecutorAndPipelineTests(unittest.TestCase):
             self.assertTrue(res3_rec["ok"])
             self.assertEqual(res3_rec["winner"]["agent"], "dsh")
 
-            # Budget splitting: when backup candidate exists, attempt 1 gets <= 65% of total timeout
+            # Independent per-attempt ceiling (healthy slow tasks are NOT chopped at 65%) + breaker skip
             seen_budgets: list[int] = []
             def record_budget_fail(req: RunRequest) -> RunResult:
                 seen_budgets.append(req.timeout_seconds)
-                return RunResult(False, "", "s1", -1, 1.0, "timeout", "timed out")
+                return RunResult(False, "", "s1", -1, 1.0, "protocol_broken", "unknown option --legacy")
             def record_budget_ok(req: RunRequest) -> RunResult:
                 seen_budgets.append(req.timeout_seconds)
                 return RunResult(True, '{"status":"OK","val":9}', "s2", 0, 1.0)
@@ -149,9 +149,18 @@ class ExecutorAndPipelineTests(unittest.TestCase):
                 home_dir=home, timeout_seconds=600, adapters=budget_adapters,
             )
             self.assertTrue(res_b["ok"])
-            self.assertEqual(len(seen_budgets), 2)
-            self.assertLessEqual(seen_budgets[0], 400)
-            self.assertGreaterEqual(seen_budgets[1], 180)
+            self.assertEqual(seen_budgets, [600, 600])
+
+            # Second run must skip dsh immediately via SQLite circuit breaker (protocol_broken)
+            seen_budgets.clear()
+            res_b2 = exec_tier(
+                repo_root=repo, tier_name="bulk", prompt_text="Return JSON",
+                home_dir=home, timeout_seconds=600, adapters=budget_adapters,
+            )
+            self.assertTrue(res_b2["ok"])
+            self.assertEqual(res_b2["winner"]["agent"], "codex")
+            self.assertEqual(len(seen_budgets), 1)
+            self.assertEqual(res_b2["attempts"][0]["error_kind"], "breaker_open")
 
             # All attempts hitting auth_or_quota MUST return status='deferred_quota' (not generic failed)
             quota_adapters = {

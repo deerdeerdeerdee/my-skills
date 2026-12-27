@@ -34,7 +34,7 @@ _MIME = {".css": "text/css; charset=utf-8", ".js": "application/javascript; char
 
 
 class _ModelCache:
-    """Thread-safe TTL cache for live 4-agent model & capability probes."""
+    """Thread-safe TTL cache for live 4-agent capability, model, and version probes."""
 
     def __init__(self, ttl_seconds: int = 300) -> None:
         self._ttl, self._lock, self._data, self._at_mono, self._at_iso, self._loading = ttl_seconds, threading.Lock(), None, 0.0, "", False
@@ -50,17 +50,25 @@ class _ModelCache:
             self._loading = True
         try:
             m_cfg = load_machine_config(home_dir).data
-            adapters, agents_cfg, catalog = build_adapters(m_cfg), m_cfg.get("agents") or {}, {}
+            store, adapters, agents_cfg, catalog = SchedulerStore(home_dir), build_adapters(m_cfg), m_cfg.get("agents") or {}, {}
             for ag in SUPPORTED_AGENTS:
                 acfg = agents_cfg.get(ag) or {}
                 bov = str(acfg.get("binary") or "").strip()
-                probe = adapters[ag].probe(bov)
+                ad = adapters[ag]
+                probe = ad.probe(bov)
                 avail = bool(probe.get("available"))
+                mods = [m.to_dict() for m in ad.list_models(bov)] if avail else []
+                ver = ad.version(bov) if (avail and hasattr(ad, "version")) else ""
+                ver_changed = False
+                if avail and ver:
+                    ver_changed = store.record_agent_version(ag, ver, str(probe.get("binary") or ""), contract_ok=len(mods) > 0, contract_error="" if mods else "empty model list")
                 catalog[ag] = {
                     "enabled": acfg.get("enabled", True) is not False, "available": avail, "binary": probe.get("binary", ""),
+                    "version": ver, "version_changed": ver_changed,
                     "max_concurrency": int(acfg.get("max_concurrency") or 4),
-                    "mcps": adapters[ag].list_mcps(bov) if avail else [],
-                    "models": [m.to_dict() for m in adapters[ag].list_models(bov)] if avail else [],
+                    "capabilities": ad.capabilities().to_dict() if hasattr(ad, "capabilities") else {},
+                    "mcps": ad.list_mcps(bov) if avail else [],
+                    "models": mods,
                 }
             now_iso = to_utc_iso()
             with self._lock:
@@ -204,12 +212,27 @@ def create_server(
                         parts = str(lk.get("lock_name") or "").split(":")
                         if len(parts) >= 2 and parts[0] == "agent" and parts[1] in agent_busy:
                             agent_busy[parts[1]] += 1
+                    adapters = build_adapters(m_loaded.data)
+                    agent_caps = {ag: adapters[ag].capabilities().to_dict() for ag in SUPPORTED_AGENTS}
                     self._json({
                         "ok": True, "server_now_utc": to_utc_iso(now), "machine": m_loaded.data, "machine_mtime": m_loaded.mtime,
                         "repo_id": repo_id, "repo": repo_cfg_obj, "repo_mtime": repo_mtime, "task_meta": task_meta,
-                        "locks": locks, "agent_busy": agent_busy, "runs": store.list_runs(repo_id=repo_id, limit=80),
+                        "locks": locks, "agent_busy": agent_busy, "agent_caps": agent_caps,
+                        "breakers": store.list_breakers(now_utc=now), "versions": store.list_agent_versions(),
+                        "runs": store.list_runs(repo_id=repo_id, limit=30),
                         "oneshots": store.list_oneshots(repo_id=repo_id, include_finished=True), "models_cache": model_cache.peek(),
                     })
+                elif path == "/api/runs":
+                    store = SchedulerStore(home_dir)
+                    res = store.list_runs_paginated(
+                        repo_id=(qs.get("repo") or [""])[0],
+                        task_id=(qs.get("task") or [""])[0],
+                        status=(qs.get("status") or [""])[0],
+                        query=(qs.get("q") or [""])[0],
+                        page=int((qs.get("page") or ["1"])[0] or 1),
+                        page_size=int((qs.get("page_size") or ["25"])[0] or 25),
+                    )
+                    self._json({"ok": True, **res})
                 elif path == "/api/models":
                     snap = model_cache.get_or_refresh(home_dir, force=(qs.get("refresh") or ["0"])[0] in ("1", "true", "yes"))
                     self._json({"ok": True, "models": {ag: info["models"] for ag, info in snap["agents"].items()}, "agents": snap["agents"], "cached_at_utc": snap["cached_at_utc"]})
@@ -260,6 +283,20 @@ def create_server(
                 elif path == "/api/machine/save":
                     saved = save_machine_config(body["config"], home_dir, expected_mtime=body.get("expected_mtime"))
                     self._json({"ok": True, "machine_mtime": saved.mtime, "path": str(saved.path)})
+                elif path == "/api/breakers/reset":
+                    cnt = SchedulerStore(home_dir).reset_breaker(str(body.get("target_key") or ""))
+                    self._json({"ok": True, "cleared": cnt})
+                elif path == "/api/agent/check":
+                    m_cfg, store = load_machine_config(home_dir).data, SchedulerStore(home_dir)
+                    adapters, agents_cfg = build_adapters(m_cfg), m_cfg.get("agents") or {}
+                    targets = [str(body["agent"])] if body.get("agent") in SUPPORTED_AGENTS else list(SUPPORTED_AGENTS)
+                    results: dict[str, Any] = {}
+                    for ag in targets:
+                        bov = str((agents_cfg.get(ag) or {}).get("binary") or "").strip()
+                        chk = adapters[ag].contract_check(bov)
+                        store.record_agent_version(ag, str(chk.get("version") or ""), adapters[ag].resolve_binary(bov), contract_ok=bool(chk.get("ok")), contract_error=str(chk.get("error") or ""))
+                        results[ag] = chk
+                    self._json({"ok": True, "results": results, "versions": store.list_agent_versions()})
                 elif path == "/api/task/run":
                     rpath, tid = self._repo_path(str(body["repo_id"])), str(body["task_id"])
                     threading.Thread(target=run_task, kwargs={"repo_root": rpath, "task_id": tid, "home_dir": home_dir, "trigger_kind": "manual"}, daemon=True).start()

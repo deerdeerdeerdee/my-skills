@@ -139,16 +139,22 @@ def execute_tier_step(
 
     attempts_log: list[dict[str, Any]] = []
     error_parts: list[str] = []
-    deadline_mono = time.monotonic() + max(5.0, float(timeout_seconds))
-    raw_ratio = (repo_cfg.get("defaults") or {}).get("first_attempt_budget_ratio", 0.65)
-    budget_ratio = min(0.85, max(0.35, float(raw_ratio)))
+    rt_cfg = machine_cfg.get("runtime") or {}
+    idle_s = int(rt_cfg.get("idle_timeout_seconds", 240))
+    loop_rep = int(rt_cfg.get("loop_repeat_threshold", 4))
+    loop_err = int(rt_cfg.get("loop_error_threshold", 6))
+
+    # If every candidate is currently breaker-open, allow probing the first candidate so the system can self-heal
+    all_breaker_open = bool(candidates) and all(
+        store.is_breaker_open(
+            str(c["agent"]).strip().lower(),
+            resolve_model_alias(machine_cfg, str(c["model"]).strip()),
+            now_utc=now_utc,
+        ) is not None
+        for c in candidates
+    )
 
     for seq, target in enumerate(candidates, 1):
-        remaining_s = deadline_mono - time.monotonic()
-        if remaining_s < 2.0:
-            raw_err = f"overall deadline ({timeout_seconds}s) exhausted before attempt {seq}"
-            error_parts.append(f"{target['agent']}/{target['model']}: {raw_err}")
-            break
         agent_name = str(target["agent"]).strip().lower()
         acfg = agents_cfg.get(agent_name) or {}
         if acfg.get("enabled", True) is False:
@@ -169,12 +175,27 @@ def execute_tier_step(
             continue
 
         resolved_model = resolve_model_alias(machine_cfg, str(target["model"]).strip())
+        if not all_breaker_open:
+            brk = store.is_breaker_open(agent_name, resolved_model, now_utc=now_utc)
+            if brk is not None:
+                raw_err = f"circuit breaker open until {brk['open_until_utc']} ({brk['error_kind']})"
+                store.record_attempt(
+                    step_run_id=step_run_id, seq=seq, agent=agent_name, model=resolved_model,
+                    effort=str(target.get("effort") or ""), exit_code=-4, error_kind="breaker_open",
+                    raw_error=raw_err, session_id="", elapsed_seconds=0.0, now_utc=now_utc,
+                )
+                attempts_log.append({"seq": seq, "agent": agent_name, "model": resolved_model, "error_kind": "breaker_open", "raw_error": raw_err})
+                error_parts.append(f"{agent_name}/{resolved_model}: {raw_err}")
+                continue
+
         effort = str(target.get("effort") or "").strip()
         binary_override = str(acfg.get("binary") or "").strip()
         max_conc = int(acfg.get("max_concurrency") or 4)
+        explicit_cap = target.get("timeout_seconds")
+        attempt_budget = max(5, int(explicit_cap)) if isinstance(explicit_cap, (int, float)) and explicit_cap > 0 else max(5, int(timeout_seconds))
         slot_owner = f"{run_id}:{step_run_id}:{seq}"
         slot_lock = _acquire_agent_slot(
-            store, agent_name, max_conc, slot_owner, wait_s, ttl_seconds=timeout_seconds + 120
+            store, agent_name, max_conc, slot_owner, wait_s, ttl_seconds=attempt_budget + 120
         )
         if not slot_lock:
             raw_err = f"concurrency limit ({max_conc}) busy after waiting {int(wait_s)}s"
@@ -187,22 +208,24 @@ def execute_tier_step(
             error_parts.append(f"{agent_name}/{resolved_model}: {raw_err}")
             continue
 
+        last_prog_t = [0.0]
+
+        def _on_prog(step_n: int, tool_n: str) -> None:
+            now_m = time.monotonic()
+            if now_m - last_prog_t[0] < 2.0:
+                return
+            last_prog_t[0] = now_m
+            lbl = f"{agent_name} · Step {step_n}" + (f" · {tool_n}" if tool_n else "")
+            try:
+                store.update_run_progress(run_id, lbl)
+            except Exception:
+                pass
+
         try:
             if ws.output_path.is_file():
                 ws.output_path.unlink()
             att_dir = ws.run_dir / f"attempt-{step_id}-{retry_index}-{seq}"
-            rem_now = max(5.0, deadline_mono - time.monotonic())
-            has_backup = any(
-                (agents_cfg.get(str(c.get("agent") or "").strip().lower()) or {}).get("enabled", True) is not False
-                for c in candidates[seq:]
-            )
-            explicit_cap = target.get("timeout_seconds")
-            if isinstance(explicit_cap, (int, float)) and explicit_cap > 0:
-                attempt_budget = max(5, int(min(rem_now, float(explicit_cap))))
-            elif has_backup and rem_now >= 120.0:
-                attempt_budget = max(60, int(rem_now * budget_ratio))
-            else:
-                attempt_budget = max(5, int(min(timeout_seconds, rem_now)))
+            supports_stream = adapter.capabilities().supports_stream_events if hasattr(adapter, "capabilities") else True
             req = RunRequest(
                 model=resolved_model,
                 effort=effort,
@@ -210,6 +233,10 @@ def execute_tier_step(
                 cwd=ws.cwd,
                 timeout_seconds=attempt_budget,
                 output_dir=att_dir,
+                idle_timeout_seconds=idle_s if supports_stream else 0,
+                loop_repeat_threshold=loop_rep if supports_stream else 0,
+                loop_error_threshold=loop_err if supports_stream else 0,
+                on_progress=_on_prog,
             )
             res: RunResult = adapter.run(req, binary_override=binary_override)
         finally:
@@ -231,6 +258,10 @@ def execute_tier_step(
         raw_err = rec_msg if recovered_after_timeout else ("" if att_ok else ("; ".join(contract_errs) if contract_errs else res.raw_error))
         err_kind = "recovered_timeout" if recovered_after_timeout else ("" if att_ok else ("contract_error" if contract_errs else res.error_kind))
         rc_eff = 0 if recovered_after_timeout else res.exit_code
+        if att_ok:
+            store.record_breaker_success(agent_name, resolved_model, now_utc=now_utc)
+        elif err_kind in ("auth_or_quota", "protocol_broken", "model_invalid"):
+            store.record_breaker_failure(agent_name, resolved_model, err_kind, raw_err, now_utc=now_utc)
         store.record_attempt(
             step_run_id=step_run_id, seq=seq, agent=agent_name, model=resolved_model, effort=effort,
             exit_code=rc_eff, error_kind=err_kind, raw_error=raw_err, session_id=res.session_id,
@@ -249,7 +280,7 @@ def execute_tier_step(
 
     joined_err = " | ".join(error_parts)
     exec_attempts = [a for a in attempts_log if a.get("error_kind")]
-    all_quota = bool(exec_attempts) and all(a.get("error_kind") == "auth_or_quota" for a in exec_attempts)
+    all_quota = bool(exec_attempts) and all(a.get("error_kind") in ("auth_or_quota", "breaker_open") for a in exec_attempts) and any(a.get("error_kind") == "auth_or_quota" for a in exec_attempts)
     final_fail_status = "deferred_quota" if all_quota else "failed"
     store.finish_step_run(
         step_run_id,
@@ -331,6 +362,7 @@ def exec_tier(
             ws=ws,
             tier_prompt_hint=tier_hint,
             preload_skills=preload_skills,
+            timeout_seconds=timeout_s,
             now_utc=now_utc,
             timezone_name=tz_name,
         )

@@ -144,6 +144,21 @@ def run_tick(
     m_cfg = load_machine_config(home_dir).data
     store = SchedulerStore(home_dir)
     reaped = store.reconcile_dead_owners(now_utc=now)
+    # Daily silent auto-GC (runs at most once per UTC calendar day)
+    today_key = now.strftime("%Y-%m-%d")
+    if store.get_meta("last_auto_gc_date") != today_key:
+        try:
+            from .workspace import prune_run_dirs
+            rt = m_cfg.get("runtime") or {}
+            store.prune(db_retention_days=int(rt.get("db_retention_days", 90)), now_utc=now)
+            for _meta in (m_cfg.get("repos") or {}).values():
+                if isinstance(_meta, dict) and _meta.get("path"):
+                    rp = Path(str(_meta["path"])).expanduser()
+                    if rp.is_dir():
+                        prune_run_dirs(rp, retention_days=int(rt.get("run_retention_days", 14)), now_utc=now)
+            store.set_meta("last_auto_gc_date", today_key, now_utc=now)
+        except Exception:
+            pass
     triggered: list[dict[str, Any]] = []
     home_args = ["--home", str(home_dir)] if home_dir else []
 

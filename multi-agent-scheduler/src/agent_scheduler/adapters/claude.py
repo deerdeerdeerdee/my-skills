@@ -6,14 +6,39 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from .base import ModelOption, RunRequest, RunResult, classify_error, first_meaningful_error, run_process_tree
-
-_DEFAULT_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "max")
-_BUILTIN_FALLBACKS: tuple[ModelOption, ...] = (
-    ModelOption(id="sonnet", label="Claude Sonnet", efforts=_DEFAULT_EFFORTS),
-    ModelOption(id="opus", label="Claude Opus", efforts=_DEFAULT_EFFORTS),
-    ModelOption(id="haiku", label="Claude Haiku", efforts=("low", "medium", "high")),
+from ..monitor import StreamEvent, StreamMonitor, short_args_hash
+from .base import (
+    AgentCapabilities,
+    ModelOption,
+    RunRequest,
+    RunResult,
+    classify_error,
+    first_meaningful_error,
+    probe_cli_version,
+    run_process_tree,
 )
+
+_STD_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
+_MAX_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "max")
+_BUILTIN_FALLBACKS: tuple[ModelOption, ...] = (
+    ModelOption(id="sonnet", label="Claude Sonnet", efforts=_MAX_EFFORTS),
+    ModelOption(id="opus", label="Claude Opus", efforts=_MAX_EFFORTS),
+    ModelOption(id="haiku", label="Claude Haiku", efforts=_STD_EFFORTS),
+)
+
+
+def _efforts_for_option(item: dict[str, Any], mid: str) -> tuple[str, ...]:
+    raw_eff = item.get("efforts") or item.get("supported_reasoning_levels") or item.get("reasoningEfforts")
+    if isinstance(raw_eff, list) and raw_eff:
+        vals = tuple(str(x.get("effort") if isinstance(x, dict) else x).strip() for x in raw_eff if x)
+        if vals:
+            return vals
+    if isinstance(raw_eff, dict) and raw_eff:
+        return tuple(("off" if k is False else str(k)) for k in raw_eff.keys())
+    low = mid.lower()
+    if any(k in low for k in ("haiku", "glm", "kimi", "minimax", "mimo")):
+        return _STD_EFFORTS
+    return _MAX_EFFORTS
 
 
 class ClaudeAdapter:
@@ -21,6 +46,9 @@ class ClaudeAdapter:
 
     def __init__(self, *, user_home: Path | None = None) -> None:
         self._user_home = user_home or Path.home()
+
+    def capabilities(self) -> AgentCapabilities:
+        return AgentCapabilities(supports_stream_events=True, skills_dir=".claude/skills", extra_settings=())
 
     def resolve_binary(self, override: str = "") -> str:
         if override and Path(override).is_file():
@@ -35,6 +63,17 @@ class ClaudeAdapter:
         binary = self.resolve_binary(binary_override)
         return {"agent": self.name, "available": bool(binary), "binary": binary}
 
+    def version(self, binary_override: str = "") -> str:
+        return probe_cli_version(self.resolve_binary(binary_override), cwd=self._user_home)
+
+    def contract_check(self, binary_override: str = "") -> dict[str, Any]:
+        binary = self.resolve_binary(binary_override)
+        if not binary:
+            return {"ok": False, "version": "", "models_count": 0, "error": "claude binary not found"}
+        ver = self.version(binary_override)
+        mods = self.list_models(binary_override)
+        return {"ok": bool(ver) and len(mods) > 0, "version": ver, "models_count": len(mods), "error": "" if ver else "claude --version failed"}
+
     def list_models(self, binary_override: str = "") -> list[ModelOption]:
         settings_path = self._user_home / ".claude" / "settings.json"
         if settings_path.is_file():
@@ -48,9 +87,12 @@ class ClaudeAdapter:
                     mid = str(item.get("model") or "").strip()
                     if not mid:
                         continue
-                    label = str(item.get("label") or mid).strip()
-                    desc = str(item.get("description") or "").strip()
-                    parsed.append(ModelOption(id=mid, label=label, efforts=_DEFAULT_EFFORTS, description=desc))
+                    parsed.append(ModelOption(
+                        id=mid,
+                        label=str(item.get("label") or mid).strip(),
+                        efforts=_efforts_for_option(item, mid),
+                        description=str(item.get("description") or "").strip(),
+                    ))
                 if parsed:
                     return parsed
             except (OSError, json.JSONDecodeError):
@@ -68,42 +110,61 @@ class ClaudeAdapter:
         servers = data.get("mcpServers") if isinstance(data, dict) else None
         return sorted(str(k) for k in servers.keys()) if isinstance(servers, dict) else []
 
+    def parse_stream_line(self, line: str) -> StreamEvent | None:
+        s = (line or "").strip()
+        if not s or not s.startswith("{"):
+            return None
+        try:
+            ev = json.loads(s)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(ev, dict):
+            return None
+        etype = str(ev.get("type") or "").lower()
+        if etype == "assistant":
+            blocks = ((ev.get("message") or {}).get("content") or []) if isinstance(ev.get("message"), dict) else []
+            for blk in blocks:
+                if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                    return StreamEvent(kind="tool_call", tool=str(blk.get("name") or "tool"), args_hash=short_args_hash(blk.get("input") or ""))
+        elif etype == "user":
+            blocks = ((ev.get("message") or {}).get("content") or []) if isinstance(ev.get("message"), dict) else []
+            for blk in blocks:
+                if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                    return StreamEvent(kind="tool_result", is_error=bool(blk.get("is_error")))
+        elif etype == "result":
+            return StreamEvent(kind="error" if ev.get("is_error") else "final", detail=str(ev.get("result") or ""))
+        return StreamEvent(kind="heartbeat")
+
     def run(self, req: RunRequest, binary_override: str = "") -> RunResult:
         binary = self.resolve_binary(binary_override)
         if not binary:
             return RunResult(ok=False, output_text="", session_id="", exit_code=127, elapsed_seconds=0.0, error_kind="cli_error", raw_error="claude binary not found")
 
-        cmd = [
-            binary,
-            "-p",
-            "--output-format", "stream-json",
-            "--verbose",
-            "--permission-mode", "bypassPermissions",
-        ]
+        cmd = [binary, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions"]
         if req.model:
             cmd.extend(["--model", req.model])
         if req.effort:
             cmd.extend(["--effort", req.effort])
 
+        mon = StreamMonitor(
+            idle_timeout_seconds=req.idle_timeout_seconds,
+            loop_repeat_threshold=req.loop_repeat_threshold,
+            loop_error_threshold=req.loop_error_threshold,
+            on_progress=req.on_progress,
+        )
         rc, stdout, stderr, timed_out, elapsed = run_process_tree(
-            cmd,
-            cwd=req.cwd,
-            timeout_seconds=req.timeout_seconds,
-            stdin_text=req.prompt,
+            cmd, cwd=req.cwd, timeout_seconds=req.timeout_seconds, stdin_text=req.prompt,
             log_path=req.output_dir / "attempt.log",
+            on_stdout_line=lambda ln: mon.feed(self.parse_stream_line(ln)) if ln.strip().startswith("{") else mon.touch(),
+            abort_check=mon.check_abort,
         )
         sid, is_err, response_text, err_text = _parse_stream(stdout)
-        ok = (rc == 0) and (not timed_out) and (not is_err)
+        ok = (rc == 0) and (not timed_out) and (not mon.stop_reason) and (not is_err)
         if not ok:
-            raw_err = err_text or first_meaningful_error(stderr, stdout, f"claude exit={rc}")
+            raw_err = mon.stop_detail or (f"timed out after {elapsed:.0f}s" if timed_out else (err_text or first_meaningful_error(stderr, stdout, f"claude exit={rc}")))
             return RunResult(
-                ok=False,
-                output_text=response_text,
-                session_id=sid,
-                exit_code=rc,
-                elapsed_seconds=elapsed,
-                error_kind=classify_error(raw_err, timed_out=timed_out),
-                raw_error=raw_err,
+                ok=False, output_text=response_text, session_id=sid, exit_code=rc, elapsed_seconds=elapsed,
+                error_kind=classify_error(raw_err, timed_out=timed_out, stop_reason=mon.stop_reason), raw_error=raw_err,
             )
         return RunResult(ok=True, output_text=response_text, session_id=sid, exit_code=0, elapsed_seconds=elapsed)
 

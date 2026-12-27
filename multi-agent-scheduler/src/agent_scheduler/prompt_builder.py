@@ -56,6 +56,7 @@ def build_prompt(
     dynamic_vars: dict[str, Any] | None = None,
     dynamic_context_md: str = "",
     retry_errors: list[str] | None = None,
+    timeout_seconds: int | None = None,
     now_utc: dt.datetime | None = None,
     timezone_name: str = "UTC",
     user_home: Path | None = None,
@@ -97,6 +98,11 @@ def build_prompt(
     ]
     if ws.input_path.is_file():
         runtime_lines.append(f"- Input Packet Path (`INPUT_PATH`): `{ws.input_path}`")
+    if isinstance(timeout_seconds, int) and timeout_seconds > 0:
+        mins = max(1, round(timeout_seconds / 60))
+        runtime_lines.append(
+            f"- Soft Time Budget: ~{mins}m ({timeout_seconds}s ceiling). Flush incremental progress to `OUTPUT_PATH` early and wrap up cleanly before budget expires."
+        )
     if dynamic_vars:
         runtime_lines.append("- Dynamic Vars: `" + json.dumps(dynamic_vars, ensure_ascii=False) + "`")
     if dynamic_context_md.strip():

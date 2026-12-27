@@ -16,6 +16,11 @@ let TASK_STATUS = "all";
 let TASK_QUERY = "";
 let RUN_STATUS_FILTER = "all";
 let RUN_TASK_FILTER = "all";
+let RUN_QUERY = "";
+let RUN_PAGE = 1;
+let RUN_PAGE_SIZE = 25;
+let RUNS_PAGED = { items: [], total: 0, page: 1, page_size: 25, total_pages: 1 };
+let RUNS_LOADING = false;
 let CATALOG_AGENT = "dsh";
 let CATALOG_QUERY = "";
 let DIRTY_TIERS = new Set();
@@ -175,8 +180,33 @@ async function loadState(repoId, { silent = false } = {}) {
   failBadge.textContent = String(recentFailN);
 
   document.getElementById("lastSyncText").textContent = `已同步 ${fmtTime(STATE.server_now_utc, { withSec: true })}`;
-  if (!silent) render();
-  else if (TAB === "overview" || TAB === "runs") render();
+  if (!silent) {
+    render();
+    if (TAB === "runs") loadRunsPage(RUN_PAGE);
+  } else if (TAB === "overview") render();
+}
+
+async function loadRunsPage(page = 1) {
+  if (!STATE) return;
+  RUN_PAGE = Math.max(1, page);
+  RUNS_LOADING = true;
+  if (TAB === "runs") render();
+  try {
+    const qs = new URLSearchParams({
+      repo: STATE.repo_id || "",
+      page: String(RUN_PAGE),
+      page_size: String(RUN_PAGE_SIZE),
+    });
+    if (RUN_STATUS_FILTER !== "all") qs.set("status", RUN_STATUS_FILTER);
+    if (RUN_TASK_FILTER !== "all") qs.set("task", RUN_TASK_FILTER);
+    if (RUN_QUERY.trim()) qs.set("q", RUN_QUERY.trim());
+    RUNS_PAGED = await api("/api/runs?" + qs.toString());
+  } catch (e) {
+    toast("加载运行历史失败: " + e.message);
+  } finally {
+    RUNS_LOADING = false;
+    if (TAB === "runs") render();
+  }
 }
 
 async function loadModels(force = false) {
@@ -277,7 +307,7 @@ function renderOverview(el) {
           <span class="dot live"></span>
           <div class="live-row-main">
             <div class="live-row-title">${esc(t.name || r.task_id)} <span class="cell-id">${esc(r.task_id)}</span></div>
-            <div class="live-row-desc">${esc(t.description || "正在执行中…")}</div>
+            <div class="live-row-desc">${esc(r.progress_text ? `实时进度：${r.progress_text}` : (t.description || "正在执行中…"))}</div>
           </div>
           <span class="pill live">已跑 ${fmtDur(elSec)}</span>
           ${r.tier_used ? `<span class="pill tier">${esc(r.tier_used)}</span>` : ""}
@@ -502,7 +532,10 @@ function renderTiers(el) {
   if (!CATALOG && !MODELS_LOADING) loadModels(false);
   const tiers = TIER_DRAFTS;
   const tasks = (STATE.repo && STATE.repo.tasks) || [];
-  const defRatio = ((STATE.repo && STATE.repo.defaults && STATE.repo.defaults.first_attempt_budget_ratio) ?? 0.65);
+  const rt = (STATE.machine && STATE.machine.runtime) || {};
+  const idleS = rt.idle_timeout_seconds ?? 240;
+  const loopRep = rt.loop_repeat_threshold ?? 4;
+  const loopErr = rt.loop_error_threshold ?? 6;
 
   renderTopbar(
     "档位与模型",
@@ -557,29 +590,23 @@ function renderTiers(el) {
                   </select>` : ""}
               </div>
               ${m.description ? `<div class="muted" style="font-size:11.5px">${esc(m.description)}</div>` : ""}
-              <div class="model-efforts">
-                ${(m.efforts && m.efforts.length)
-                  ? m.efforts.map(ef => `<span class="effort-tag">${esc(ef)}</span>`).join("")
-                  : `<span class="effort-tag">思考深度内置于模型</span>`}
-              </div>
+              ${(m.efforts && m.efforts.length) ? `<div class="model-efforts">${m.efforts.map(ef => `<span class="effort-tag">${esc(ef)}</span>`).join("")}</div>` : ""}
             </div>
           `).join("") || `<div class="empty-box" style="grid-column:1/-1">该 Agent 暂无匹配模型，可点右上角“重新探测”。</div>`}
         </div>
       `}
     </div>`;
 
-  const ratioBarHtml = `
-    <div class="panel panel-pad" style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">
-      <div>
-        <div style="font-weight:600;font-size:13px">多顺位超时预算切分保护</div>
-        <div class="muted">当档位存在第 2 顺位备胎时，首顺位最多消耗总超时的指定比例，确保超时后备胎一定有时间接力。</div>
-      </div>
-      <div style="display:flex;align-items:center;gap:8px">
-        <label for="budgetRatioSel" class="muted">首顺位预算上限</label>
-        <select id="budgetRatioSel" onchange="saveBudgetRatio(Number(this.value))">
-          ${[0.5, 0.6, 0.65, 0.7, 0.8].map(v => `<option value="${v}" ${Math.abs(defRatio - v) < 0.01 ? "selected" : ""}>${Math.round(v * 100)}%（留 ${Math.round((1 - v) * 100)}% 给备胎）</option>`).join("")}
-        </select>
-      </div>
+  const guardStripHtml = `
+    <div class="guard-strip">
+      <strong>三信号实时保护已开启</strong>
+      <span>空闲僵死：${idleS}s 零输出秒切备胎</span>
+      <span>·</span>
+      <span>死循环拦截：同工具重复 ${loopRep} 次或连错 ${loopErr} 次自动止损</span>
+      <span>·</span>
+      <span>健康慢任务：按单顺位独立天花板跑完，不半路腰斩</span>
+      <div style="flex:1"></div>
+      <button type="button" class="btn-ghost btn-sm" onclick="switchTab('agents')">去本机底座调整阈值 →</button>
     </div>`;
 
   const tierCardsHtml = Object.entries(tiers).map(([tid, t]) => {
@@ -659,7 +686,7 @@ function renderTiers(el) {
       </section>`;
   }).join("");
 
-  el.innerHTML = catalogHtml + ratioBarHtml + tierCardsHtml;
+  el.innerHTML = catalogHtml + guardStripHtml + tierCardsHtml;
 }
 
 function markTierDirty(tid) {
@@ -762,32 +789,29 @@ function openAddTierModal() {
   dlg.showModal();
 }
 
-/* ==================== 4. RUNS INSPECTOR ==================== */
+/* ==================== 4. RUNS INSPECTOR (SERVER-PAGINATED) ==================== */
 function renderRuns(el) {
-  const runs = STATE.runs || [];
   const tMap = getTaskMap();
-  const taskIds = [...new Set(runs.map(r => r.task_id))].sort();
+  const tasks = (STATE.repo && STATE.repo.tasks) || [];
+  const p = RUNS_PAGED;
+  const items = p.items || [];
 
-  renderTopbar("运行透视", `展示最近 ${runs.length} 次执行记录 · 点击任意行查看顺位容灾与原始错误`, "");
-
-  const filtered = runs.filter(r => {
-    if (RUN_STATUS_FILTER !== "all" && r.status !== RUN_STATUS_FILTER) return false;
-    if (RUN_TASK_FILTER !== "all" && r.task_id !== RUN_TASK_FILTER) return false;
-    return true;
-  });
+  renderTopbar("运行透视", `共 ${p.total} 条历史记录 · 第 ${p.page}/${p.total_pages} 页 · 点击任意行查看容灾链路与原始错误`, "");
 
   el.innerHTML = `
     <div class="toolbar">
       <div class="chip-group">
-        ${[["all", "全部"], ["running", "运行中"], ["succeeded", "成功"], ["failed", "失败"], ["skipped", "跳过"]].map(([v, l]) =>
-          `<button type="button" class="chip ${RUN_STATUS_FILTER === v ? "active" : ""}" onclick="RUN_STATUS_FILTER='${v}';render()">${l}</button>`
+        ${[["all", "全部"], ["running", "运行中"], ["succeeded", "成功"], ["failed", "失败"], ["skipped", "跳过"], ["deferred_quota", "配额暂缓"]].map(([v, l]) =>
+          `<button type="button" class="chip ${RUN_STATUS_FILTER === v ? "active" : ""}" onclick="RUN_STATUS_FILTER='${v}';loadRunsPage(1)">${l}</button>`
         ).join("")}
       </div>
       <div style="flex:1"></div>
-      <select aria-label="按任务筛选" onchange="RUN_TASK_FILTER=this.value;render()">
+      <select aria-label="按任务筛选" onchange="RUN_TASK_FILTER=this.value;loadRunsPage(1)">
         <option value="all">全部任务</option>
-        ${taskIds.map(id => `<option value="${esc(id)}" ${RUN_TASK_FILTER === id ? "selected" : ""}>${esc((tMap[id] && tMap[id].name) || id)}</option>`).join("")}
+        ${tasks.map(t => `<option value="${esc(t.id)}" ${RUN_TASK_FILTER === t.id ? "selected" : ""}>${esc(t.name || t.id)}</option>`).join("")}
       </select>
+      <input type="search" class="search-input" style="min-width:190px" placeholder="搜 Run ID / 摘要…" value="${esc(RUN_QUERY)}" onkeydown="if(event.key==='Enter'){RUN_QUERY=this.value;loadRunsPage(1)}" oninput="RUN_QUERY=this.value" />
+      <button type="button" class="btn btn-sm" onclick="loadRunsPage(1)">查询</button>
     </div>
 
     <div class="table-wrapper" tabindex="0" role="region" aria-label="运行历史记录">
@@ -803,7 +827,7 @@ function renderRuns(el) {
           </tr>
         </thead>
         <tbody>
-          ${filtered.map(r => {
+          ${RUNS_LOADING && !items.length ? `<tr><td colspan="6" class="empty-box">加载运行记录中…</td></tr>` : items.map(r => {
             const t = tMap[r.task_id] || {};
             const sm = statusMeta(r.status);
             return `<tr class="clickable" onclick="openRunDrawer('${esc(r.run_id)}')">
@@ -818,27 +842,84 @@ function renderRuns(el) {
               </td>
               <td><span class="pill ${sm.cls}">${sm.label}</span></td>
               <td class="num" style="white-space:nowrap">${fmtDur(r.elapsed_seconds)}</td>
-              <td><div class="truncate" title="${esc(r.summary)}">${esc(r.summary || "—")}</div></td>
+              <td><div class="truncate" title="${esc(r.summary)}">${esc(r.summary || r.progress_text || "—")}</div></td>
             </tr>`;
           }).join("") || `<tr><td colspan="6" class="empty-box">当前筛选条件下暂无运行记录。</td></tr>`}
         </tbody>
       </table>
+      <div class="pagination-bar">
+        <span class="num">共 ${p.total} 条 · 每页 ${p.page_size} 条 · 当前第 ${p.page} / ${p.total_pages} 页</span>
+        <div class="pagination-btns">
+          <button type="button" class="btn btn-sm" ${p.page <= 1 ? "disabled" : ""} onclick="loadRunsPage(${p.page - 1})">上一页</button>
+          <button type="button" class="btn btn-sm" ${p.page >= p.total_pages ? "disabled" : ""} onclick="loadRunsPage(${p.page + 1})">下一页</button>
+        </div>
+      </div>
     </div>`;
 }
 
-/* ==================== 5. MACHINE AGENTS & DOCTOR ==================== */
+/* ==================== 5. MACHINE AGENTS, BREAKERS & VERSIONS ==================== */
 function renderAgents(el) {
   const agents = (STATE.machine && STATE.machine.agents) || {};
+  const rt = (STATE.machine && STATE.machine.runtime) || {};
   const busy = STATE.agent_busy || {};
+  const caps = STATE.agent_caps || {};
+  const versions = STATE.versions || {};
+  const breakers = STATE.breakers || [];
 
   renderTopbar(
     "本机 4 端底座",
-    "直写 ~/.agent-scheduler/config.yaml · 控制本机 CLI 并发上限、启停与环境体检",
+    "直写 ~/.agent-scheduler/config.yaml · 4 端能力自描述配置、版本指纹、熔断管理与三信号阈值",
     `
-      <button type="button" class="btn btn-sm" onclick="runDoctor()">运行 4 端体检</button>
+      <button type="button" class="btn btn-sm" onclick="checkContracts()">运行 4 端契约冒烟</button>
+      <button type="button" class="btn btn-sm" onclick="runDoctor()">全量体检</button>
       <button type="button" class="btn btn-sm btn-primary" onclick="saveMachine()">保存本机配置</button>
     `
   );
+
+  const breakerHtml = `
+    <div class="panel">
+      <div class="panel-head">
+        <strong>顺位熔断与冷却状态（SQLite 持久态）</strong>
+        ${breakers.length ? `<button type="button" class="btn btn-sm" onclick="resetBreaker('')">全部一键解封</button>` : `<span class="pill ok">当前无熔断</span>`}
+      </div>
+      ${breakers.length ? `
+        <table class="data-table">
+          <thead><tr><th>目标顺位</th><th>原因</th><th>状态</th><th>冷却至 (${esc(projectTz())})</th><th>最后报错</th><th></th></tr></thead>
+          <tbody>
+            ${breakers.map(b => `<tr>
+              <th class="mono">${esc(b.target_key)}</th>
+              <td><span class="pill warn">${esc(b.error_kind)}</span></td>
+              <td><span class="pill ${b.is_open ? "bad" : "ok"}">${b.is_open ? "熔断跳过中" : "已恢复"}</span></td>
+              <td class="num">${b.open_until_utc ? fmtTime(b.open_until_utc, { withDate: true }) : "—"}</td>
+              <td><div class="truncate">${esc(b.last_error)}</div></td>
+              <td><button type="button" class="btn btn-sm" onclick="resetBreaker('${esc(b.target_key)}')">解封</button></td>
+            </tr>`).join("")}
+          </tbody>
+        </table>` : `<div class="panel-pad muted">所有 Agent 与模型通道畅通。当某模型连续配额耗尽、下线或升级协议破损时，系统会自动进入短熔断绕行，防止反复撞墙。</div>`}
+    </div>`;
+
+  const guardCfgHtml = `
+    <div class="panel">
+      <div class="panel-head"><strong>三信号监管与自动清理阈值</strong><span class="muted">保存后全局生效</span></div>
+      <div class="panel-pad" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px">
+        <div class="field-group" style="margin:0">
+          <label>空闲僵死秒数（idle_timeout）</label>
+          <input type="number" min="0" max="1800" value="${rt.idle_timeout_seconds ?? 240}" oninput="STATE.machine.runtime.idle_timeout_seconds=Number(this.value)" />
+        </div>
+        <div class="field-group" style="margin:0">
+          <label>死循环同参重复上限</label>
+          <input type="number" min="0" max="20" value="${rt.loop_repeat_threshold ?? 4}" oninput="STATE.machine.runtime.loop_repeat_threshold=Number(this.value)" />
+        </div>
+        <div class="field-group" style="margin:0">
+          <label>死循环连续工具报错上限</label>
+          <input type="number" min="0" max="20" value="${rt.loop_error_threshold ?? 6}" oninput="STATE.machine.runtime.loop_error_threshold=Number(this.value)" />
+        </div>
+        <div class="field-group" style="margin:0">
+          <label>产物目录自动保留（天）</label>
+          <input type="number" min="1" max="365" value="${rt.run_retention_days ?? 14}" oninput="STATE.machine.runtime.run_retention_days=Number(this.value)" />
+        </div>
+      </div>
+    </div>`;
 
   const docHtml = DOCTOR ? `
     <div class="panel">
@@ -848,15 +929,6 @@ function renderAgents(el) {
       </div>
       <div class="panel-pad" style="display:flex;flex-direction:column;gap:10px">
         ${(DOCTOR.warnings || []).length ? `<div class="attempt-err" style="background:var(--warn-bg);color:var(--warn)">${DOCTOR.warnings.map(w => `• ${esc(w)}`).join("<br>")}</div>` : `<div class="muted" style="color:var(--ok)">✓ 4 端 CLI、模型引用、MCP 与技能镜像全部对齐。</div>`}
-        <div class="agent-mini-grid" style="padding:0;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
-          ${Object.entries(DOCTOR.agents || {}).map(([ag, info]) => `
-            <div class="agent-mini">
-              <div class="agent-mini-top"><span><span class="dot ${info.available ? "ok" : "bad"}" style="margin-right:6px"></span>${AGENT_LABELS[ag] || ag}</span><span class="muted">${info.models_count} 模型</span></div>
-              <div class="muted mono" style="font-size:11px;word-break:break-all">${esc(info.binary || "未找到可执行文件")}</div>
-              <div class="muted">MCP: ${(info.mcps || []).join(", ") || "无"}</div>
-            </div>
-          `).join("")}
-        </div>
       </div>
     </div>` : "";
 
@@ -864,27 +936,62 @@ function renderAgents(el) {
     <div class="table-wrapper" tabindex="0" role="region" aria-label="本机 Agent 配置" style="margin-bottom:18px">
       <table class="data-table">
         <thead>
-          <tr><th>Agent</th><th>状态</th><th>启用</th><th>并发上限</th><th>当前占用</th><th>可执行路径覆盖（留空自动发现）</th></tr>
+          <tr><th>Agent &amp; 版本指纹</th><th>契约状态</th><th>启用</th><th>并发上限</th><th>专属配置 &amp; 路径覆盖</th></tr>
         </thead>
         <tbody>
           ${AGENTS.map(k => {
             const v = agents[k] || { enabled: true, max_concurrency: 4, binary: "" };
             const cat = CATALOG && CATALOG.agents && CATALOG.agents[k];
+            const ver = versions[k];
+            const extra = (caps[k] && caps[k].extra_settings) || [];
             return `<tr>
-              <th><strong>${AGENT_LABELS[k]}</strong> <span class="cell-id">${k}</span></th>
-              <td><span class="pill ${cat ? (cat.available ? "ok" : "bad") : ""}">${cat ? (cat.available ? "在线" : "不可用") : "待探测"}</span></td>
+              <th>
+                <div><strong>${AGENT_LABELS[k]}</strong> <span class="cell-id">${k}</span></div>
+                <div class="muted mono" style="font-size:11px;margin-top:2px">${esc((cat && cat.version) || (ver && ver.version) || "未探测版本")}</div>
+              </th>
+              <td>
+                <span class="pill ${ver ? (ver.contract_ok ? "ok" : "bad") : (cat && cat.available ? "ok" : "")}">${ver ? (ver.contract_ok ? "契约通过" : "协议异常") : (cat && cat.available ? "在线" : "待检")}</span>
+                <div class="muted num" style="margin-top:3px">占槽 ${busy[k] || 0}/${v.max_concurrency || 4}</div>
+              </td>
               <td>
                 <label class="switch"><input type="checkbox" ${v.enabled !== false ? "checked" : ""} onchange="STATE.machine.agents['${k}'].enabled=this.checked" /><span class="switch-track"></span></label>
               </td>
-              <td><input type="number" min="1" max="32" style="width:76px" value="${v.max_concurrency || 4}" oninput="STATE.machine.agents['${k}'].max_concurrency=Number(this.value)" /></td>
-              <td class="num muted">${busy[k] || 0} / ${v.max_concurrency || 4}</td>
-              <td><input type="text" style="width:100%" value="${esc(v.binary || "")}" placeholder="自动从系统 PATH 发现" oninput="STATE.machine.agents['${k}'].binary=this.value" /></td>
+              <td><input type="number" min="1" max="32" style="width:74px" value="${v.max_concurrency || 4}" oninput="STATE.machine.agents['${k}'].max_concurrency=Number(this.value)" /></td>
+              <td>
+                <div style="display:flex;flex-direction:column;gap:6px">
+                  <input type="text" style="width:100%" value="${esc(v.binary || "")}" placeholder="可执行路径覆盖（留空自动发现，新版故障时可指回旧版）" oninput="STATE.machine.agents['${k}'].binary=this.value" />
+                  ${extra.map(f => `<div style="display:flex;align-items:center;gap:8px"><span class="muted">${esc(f.label)}</span><input type="text" style="width:180px" value="${esc(v[f.key] ?? f.default ?? "")}" placeholder="${esc(f.placeholder || "")}" oninput="STATE.machine.agents['${k}']['${esc(f.key)}']=this.value" /></div>`).join("")}
+                </div>
+              </td>
             </tr>`;
           }).join("")}
         </tbody>
       </table>
     </div>
-    ${docHtml}`;
+    ${breakerHtml}${guardCfgHtml}${docHtml}`;
+}
+
+async function resetBreaker(targetKey) {
+  try {
+    const res = await api("/api/breakers/reset", { method: "POST", body: JSON.stringify({ target_key: targetKey }) });
+    toast(`已解封 ${res.cleared} 条熔断记录`);
+    await loadState(STATE.repo_id);
+  } catch (e) {
+    toast("解封失败: " + e.message);
+  }
+}
+
+async function checkContracts() {
+  try {
+    toast("正在运行 4 端 CLI 版本与契约冒烟…");
+    const res = await api("/api/agent/check", { method: "POST", body: JSON.stringify({}) });
+    STATE.versions = res.versions;
+    const bad = Object.entries(res.results || {}).filter(([, r]) => !r.ok).map(([k]) => k);
+    toast(bad.length ? `发现协议异常：${bad.join(", ")}` : "4 端 CLI 契约冒烟全部通过");
+    render();
+  } catch (e) {
+    toast("冒烟失败: " + e.message);
+  }
 }
 
 async function runDoctor() {
@@ -1096,6 +1203,7 @@ function switchTab(nextTab) {
   if (location.hash !== "#" + TAB) history.replaceState(null, "", "#" + TAB);
   document.querySelectorAll(".nav-item").forEach(b => b.classList.toggle("active", b.dataset.tab === TAB));
   if (TAB === "tiers" && !CATALOG && !MODELS_LOADING) loadModels(false);
+  if (TAB === "runs") loadRunsPage(RUN_PAGE);
   render();
 }
 const initHash = (location.hash || "").replace(/^#/, "");

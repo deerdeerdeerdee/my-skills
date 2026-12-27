@@ -141,8 +141,10 @@ def run_process_tree(
     shell: bool = False,
     env_extra: dict[str, str] | None = None,
     log_path: Path | None = None,
+    on_stdout_line: Any = None,
+    abort_check: Any = None,
 ) -> tuple[int, str, str, bool, float]:
-    """Run a child command (agent or shell), enforce strict timeout, and guarantee tree cleanup."""
+    """Run a child command (agent or shell), enforce timeout + live stream monitor, and guarantee tree cleanup."""
     _install_cleanup_hooks()
     t0 = time.monotonic()
     env = None
@@ -172,17 +174,81 @@ def run_process_tree(
     with _ACTIVE_LOCK:
         _ACTIVE_PROCS.add(proc)
     try:
-        stdout, stderr = proc.communicate(input=stdin_text, timeout=max(1.0, float(timeout_seconds)))
-        rc, timed_out = proc.returncode, False
-    except subprocess.TimeoutExpired:
-        terminate_process_tree(proc)
-        try:
-            stdout, stderr = proc.communicate(timeout=5)
-        except Exception:
-            stdout, stderr = "", ""
-        rc, timed_out = -1, True
-        if not stderr.strip():
-            stderr = f"timed out after {int(timeout_seconds)}s"
+        if on_stdout_line is None and abort_check is None:
+            try:
+                stdout, stderr = proc.communicate(input=stdin_text, timeout=max(1.0, float(timeout_seconds)))
+                rc, timed_out = proc.returncode, False
+            except subprocess.TimeoutExpired:
+                terminate_process_tree(proc)
+                try:
+                    stdout, stderr = proc.communicate(timeout=5)
+                except Exception:
+                    stdout, stderr = "", ""
+                rc, timed_out = -1, True
+                if not stderr.strip():
+                    stderr = f"timed out after {int(timeout_seconds)}s"
+        else:
+            out_chunks: list[str] = []
+            err_chunks: list[str] = []
+
+            def _feed_stdin() -> None:
+                if proc.stdin is None:
+                    return
+                try:
+                    if stdin_text is not None:
+                        proc.stdin.write(stdin_text)
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+            def _drain(stream: Any, bucket: list[str], cb: Any) -> None:
+                if stream is None:
+                    return
+                try:
+                    for line in iter(stream.readline, ""):
+                        bucket.append(line)
+                        if cb is not None:
+                            try:
+                                cb(line)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+            t_in = threading.Thread(target=_feed_stdin, daemon=True) if stdin_text is not None else None
+            t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks, on_stdout_line), daemon=True)
+            t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks, None), daemon=True)
+            if t_in is not None:
+                t_in.start()
+            t_out.start()
+            t_err.start()
+
+            deadline = t0 + max(1.0, float(timeout_seconds))
+            timed_out = False
+            aborted = False
+            while proc.poll() is None:
+                if abort_check is not None:
+                    reason, _ = abort_check()
+                    if reason:
+                        aborted = True
+                        terminate_process_tree(proc)
+                        break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    terminate_process_tree(proc)
+                    break
+                time.sleep(0.2)
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            stdout, stderr = "".join(out_chunks), "".join(err_chunks)
+            rc = -1 if (timed_out or aborted) else int(proc.returncode or 0)
+            if timed_out and not stderr.strip():
+                stderr = f"timed out after {int(timeout_seconds)}s"
     finally:
         with _ACTIVE_LOCK:
             _ACTIVE_PROCS.discard(proc)

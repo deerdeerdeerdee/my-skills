@@ -213,6 +213,7 @@ def run_task(
                         forbid.add(val)
 
                 tier_hint = str(((r_cfg.get("tiers") or {}).get(step_tier) or {}).get("prompt_hint") or "")
+                step_to = int(step.get("timeout_seconds") or timeout_s)
                 assembled = build_prompt(
                     base_prompt=_load_step_prompt(step, root),
                     ws=ws,
@@ -220,13 +221,14 @@ def run_task(
                     preload_skills=list(step.get("preload_skills") or preload_skills),
                     dynamic_vars=ctx_vars,
                     dynamic_context_md=ctx_md,
+                    timeout_seconds=step_to,
                     now_utc=now_utc,
                     timezone_name=tz_name,
                 )
                 a_res = execute_tier_step(
                     store=store, machine_cfg=m_cfg, repo_cfg=r_cfg, run_id=run_id,
                     step_id=sid, tier_name=step_tier, prompt_text=assembled, ws=ws,
-                    timeout_seconds=int(step.get("timeout_seconds") or timeout_s),
+                    timeout_seconds=step_to,
                     forbid_agents=forbid, output_contract=step.get("output_contract"),
                     adapters=adapter_map, concurrency_wait_seconds=concurrency_wait_seconds,
                     kind=kind, now_utc=now_utc,
