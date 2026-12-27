@@ -23,8 +23,9 @@ from media_forge_pkg.providers.errors import ProviderError
 
 _HD_VIDEO_SIZE_MAP = {"16:9": "1920x1080", "9:16": "1080x1920", "1:1": "1080x1080"}
 
-# Heuristic capability defaults for newly synced Magpie models (updated on live probe)
-_FREE_PREFIXES = ("ai-studio/", "workbuddy-ai/", "modelscope/", "opendesign/")
+# Only explicitly confirmed zero-cost pools may auto-verify as T1_free_pool.
+# All other newly discovered Magpie channels enter `quarantine` (`pricing_trust: unconfirmed`) until audited & promoted!
+_CONFIRMED_FREE_PREFIXES = ("ai-studio/", "workbuddy-ai/", "modelscope/")
 
 
 def normalize_magpie_video_size(size: str | None) -> str | None:
@@ -121,21 +122,32 @@ def _slugify_channel(prefix: str, model_id: str) -> str:
 def _infer_magpie_channel(model_id: str, *, is_video: bool) -> dict[str, Any]:
     prov = model_id.split("/", 1)[0].lower()
     low = model_id.lower()
-    is_free = model_id.lower().startswith(_FREE_PREFIXES)
-    tier = "T1_free_pool" if is_free else ("T3_specialist_video" if is_video else "T2_paid_relay")
+    is_confirmed_free = low.startswith(_CONFIRMED_FREE_PREFIXES)
     if is_video:
+        if "opendesign/magi-2" in low:
+            # Paid subscription/wallet video model ($0.048/s ≈ ¥0.35/s); MUST stay quarantined until owner confirms Go/Pro access!
+            return {
+                "source": "magpie", "protocol": "magpie_video", "model": model_id,
+                "tier": "T3_specialist_video", "relay_id": "magpie-opendesign", "group_name": "opendesign",
+                "real_cost_per_sec_cny": 0.35, "quality_score": 90,
+                "status": "quarantine", "pricing_trust": "unconfirmed", "funded": True,
+                "probe_notes": "OpenDesign MAGI-2 ($0.048/s ≈ ¥0.35/s); quarantined until audited & promoted.",
+                "capabilities": {
+                    "max_res": 1080, "i2v": True, "t2v": True,
+                    "supports_i2v": True, "supports_t2v": True,
+                    "supports_native_audio": True, "has_corner_badge": False, "max_seconds": 10,
+                },
+            }
         has_badge = "kling" in low and "workbuddy" in prov
         max_res = 720 if "workbuddy" in prov else 1080
         return {
-            "source": "magpie",
-            "protocol": "magpie_video",
-            "model": model_id,
-            "tier": tier,
-            "relay_id": f"magpie-{prov}",
-            "group_name": prov,
-            "real_cost_cny": 0.0 if is_free else 0.80,
-            "quality_score": 88 if "magi-2" in low else 84,
-            "status": "verified",
+            "source": "magpie", "protocol": "magpie_video", "model": model_id,
+            "tier": "T1_free_pool" if is_confirmed_free else "T3_specialist_video",
+            "relay_id": f"magpie-{prov}", "group_name": prov,
+            "real_cost_cny": 0.0 if is_confirmed_free else 1.50,
+            "quality_score": 84,
+            "status": "verified" if is_confirmed_free else "quarantine",
+            "pricing_trust": "confirmed_free" if is_confirmed_free else "unconfirmed",
             "funded": True,
             "capabilities": {
                 "max_res": max_res, "i2v": True, "t2v": True,
@@ -147,15 +159,13 @@ def _infer_magpie_channel(model_id: str, *, is_video: bool) -> dict[str, Any]:
     max_res = 4096 if ("gpt-image-2.6" in low or "4k" in low) else 2048
     quality = 93 if ("nano-banana-3" in low or "gpt-image-2.6-sunburst" in low) else (88 if "qwen" in low else 84)
     return {
-        "source": "magpie",
-        "protocol": "magpie_image",
-        "model": model_id,
-        "tier": tier,
-        "relay_id": f"magpie-{prov}",
-        "group_name": prov,
-        "real_cost_cny": 0.0 if is_free else 0.10,
+        "source": "magpie", "protocol": "magpie_image", "model": model_id,
+        "tier": "T1_free_pool" if is_confirmed_free else "T2_paid_relay",
+        "relay_id": f"magpie-{prov}", "group_name": prov,
+        "real_cost_cny": 0.0 if is_confirmed_free else 0.12,
         "quality_score": quality,
-        "status": "verified",
+        "status": "verified" if is_confirmed_free else "quarantine",
+        "pricing_trust": "confirmed_free" if is_confirmed_free else "unconfirmed",
         "funded": True,
         "capabilities": {
             "max_res": max_res, "edit": True, "supports_ref_edit": True,

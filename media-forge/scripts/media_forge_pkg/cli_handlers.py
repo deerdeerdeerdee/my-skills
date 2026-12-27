@@ -16,6 +16,7 @@ from media_forge_pkg.evolve import ecpa_report, hygiene_audit, recharge_advisor
 from media_forge_pkg.ops.real_prep import prep_real_media
 from media_forge_pkg.ops.render_html import find_headless_browser
 from media_forge_pkg.pipeline import _sync_project_sink, run_single_shot
+from media_forge_pkg.providers.governance import governance_scorecard, relay_add, relay_audit, relay_promote, relay_set_status
 from media_forge_pkg.providers.magpie import sync_magpie_channels
 from media_forge_pkg.providers.probe import probe_channel, probe_relay_balances
 from media_forge_pkg.providers.router import compute_health_alerts, select_candidates
@@ -150,9 +151,34 @@ def cmd_evolve(args: argparse.Namespace) -> int:
         emit_json(ecpa_report(cfg, gl, days=args.days))
     elif args.ev_action == "recharge":
         emit_json(recharge_advisor(cfg, gl, days=args.days))
+    elif args.ev_action == "scorecard":
+        emit_json(governance_scorecard(cfg, gl, days=args.days))
     elif args.ev_action == "lessons":
         emit_json({"lessons": gl.list_lessons(limit=args.limit)})
     return 0
+
+
+def cmd_relay(args: argparse.Namespace) -> int:
+    cfg, gl, _ = load_ctx(args)
+    act = args.relay_action
+    if act == "add":
+        emit_json(relay_add(cfg, gl, relay_id=args.relay_id, base_url=args.base_url, api_key_env=args.key_env, daily_cap_cny=args.daily_cap, manual_topup_cny=args.topup_cny))
+        return 0
+    if act == "audit":
+        res = relay_audit(cfg, gl, channel_id=args.channel, cap=args.cap, max_budget_cny=args.max_budget_cny)
+        emit_json(res)
+        return 0 if res.get("ok") else 1
+    if act == "promote":
+        emit_json(relay_promote(cfg, gl, channel_id=args.channel, cost_cny=args.cost_cny, cost_per_sec_cny=args.cost_per_sec_cny, pricing_trust=args.pricing_trust, daily_cap_cny=args.daily_cap))
+        return 0
+    if act in ("disable", "standby", "enable"):
+        st = "active" if act == "enable" else ("disabled" if act == "disable" else "standby")
+        emit_json(relay_set_status(cfg, gl, relay_id=args.relay_id, status=st, daily_cap_cny=getattr(args, "daily_cap", None), reason=getattr(args, "reason", "")))
+        return 0
+    if act == "status":
+        emit_json(probe_relay_balances(cfg, gl))
+        return 0
+    raise ValueError(f"Unknown relay action: {act}")
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:

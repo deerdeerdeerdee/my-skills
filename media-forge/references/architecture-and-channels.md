@@ -43,7 +43,16 @@ mf channels probe example_grok_vid --live --cap i2v --max-budget-cny 0.6
 | `RATE_LIMIT` | 429 RPM / concurrency | Short 3-minute cooldown + cross-`relay_id` failover |
 | `TRANSIENT` | 5xx / timeout / TLS EOF | 10-minute cooldown + cross-`relay_id` failover |
 
-## 3. Clean Machine Migration Checklist
+## 3. Safety x Cost x Quality Channel Governance (v2.1)
+
+Every new relay or auto-discovered paid Magpie model enters **`quarantine` / `sandbox` + `pricing_trust: unconfirmed`** by default (never silently promoted as free or routed in production until audited):
+
+1. **Register in Sandbox**: `mf relay add <relay_id> <base_url> --api-key-env <ENV> --daily-cap 3.0` (writes `~/.media-forge/channels.d/relays.yaml`, discovers media models, caps spend at ¥3/day).
+2. **3-Axis Admission Audit**: `mf relay audit <channel_id> --cap i2v --max-budget-cny 1.0` (auto-detects `newapi_video` I2V dialect `schema_profile`, measures actual balance delta, and compares against the current slot champion).
+3. **Graduate or Kill-Switch**: `mf relay promote <channel_id> --cost-cny <real_cny> --pricing-trust confirmed_paid --daily-cap 5.0` or instant `mf relay disable <relay_id>` / `standby` / `enable`.
+4. **Runtime Drift Guards & Scorecard**: Post-run checks flag `QUALITY_DRIFT_RES_DOWNGRADE`, `QUALITY_DRIFT_UNEXPECTED_BADGE`, auto-degrade channels after 3 consecutive failures (`L1 fail` or `L3 < 70`), and suspend relays on `PRICE_SPIKE_ALERT` (`actual drop > 1.5x est`). Inspect with `mf evolve scorecard`.
+
+## 4. Clean Machine Migration Checklist
 
 ```bash
 # 1. Install CLI into an isolated uv tool venv (optional: add --with rapidocr-onnxruntime for CJK OCR)

@@ -210,6 +210,10 @@ class ForgeConfig:
             real_cost_per_sec_cny=float(pdict.get("real_cost_per_sec_cny") or 0.0),
             quality_score=int(pdict.get("quality_score") or 80),
             status=str(pdict.get("status") or "unverified"),
+            pricing_trust=str(
+                pdict.get("pricing_trust")
+                or ("confirmed_free" if str(pdict.get("tier") or "") in ("T0_host_native_sub", "T1_free_pool") and float(pdict.get("real_cost_cny") or 0.0) <= 0.0 else "confirmed_paid")
+            ),
             funded=bool(pdict.get("funded", True)),
             verified_at=str(pdict.get("verified_at") or ""),
             probe_notes=str(pdict.get("probe_notes") or ""),
@@ -303,8 +307,17 @@ def load_config(
                 relays_map.update(doc["relays"])
             if isinstance(doc.get("channels"), dict):
                 channels_map.update(doc["channels"])
-    # 2. Backward-compatible merge of top-level providers in config.yaml
+    # 2. Backward-compatible merge of top-level providers in config.yaml (deduping overlapping synced Magpie models)
     if isinstance(raw.get("providers"), dict):
+        user_models = {
+            (str(v.get("protocol") or ""), str(v.get("model") or ""))
+            for v in raw["providers"].values() if isinstance(v, dict)
+        }
+        # Drop duplicate auto-synced entries when user already declared the same (protocol, model) explicitly
+        for k in list(channels_map.keys()):
+            cv = channels_map[k]
+            if cv.get("source") == "magpie" and (str(cv.get("protocol") or ""), str(cv.get("model") or "")) in user_models and k not in raw["providers"]:
+                del channels_map[k]
         for k, v in raw["providers"].items():
             if isinstance(v, dict):
                 channels_map.setdefault(k, {}).update(v)

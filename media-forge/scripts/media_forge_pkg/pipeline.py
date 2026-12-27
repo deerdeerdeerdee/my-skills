@@ -13,6 +13,7 @@ from media_forge_pkg.db import GlobalLedger, ProjectLedger, file_sha256, new_id,
 from media_forge_pkg.ops.pack import extract_poster, pack_image, pack_web_mp4
 from media_forge_pkg.ops.real_prep import prep_real_media
 from media_forge_pkg.providers.base import ChannelSpec, GenerationRequest
+from media_forge_pkg.providers.governance import check_post_run_drift
 from media_forge_pkg.providers.router import execute_generation
 from media_forge_pkg.qa.critic import run_blind_critic, run_tournament_pick
 from media_forge_pkg.qa.l1_image import IMAGE_EXTS, qa_image_l1
@@ -230,16 +231,24 @@ def run_single_shot(
         if kind == "video" and gen_res.get("status") == "submitted":
             return {"status": "submitted", "job": job_row, "result": gen_res, "alerts": gen_res.get("alerts") or []}
 
-        # L1 QA + L2 sheet
+        # L1 QA + L2 sheet + runtime quality drift check
         if kind == "image":
             last_l1 = qa_image_l1(cand_file, white_bg=white_bg, transparent=transparent, check_no_cjk=(traits.fidelity == "real_clean"), ref_path=(ref_list[0] if ref_list else None))
             if ref_list:
                 last_sheet = make_diff_sheet(ref_list[0], cand_file, run_dir / "qa" / f"qa_{slug}_r{loop_idx}.png")["sheet_path"]
             else:
                 last_sheet = str(cand_file)
+            measured_res = max(int((last_l1.get("metrics") or {}).get("width") or 0), int((last_l1.get("metrics") or {}).get("height") or 0))
+            det_badge = False
         else:
             last_l1 = qa_video_l1(cand_file, motion_audio=traits.motion_audio, check_corner_badge=bool(gen_res.get("has_corner_badge")))
             last_sheet = make_video_contact_sheet(cand_file, run_dir / "qa" / f"qa_{slug}_r{loop_idx}.png", ref_frame_path=ff_path, peak_motion_sec=(last_l1.get("dynamics") or {}).get("peak_motion_sec"))["sheet_path"]
+            meta_v = last_l1.get("meta") or {}
+            measured_res = min(int(meta_v.get("width") or 0), int(meta_v.get("height") or 0))
+            det_badge = bool((last_l1.get("dynamics") or {}).get("corner_badge_flags"))
+        if gen_res.get("provider") and gen_res["provider"] in cfg.channels_map:
+            drift_alerts = check_post_run_drift(cfg, gledger, spec=cfg.get_channel(str(gen_res["provider"])), measured_res=measured_res or None, detected_badge=det_badge)
+            gen_res.setdefault("alerts", []).extend(drift_alerts)
 
         if not run_critic and auto_fix <= 0:
             break

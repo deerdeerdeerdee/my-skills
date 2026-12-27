@@ -14,6 +14,7 @@ from media_forge_pkg.cli_handlers import (
     cmd_image,
     cmd_qa,
     cmd_real_prep,
+    cmd_relay,
     cmd_video,
     emit_json,
     load_ctx,
@@ -204,10 +205,36 @@ def build_parser() -> argparse.ArgumentParser:
     c_cc.add_argument("channel", nargs="?", default=None)
     p_ch.set_defaults(func=cmd_channels)
 
-    # 10. evolve / style / gc / doctor / init
-    p_ev = sub.add_parser("evolve", help="Empirical ECPA analytics, recharge advisor, and rolling lessons")
+    # 10. relay governance & evolve / style / gc / doctor / init
+    p_rl = sub.add_parser("relay", help="Relay safety/cost/quality governance: add | audit | promote | disable | standby | enable | status")
+    rl_sub = p_rl.add_subparsers(dest="relay_action", required=True)
+    ra = rl_sub.add_parser("add")
+    ra.add_argument("relay_id")
+    ra.add_argument("--base-url", required=True)
+    ra.add_argument("--key-env", required=True)
+    ra.add_argument("--daily-cap", type=float, default=3.0)
+    ra.add_argument("--topup-cny", type=float, default=None)
+    rau = rl_sub.add_parser("audit")
+    rau.add_argument("channel")
+    rau.add_argument("--cap", default=None)
+    rau.add_argument("--max-budget-cny", type=float, default=1.0)
+    rpr = rl_sub.add_parser("promote")
+    rpr.add_argument("channel")
+    rpr.add_argument("--cost-cny", type=float, default=None)
+    rpr.add_argument("--cost-per-sec-cny", type=float, default=None)
+    rpr.add_argument("--pricing-trust", default="confirmed_paid", choices=["confirmed_free", "confirmed_paid"])
+    rpr.add_argument("--daily-cap", type=float, default=None)
+    for r_act in ("disable", "standby", "enable"):
+        rs = rl_sub.add_parser(r_act)
+        rs.add_argument("relay_id")
+        rs.add_argument("--daily-cap", type=float, default=None)
+        rs.add_argument("--reason", default="")
+    rl_sub.add_parser("status")
+    p_rl.set_defaults(func=cmd_relay)
+
+    p_ev = sub.add_parser("evolve", help="Empirical ECPA analytics, recharge advisor, governance scorecard, and lessons")
     ev_sub = p_ev.add_subparsers(dest="ev_action", required=True)
-    for act_name in ("report", "recharge"):
+    for act_name in ("report", "recharge", "scorecard"):
         s = ev_sub.add_parser(act_name)
         s.add_argument("--days", type=int, default=30)
     el = ev_sub.add_parser("lessons")

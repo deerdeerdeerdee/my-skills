@@ -63,6 +63,17 @@ CREATE TABLE IF NOT EXISTS lessons (
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS relay_state (
+    relay_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'active',
+    daily_cap_cny REAL,
+    manual_topup_cny REAL,
+    last_balance_cny REAL,
+    last_balance_checked_at TEXT NOT NULL DEFAULT '',
+    drift_notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -225,6 +236,72 @@ class GlobalLedger:
                 (relay_id, cutoff),
             ).fetchone()
             return round(float(row["s"]), 4)
+
+    def relay_daily_spend_cny(self, relay_id: str, *, day_utc: str | None = None) -> float:
+        day = day_utc or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        with connect_wal(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(est_cost_cny), 0) AS s FROM usage_events WHERE relay_id = ? AND day_utc = ?",
+                (relay_id, day),
+            ).fetchone()
+            return round(float(row["s"]), 4)
+
+    def get_relay_state(self, relay_id: str) -> dict[str, Any] | None:
+        with connect_wal(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM relay_state WHERE relay_id = ?", (relay_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_relay_states(self) -> dict[str, dict[str, Any]]:
+        with connect_wal(self.db_path) as conn:
+            return {r["relay_id"]: dict(r) for r in conn.execute("SELECT * FROM relay_state").fetchall()}
+
+    def upsert_relay_state(
+        self, relay_id: str, *, status: str | None = None, daily_cap_cny: float | None = None,
+        manual_topup_cny: float | None = None, last_balance_cny: float | None = None,
+        last_balance_checked_at: str | None = None, drift_notes: str | None = None,
+    ) -> dict[str, Any]:
+        now_iso = utc_now_iso()
+        with connect_wal(self.db_path) as conn:
+            prev = conn.execute("SELECT * FROM relay_state WHERE relay_id = ?", (relay_id,)).fetchone()
+            cur = dict(prev) if prev else {
+                "status": "active", "daily_cap_cny": None, "manual_topup_cny": None,
+                "last_balance_cny": None, "last_balance_checked_at": "", "drift_notes": "",
+            }
+            conn.execute(
+                """INSERT INTO relay_state
+                   (relay_id, status, daily_cap_cny, manual_topup_cny, last_balance_cny, last_balance_checked_at, drift_notes, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(relay_id) DO UPDATE SET
+                    status=excluded.status, daily_cap_cny=excluded.daily_cap_cny,
+                    manual_topup_cny=excluded.manual_topup_cny, last_balance_cny=excluded.last_balance_cny,
+                    last_balance_checked_at=excluded.last_balance_checked_at,
+                    drift_notes=excluded.drift_notes, updated_at=excluded.updated_at""",
+                (
+                    relay_id,
+                    status if status is not None else cur["status"],
+                    daily_cap_cny if daily_cap_cny is not None else cur["daily_cap_cny"],
+                    manual_topup_cny if manual_topup_cny is not None else cur["manual_topup_cny"],
+                    last_balance_cny if last_balance_cny is not None else cur["last_balance_cny"],
+                    last_balance_checked_at if last_balance_checked_at is not None else cur["last_balance_checked_at"],
+                    (drift_notes[:240] if drift_notes is not None else cur["drift_notes"]),
+                    now_iso,
+                ),
+            )
+            return dict(conn.execute("SELECT * FROM relay_state WHERE relay_id = ?", (relay_id,)).fetchone())
+
+    def recent_quality_failures(self, channel_id: str, *, window: int = 3) -> int:
+        with connect_wal(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT l1_passed, l3_score, status FROM usage_events WHERE channel_id = ? ORDER BY ts DESC LIMIT ?",
+                (channel_id, window),
+            ).fetchall()
+        fails = 0
+        for r in rows:
+            if r["status"] != "ok" or r["l1_passed"] == 0 or (r["l3_score"] is not None and int(r["l3_score"]) < 70):
+                fails += 1
+            else:
+                break
+        return fails
 
     def ecpa_stats(self, *, days: int = 30) -> dict[str, dict[str, Any]]:
         cutoff = time.time() - days * 86400.0

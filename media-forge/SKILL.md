@@ -34,8 +34,8 @@ description: >-
 | `mf prep` / `mf ingest <file>` | **T0 host-native quota synergy** (e.g. Antigravity `image-generator`): compile Style-Kit prompt, then ingest through full QA/pack/sink |
 | `mf qa <path>` | Image/video L1 deterministic gates + L2 diff/contact sheet + `--critic` automated cross-model vision audit |
 | `mf compose` / `mf render-html` | Multi-clip FFmpeg composer (crossfade, badge trim, static CC0 BGM) + generic HTML-to-PNG screenshot primitive |
-| `mf channels sync\|status\|probe` | Sync Magpie media models, inspect per-relay balances/alerts, or run `--live --cap i2v\|transparent` contract probes |
-| `mf evolve report\|recharge` / `mf style` / `mf gc` | Real ECPA analytics, small-batch recharge advisor, Style Kit golden refs (cap 5), and garbage collection |
+| `mf channels sync\|status\|probe` / `mf relay add\|audit\|promote\|disable` | Default-deny quarantine onboarding, Magpie sync, per-relay sandbox caps, kill-switch & dialect audit |
+| `mf evolve report\|recharge\|scorecard` / `mf style` / `mf gc` | Safety×Cost×Quality scorecard, ECPA analytics, small-batch recharge advisor, Style Kit & GC |
 
 *(Legacy v0.4 aliases `img-gen`, `vid-submit`, `register`, `qa-img`, `qa-vid`, `pack`, `probe`, `tts` remain supported with deprecation notices.)*
 
@@ -51,8 +51,8 @@ Combine 5 orthogonal axes directly—or start from a `--recipe` shortcut (`site.
 ## 4. T0 Host-Native First & Four-Tier Budget Fuses
 
 1. **Always exploit free T0/T1 quotas first**: In interactive hosts with native subscription image tools (e.g. Antigravity `image-generator`), run `mf prep` → generate with native tool → `mf ingest <file> --track <ID> --critic` so outputs share the exact same QA, packing, and provenance ledger at ¥0. In headless/cron runs, the same `shots.yaml` seamlessly routes through T1 free pools → T2/T3 paid relays.
-2. **Default autonomous RMB fuses** (evaluated on the actual Top-1 selectable channel): **¥0.80/image** · **¥5.00/video** · **¥15.00/batch** (above ¥15 requires `--approve-budget` after owner confirmation) · **¥30.00/day hard** (falls back to free pools only) · **¥150.00/month soft alert**.
-3. **Failure-only alerts**: Every command appends `"alerts": [...]` only when a core slot hits SPOF (`<=1` relay), free pools deplete with `>¥10/day` paid spend, or a slot hits `0` healthy channels—surface alerts to the owner with `mf evolve recharge`.
+2. **Default autonomous RMB fuses (5-tier)** (evaluated on actual Top-1 selectable channel): **¥0.80/image** · **¥5.00/video** · **¥15.00/batch** · **per-relay daily cap** (new sandbox relays default **¥3.00/day**) · **¥30.00/day global hard** (free pools only above cap) · **¥150.00/month soft**.
+3. **Default-deny quarantine & drift guards**: Newly discovered/added channels enter `quarantine` (`pricing_trust: unconfirmed`) and NEVER enter production until `mf relay audit` + `mf relay promote`. Runtime guards auto-alert/suspend on resolution downgrades, 3 consecutive quality failures, or `>1.5x` balance price spikes.
 
 ## 5. Closed-Loop QA & Autonomous Recovery Redlines
 

@@ -50,6 +50,7 @@ class ChannelSpec:
     real_cost_per_sec_cny: float = 0.0
     quality_score: int = 80
     status: str = "unverified"
+    pricing_trust: str = "confirmed_paid"  # confirmed_free | confirmed_paid | unconfirmed
     funded: bool = True
     verified_at: str = ""
     probe_notes: str = ""
@@ -66,7 +67,11 @@ class ChannelSpec:
 
     @property
     def is_free(self) -> bool:
-        return self.tier in {"T0_host_native_sub", "T1_free_pool"} or self.estimated_cost_cny() <= 0.0
+        if self.pricing_trust == "unconfirmed":
+            return False
+        return self.pricing_trust == "confirmed_free" or (
+            self.tier in {"T0_host_native_sub", "T1_free_pool"} and self.estimated_cost_cny() <= 0.0
+        )
 
     @property
     def effective_relay_id(self) -> str:

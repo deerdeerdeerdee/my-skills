@@ -48,6 +48,7 @@ def select_candidates(
     is_explicit = slot_or_channel in cfg.channels_map and slot_or_channel not in (cfg.raw.get("slots") or {})
     chain = cfg.slot_chain(slot_or_channel)
     states = ledger.list_channel_states()
+    relay_states = ledger.list_relay_states()
     ecpa = ledger.ecpa_stats(days=30)
     cap_key = _required_cap_key(kind, transparent=transparent, with_audio=with_audio, has_refs=False, is_i2v=require_i2v)
 
@@ -72,18 +73,29 @@ def select_candidates(
         db_st = states.get(spec.name) or {}
         eff_status = str(db_st.get("status") or spec.status)
         db_caps = db_st.get("cap_matrix") or {}
+        rst = relay_states.get(spec.effective_relay_id) or {}
+        relay_status = str(rst.get("status") or "active")
 
         if not is_explicit:
+            if relay_status in ("disabled", "standby"):
+                skipped.append({"provider": spec.name, "skipped": f"relay:{relay_status}"})
+                continue
+            if relay_status == "sandbox" and not allow_unverified:
+                skipped.append({"provider": spec.name, "skipped": "relay:sandbox"})
+                continue
             if not spec.funded or eff_status in ("standby_unfunded", "depleted"):
                 skipped.append({"provider": spec.name, "skipped": f"unfunded_or_{eff_status}"})
                 continue
-            if eff_status == "broken":
-                skipped.append({"provider": spec.name, "skipped": "status:broken"})
+            if eff_status in ("broken", "degraded"):
+                skipped.append({"provider": spec.name, "skipped": f"status:{eff_status}"})
                 continue
-            if eff_status == "unverified" and not allow_unverified:
-                skipped.append({"provider": spec.name, "skipped": "unverified"})
+            if (eff_status in ("unverified", "quarantine") or spec.pricing_trust == "unconfirmed") and not allow_unverified:
+                skipped.append({"provider": spec.name, "skipped": f"quarantine_or_{eff_status}"})
                 continue
-        if db_caps.get(cap_key) == "schema_error":
+        elif relay_status == "disabled":
+            skipped.append({"provider": spec.name, "skipped": "relay:disabled"})
+            continue
+        if db_caps.get(cap_key) == "schema_error" and not (is_explicit and allow_unverified):
             skipped.append({"provider": spec.name, "skipped": f"cap:{cap_key}=schema_error"})
             continue
         if not dry_run:
@@ -172,6 +184,17 @@ def check_4tier_budget(
         raise GuardrailError(
             f"Per-batch budget fuse tripped: spent=¥{batch_spent_cny:.2f} + est=¥{est:.2f} > cap=¥{bcap:.2f}."
         )
+    if est > 0 and top_candidate is not None:
+        rst = ledger.get_relay_state(top_candidate.effective_relay_id) or {}
+        rmeta = cfg.relays_map.get(top_candidate.effective_relay_id) or {}
+        rcap = rst.get("daily_cap_cny") if rst.get("daily_cap_cny") is not None else rmeta.get("daily_cap_cny")
+        if rcap is not None:
+            r_spent = ledger.relay_daily_spend_cny(top_candidate.effective_relay_id)
+            if (r_spent + est) > float(rcap) + 1e-6:
+                raise GuardrailError(
+                    f"Per-relay daily cap tripped for '{top_candidate.effective_relay_id}': "
+                    f"today=¥{r_spent:.2f} + est=¥{est:.2f} > cap=¥{float(rcap):.2f}."
+                )
     if est > 0 and (daily_now + est) > budgets["daily_hard"] + 1e-6:
         raise GuardrailError(
             f"Global daily budget fuse tripped: today=¥{daily_now:.2f} + est=¥{est:.2f} > daily_hard=¥{budgets['daily_hard']:.2f}. "
