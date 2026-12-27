@@ -43,14 +43,31 @@ mf channels probe example_grok_vid --live --cap i2v --max-budget-cny 0.6
 | `RATE_LIMIT` | 429 RPM / concurrency | Short 3-minute cooldown + cross-`relay_id` failover |
 | `TRANSIENT` | 5xx / timeout / TLS EOF | 10-minute cooldown + cross-`relay_id` failover |
 
-## 3. Safety x Cost x Quality Channel Governance (v2.1)
+## 3. Agent-First Safety x Cost x Quality Channel Governance (v2.2)
 
-Every new relay or auto-discovered paid Magpie model enters **`quarantine` / `sandbox` + `pricing_trust: unconfirmed`** by default (never silently promoted as free or routed in production until audited):
+### Decision Tree: Magpie vs Direct `media-forge`
+- **Onboard into Magpie first** when the provider carries LLM chat + media or is a Magpie free plugin (`ai-studio`, `workbuddy-ai`, `modelscope`), then run `mf channels sync` (unconfirmed paid models enter `quarantine` automatically).
+- **Onboard directly into `media-forge`** when it is a dedicated image/video relay, NewAPI video station, or non-standard official API (`http_async_template`).
 
-1. **Register in Sandbox**: `mf relay add <relay_id> <base_url> --api-key-env <ENV> --daily-cap 3.0` (writes `~/.media-forge/channels.d/relays.yaml`, discovers media models, caps spend at ¥3/day).
-2. **3-Axis Admission Audit**: `mf relay audit <channel_id> --cap i2v --max-budget-cny 1.0` (auto-detects `newapi_video` I2V dialect `schema_profile`, measures actual balance delta, and compares against the current slot champion).
-3. **Graduate or Kill-Switch**: `mf relay promote <channel_id> --cost-cny <real_cny> --pricing-trust confirmed_paid --daily-cap 5.0` or instant `mf relay disable <relay_id>` / `standby` / `enable`.
-4. **Runtime Drift Guards & Scorecard**: Post-run checks flag `QUALITY_DRIFT_RES_DOWNGRADE`, `QUALITY_DRIFT_UNEXPECTED_BADGE`, auto-degrade channels after 3 consecutive failures (`L1 fail` or `L3 < 70`), and suspend relays on `PRICE_SPIKE_ALERT` (`actual drop > 1.5x est`). Inspect with `mf evolve scorecard`.
+### Zero-Hand-Edit Agent Onboarding SOP
+Every new relay or auto-discovered paid model enters **`quarantine` / `sandbox` + `pricing_trust: unconfirmed`** by default (never routed in production until owner sign-off):
+
+1. **Store Secret & Auto-Scaffold Candidates** (zero raw-key echo, zero YAML editing):
+   ```bash
+   echo "<API_KEY>" | mf relay add <relay_id> --base-url <URL> --key-env <ENV> --api-key-stdin --daily-cap 3.0
+   # Or add a custom / http_async_template channel:
+   mf relay add-channel <relay_id> <channel_id> --model <MODEL> --protocol http_async_template --template-json '<JSON>'
+   ```
+2. **Autonomous 3-Axis Admission Audit** (Agent autonomous trial budget: `<= ¥1.00/channel`, `<= ¥2.00/relay`):
+   ```bash
+   mf relay audit <channel_id> --max-budget-cny 1.0 [--critic]
+   ```
+   Automatically probes protocol fallbacks (`newapi_video <-> openai_video`, `openai_images <-> gemini_native_image`) + 4 I2V field dialects, persists the working dialect/protocol, measures real balance delta vs slot champion, generates a sample image / video contact sheet, and returns a ready-to-show **`review_markdown`** card.
+3. **15-Second Boss Review & Sign-Off** (`mf relay pending` summarizes all pending candidates):
+   - Present the sample visual + `review_markdown` card to the Boss. **Never call `mf relay promote` without explicit Boss approval.**
+   - On approval: `mf relay promote <channel_id> --cost-cny <real_cny> --pricing-trust confirmed_paid --daily-cap 5.0`
+   - Or standby / kill-switch: `mf relay standby <relay_id>` / `mf relay disable <relay_id>`
+4. **Runtime Drift Guards & Scorecard**: Post-run checks flag `QUALITY_DRIFT_RES_DOWNGRADE`, `QUALITY_DRIFT_UNEXPECTED_BADGE`, auto-degrade channels after 3 consecutive failures (`L1 fail` or `L3 < 70`), and suspend relays on `PRICE_SPIKE_ALERT` (`actual drop > 1.5x est`). Inspect anytime with `mf evolve scorecard`.
 
 ## 4. Clean Machine Migration Checklist
 

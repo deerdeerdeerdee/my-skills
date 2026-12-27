@@ -7,6 +7,7 @@ description: >-
   declarative DAG batch pipelines (`mf run shots.yaml`), T0 host-native quota handoff,
   4-tier RMB budget fuses, recharge advisor, and closed-loop cross-model vision critic.
   Use whenever generating, editing, de-watermarking, cropping real factory shots,
+  building OEM logo mockups, RFQ visual one-pagers, site hero kits, QC comparisons,
   auditing, or batch-producing product visuals, demos, social cards, or clips across
   any repository. Do NOT use for video transcription/OCR learning (`video2agent-cli`),
   static web scraping (`agent-web-gateway`), or pure text/code tasks.
@@ -14,7 +15,7 @@ description: >-
 
 # Media Forge v2.0 (`mf`) — Cross-Agent Visual Production Engine
 
-> Deep references (load on demand): [architecture-and-channels.md](references/architecture-and-channels.md) · [recipes-and-styles.md](references/recipes-and-styles.md) · [qa-and-evolution.md](references/qa-and-evolution.md).
+> Deep references (load on demand): [architecture-and-channels.md](references/architecture-and-channels.md) · [recipes-and-styles.md](references/recipes-and-styles.md) · [qa-and-evolution.md](references/qa-and-evolution.md) · [maintainer-guide.md](references/maintainer-guide.md).
 
 ## 1. Two-Anchor Ownership & Zero-Entropy Rules
 
@@ -34,8 +35,8 @@ description: >-
 | `mf prep` / `mf ingest <file>` | **T0 host-native quota synergy** (e.g. Antigravity `image-generator`): compile Style-Kit prompt, then ingest through full QA/pack/sink |
 | `mf qa <path>` | Image/video L1 deterministic gates + L2 diff/contact sheet + `--critic` automated cross-model vision audit |
 | `mf compose` / `mf render-html` | Multi-clip FFmpeg composer (crossfade, badge trim, static CC0 BGM) + generic HTML-to-PNG screenshot primitive |
-| `mf channels sync\|status\|probe` / `mf relay add\|audit\|promote\|disable` | Default-deny quarantine onboarding, Magpie sync, per-relay sandbox caps, kill-switch & dialect audit |
-| `mf evolve report\|recharge\|scorecard` / `mf style` / `mf gc` | Safety×Cost×Quality scorecard, ECPA analytics, small-batch recharge advisor, Style Kit & GC |
+| `mf channels sync\|status\|probe` / `mf relay add\|audit\|pending\|promote\|disable` | Agent-first onboarding (secret/auto-scaffold/dialect+protocol auto-probe/Review Card), Magpie sync & kill-switch |
+| `mf evolve report\|recharge\|scorecard` / `mf dashboard --open` / `mf style` / `mf gc` | ECPA scorecard, zero-daemon HTML visual snapshot, recharge advisor, Style Kit & GC |
 
 *(Legacy v0.4 aliases `img-gen`, `vid-submit`, `register`, `qa-img`, `qa-vid`, `pack`, `probe`, `tts` remain supported with deprecation notices.)*
 
@@ -52,7 +53,7 @@ Combine 5 orthogonal axes directly—or start from a `--recipe` shortcut (`site.
 
 1. **Always exploit free T0/T1 quotas first**: In interactive hosts with native subscription image tools (e.g. Antigravity `image-generator`), run `mf prep` → generate with native tool → `mf ingest <file> --track <ID> --critic` so outputs share the exact same QA, packing, and provenance ledger at ¥0. In headless/cron runs, the same `shots.yaml` seamlessly routes through T1 free pools → T2/T3 paid relays.
 2. **Default autonomous RMB fuses (5-tier)** (evaluated on actual Top-1 selectable channel): **¥0.80/image** · **¥5.00/video** · **¥15.00/batch** · **per-relay daily cap** (new sandbox relays default **¥3.00/day**) · **¥30.00/day global hard** (free pools only above cap) · **¥150.00/month soft**.
-3. **Default-deny quarantine & drift guards**: Newly discovered/added channels enter `quarantine` (`pricing_trust: unconfirmed`) and NEVER enter production until `mf relay audit` + `mf relay promote`. Runtime guards auto-alert/suspend on resolution downgrades, 3 consecutive quality failures, or `>1.5x` balance price spikes.
+3. **Agent-first relay onboarding & drift guards**: Never hand-edit `secrets.json` or `channels.d/relays.yaml`. Onboard via `mf relay add --api-key-stdin` (auto-scaffolds `quarantine` channels, `¥3/day` sandbox cap) or `mf relay add-channel` → run `mf relay audit <ch> --max-budget-cny 1.0` (agent autonomous audit cap `<= ¥2.00` total; auto-probes protocol/I2V dialect + L1/L3 + emits Boss Review Card) → **always pause for owner approval on the Review Card (`mf relay pending`) before `mf relay promote`**. Runtime guards auto-alert/suspend on resolution downgrades, 3 consecutive quality failures, or `>1.5x` price spikes.
 
 ## 5. Closed-Loop QA & Autonomous Recovery Redlines
 

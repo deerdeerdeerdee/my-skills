@@ -11,15 +11,19 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from media_forge_pkg.config import ForgeConfig, load_config
-from media_forge_pkg.db import GlobalLedger
+from media_forge_pkg.dashboard import generate_dashboard
+from media_forge_pkg.db import GlobalLedger, ProjectLedger
 from media_forge_pkg.providers.base import GenerationRequest, GuardrailError
 from media_forge_pkg.providers.errors import ProviderError
 from media_forge_pkg.providers.governance import (
     check_post_run_drift,
     governance_scorecard,
     relay_add,
+    relay_add_channel,
     relay_audit,
+    relay_pending,
     relay_promote,
+    relay_set_secret,
     relay_set_status,
 )
 from media_forge_pkg.providers.magpie import sync_magpie_channels
@@ -160,3 +164,95 @@ def test_runtime_quality_drift_and_price_spike_guards_and_scorecard(tmp_path: Pa
 
     sc = governance_scorecard(cfg, gl)
     assert len(sc["quality_degraded"]) == 1
+
+
+def test_agent_first_secret_auto_scaffold_protocol_fallback_and_pending_review(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    cfg = load_config(home_dir=home, include_home=False)
+    gl = GlobalLedger(home)
+
+    # 1. Masked secret write + auto-scaffold of quarantined channels from /v1/models
+    added = relay_add(
+        cfg, gl, relay_id="novapix", base_url="https://novapix.example", api_key_env="NOVAPIX_KEY",
+        api_key_value="sk-supersecret-12345678", daily_cap_cny=3.0,
+        models_fetcher=lambda u, k: ["gpt-4o", "text-embedding-3-large", "gpt-image-2.6", "vidu-q4"],
+    )
+    assert added["secret_stored"]["masked"] == "sk-s***5678"
+    assert "sk-supersecret" not in str(added)
+    scaff_ids = {s["channel_id"] for s in added["scaffolded_channels"]}
+    assert "novapix_gpt_image_2_6" in scaff_ids
+    assert "novapix_vidu_q4" in scaff_ids
+    assert all(s["status"] == "quarantine" for s in added["scaffolded_channels"])
+
+    # Reload from disk to verify persistence of secrets.json + channels.d/relays.yaml
+    cfg2 = load_config(home_dir=home, include_home=True)
+    assert cfg2.resolve_secret("NOVAPIX_KEY") == "sk-supersecret-12345678"
+
+    # 2. Protocol auto-fallback during relay_audit (newapi_video fails 404 -> flips to openai_video & succeeds!)
+    bals = iter([20.0, 19.20])
+
+    def fake_proto_fallback(spec, req):
+        if spec.protocol != "openai_video":
+            raise ProviderError("HTTP 404: /v1/videos/generations not found", http_status=404)
+        req.out_path.write_bytes(b"mp4-stub")
+        return {"status": "completed", "output_path": str(req.out_path)}
+
+    aud = relay_audit(cfg2, gl, channel_id="novapix_vidu_q4", cap="i2v", max_budget_cny=1.0, live_runner_fn=fake_proto_fallback, balance_fn=lambda: next(bals))
+    assert aud["ok"] is True
+    assert aud["detected_protocol"] == "openai_video"
+    assert abs(aud["measured_balance_delta_cny"] - 0.80) < 1e-4
+    assert "渠道准入审核卡" in aud["review_markdown"]
+    assert "mf relay promote novapix_vidu_q4" in aud["decision_commands"]["approve_active"]
+
+    # 3. Custom http_async_template channel via zero-YAML CLI + dry-run audit
+    custom = relay_add_channel(
+        cfg2, gl, relay_id="novapix", channel_id="novapix_custom_vid", model="kling-custom",
+        protocol="http_async_template",
+        template={"submit": {"url": "{{base_url}}/jobs", "json": {"prompt": "{{prompt}}"}}},
+    )
+    assert custom["status"] == "quarantine"
+    dry = relay_audit(cfg2, gl, channel_id="novapix_custom_vid", dry_run=True)
+    assert dry["ok"] is True and dry["template_preview"]["dry_run"] is True
+
+    # 4. Boss pending review queue shows novapix_vidu_q4 as audited=True
+    pend = relay_pending(cfg2, gl)
+    assert pend["pending_relays_count"] == 1
+    assert any(it["channel_id"] == "novapix_vidu_q4" and it["audited"] is True for it in pend["by_relay"]["novapix"])
+    assert "novapix_vidu_q4" in pend["boss_review_markdown"]
+
+    # 5. Standalone set-secret preserves unrelated secrets
+    s2 = relay_set_secret(cfg2, env_name="OTHER_KEY", value="sk-other-9999")
+    assert s2["masked"] == "sk-o***9999"
+    cfg3 = load_config(home_dir=home, include_home=True)
+    assert cfg3.resolve_secret("NOVAPIX_KEY") == "sk-supersecret-12345678"
+    assert cfg3.resolve_secret("OTHER_KEY") == "sk-other-9999"
+
+
+def test_zero_daemon_static_html_dashboard_renders_offline_snapshot(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / ".media-forge.yaml").write_text("project: test-proj\nstate_dir: .mf-state\n", encoding="utf-8")
+    cfg = load_config(home_dir=home, project_dir=proj, include_home=False)
+    gl = GlobalLedger(home)
+    pl = ProjectLedger(cfg.project_ledger_path)
+
+    sample = cfg.state_dir / "sample_hero.png"
+    sample.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (640, 360), (200, 210, 220)).save(sample, format="PNG")
+    pl.upsert_asset({"rel_path": str(sample), "media_type": "image", "origin_type": "ai_derived", "l1_passed": True, "l3_score": 91})
+
+    relay_add(
+        cfg, gl, relay_id="novapix", base_url="https://novapix.example", api_key_env="K",
+        api_key_value="sk-1234567890", models_fetcher=lambda u, k: ["vidu-q4"],
+    )
+    res = generate_dashboard(cfg, gl, pl, open_browser=False)
+    out = Path(res["dashboard_path"])
+    assert out.is_file()
+    html_text = out.read_text(encoding="utf-8")
+    assert "Media Forge" in html_text
+    assert "novapix_vidu_q4" in html_text
+    assert "sample_hero.png" in html_text
+    assert "https://cdn." not in html_text
+    assert res["summary"]["quarantined_channels"] == 1
+    assert res["summary"]["gallery_items"] >= 1

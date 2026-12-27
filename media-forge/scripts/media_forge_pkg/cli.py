@@ -20,6 +20,7 @@ from media_forge_pkg.cli_handlers import (
     load_ctx,
 )
 from media_forge_pkg.config import init_home_config
+from media_forge_pkg.dashboard import generate_dashboard
 from media_forge_pkg.evolve import run_gc
 from media_forge_pkg.ops.compose import VIDEO_RATIOS, compose_video, resolve_audio_bed
 from media_forge_pkg.ops.render_html import render_html_to_png
@@ -206,18 +207,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch.set_defaults(func=cmd_channels)
 
     # 10. relay governance & evolve / style / gc / doctor / init
-    p_rl = sub.add_parser("relay", help="Relay safety/cost/quality governance: add | audit | promote | disable | standby | enable | status")
+    p_rl = sub.add_parser("relay", help="Agent-first relay governance: set-secret | add | add-channel | audit | pending | promote | disable | standby | enable | status")
     rl_sub = p_rl.add_subparsers(dest="relay_action", required=True)
+    rss = rl_sub.add_parser("set-secret")
+    rss.add_argument("env_name")
+    rss.add_argument("--stdin", action="store_true", help="Read secret from stdin (recommended for agents)")
+    rss.add_argument("--from-env", default=None, help="Copy secret from an existing OS environment variable")
+    rss.add_argument("--value", default=None, help="Secret value (masked in output)")
     ra = rl_sub.add_parser("add")
     ra.add_argument("relay_id")
     ra.add_argument("--base-url", required=True)
     ra.add_argument("--key-env", required=True)
+    ra.add_argument("--api-key-stdin", action="store_true")
+    ra.add_argument("--api-key-from-env", default=None)
     ra.add_argument("--daily-cap", type=float, default=3.0)
     ra.add_argument("--topup-cny", type=float, default=None)
+    ra.add_argument("--no-scaffold", action="store_true")
+    rac = rl_sub.add_parser("add-channel")
+    rac.add_argument("relay_id")
+    rac.add_argument("channel_id")
+    rac.add_argument("--model", required=True)
+    rac.add_argument("--protocol", required=True)
+    rac.add_argument("--endpoint", default="")
+    rac.add_argument("--tier", default=None)
+    rac.add_argument("--est-cost-cny", type=float, default=0.5)
+    rac.add_argument("--template-json", default=None)
+    rac.add_argument("--schema-json", default=None)
+    rac.add_argument("--with-audio", action="store_true")
     rau = rl_sub.add_parser("audit")
     rau.add_argument("channel")
     rau.add_argument("--cap", default=None)
     rau.add_argument("--max-budget-cny", type=float, default=1.0)
+    rau.add_argument("--critic", action="store_true")
+    rau.add_argument("--dry-run", action="store_true")
+    rl_sub.add_parser("pending")
     rpr = rl_sub.add_parser("promote")
     rpr.add_argument("channel")
     rpr.add_argument("--cost-cny", type=float, default=None)
@@ -258,6 +281,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_dc = sub.add_parser("doctor", help="Inspect binaries, channels, budgets, and optional hygiene audit")
     p_dc.add_argument("--hygiene", action="store_true")
     p_dc.set_defaults(func=cmd_doctor)
+
+    p_db = sub.add_parser("dashboard", help="Generate zero-daemon static HTML snapshot (channels, ECPA, pending relays, gallery)")
+    p_db.add_argument("-o", "--out", default=None)
+    p_db.add_argument("--days", type=int, default=30)
+    p_db.add_argument("--limit", type=int, default=24)
+    p_db.add_argument("--open", action="store_true", help="Open the generated HTML dashboard in default browser")
+    p_db.set_defaults(func=lambda a: (emit_json(generate_dashboard(*load_ctx(a), out_path=Path(a.out) if a.out else None, days=a.days, gallery_limit=a.limit, open_browser=a.open)), 0)[1])
 
     p_in0 = sub.add_parser("init", help="Initialize clean vendor-neutral ~/.media-forge/ home directory")
     p_in0.add_argument("--overwrite", action="store_true")

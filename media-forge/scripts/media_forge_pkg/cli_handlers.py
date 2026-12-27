@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +18,16 @@ from media_forge_pkg.evolve import ecpa_report, hygiene_audit, recharge_advisor
 from media_forge_pkg.ops.real_prep import prep_real_media
 from media_forge_pkg.ops.render_html import find_headless_browser
 from media_forge_pkg.pipeline import _sync_project_sink, run_single_shot
-from media_forge_pkg.providers.governance import governance_scorecard, relay_add, relay_audit, relay_promote, relay_set_status
+from media_forge_pkg.providers.governance import (
+    governance_scorecard,
+    relay_add,
+    relay_add_channel,
+    relay_audit,
+    relay_pending,
+    relay_promote,
+    relay_set_secret,
+    relay_set_status,
+)
 from media_forge_pkg.providers.magpie import sync_magpie_channels
 from media_forge_pkg.providers.probe import probe_channel, probe_relay_balances
 from media_forge_pkg.providers.router import compute_health_alerts, select_candidates
@@ -158,16 +169,51 @@ def cmd_evolve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_secret_arg(from_stdin: bool, from_env: str | None, value: str | None = None) -> str | None:
+    if from_stdin:
+        return sys.stdin.read().strip()
+    if from_env:
+        val = os.environ.get(from_env, "").strip()
+        if not val:
+            raise ValueError(f"Environment variable '{from_env}' is empty or unset.")
+        return val
+    return value.strip() if value else None
+
+
 def cmd_relay(args: argparse.Namespace) -> int:
     cfg, gl, _ = load_ctx(args)
     act = args.relay_action
+    if act == "set-secret":
+        secret_val = _read_secret_arg(args.stdin, args.from_env, args.value)
+        if not secret_val:
+            raise ValueError("Provide secret via --stdin, --from-env <ENV>, or --value <SECRET>.")
+        emit_json(relay_set_secret(cfg, env_name=args.env_name, value=secret_val))
+        return 0
     if act == "add":
-        emit_json(relay_add(cfg, gl, relay_id=args.relay_id, base_url=args.base_url, api_key_env=args.key_env, daily_cap_cny=args.daily_cap, manual_topup_cny=args.topup_cny))
+        secret_val = _read_secret_arg(args.api_key_stdin, args.api_key_from_env)
+        emit_json(relay_add(
+            cfg, gl, relay_id=args.relay_id, base_url=args.base_url, api_key_env=args.key_env,
+            api_key_value=secret_val, daily_cap_cny=args.daily_cap, manual_topup_cny=args.topup_cny,
+            auto_scaffold=not args.no_scaffold,
+        ))
+        return 0
+    if act == "add-channel":
+        tmpl = json.loads(args.template_json) if args.template_json else None
+        schema = json.loads(args.schema_json) if args.schema_json else None
+        emit_json(relay_add_channel(
+            cfg, gl, relay_id=args.relay_id, channel_id=args.channel_id, model=args.model,
+            protocol=args.protocol, endpoint=args.endpoint, tier=args.tier,
+            est_cost_cny=args.est_cost_cny, template=tmpl, schema_profile=schema,
+            supports_native_audio=args.with_audio,
+        ))
         return 0
     if act == "audit":
-        res = relay_audit(cfg, gl, channel_id=args.channel, cap=args.cap, max_budget_cny=args.max_budget_cny)
+        res = relay_audit(cfg, gl, channel_id=args.channel, cap=args.cap, max_budget_cny=args.max_budget_cny, run_critic=args.critic, dry_run=args.dry_run)
         emit_json(res)
         return 0 if res.get("ok") else 1
+    if act == "pending":
+        emit_json(relay_pending(cfg, gl))
+        return 0
     if act == "promote":
         emit_json(relay_promote(cfg, gl, channel_id=args.channel, cost_cny=args.cost_cny, cost_per_sec_cny=args.cost_per_sec_cny, pricing_trust=args.pricing_trust, daily_cap_cny=args.daily_cap))
         return 0

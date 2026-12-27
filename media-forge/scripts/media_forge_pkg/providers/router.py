@@ -99,7 +99,7 @@ def select_candidates(
             skipped.append({"provider": spec.name, "skipped": f"cap:{cap_key}=schema_error"})
             continue
         if not dry_run:
-            if float(db_st.get("cooldown_until_ts") or 0.0) > now_ts:
+            if float(db_st.get("cooldown_until_ts") or 0.0) > now_ts and not (is_explicit and allow_unverified):
                 skipped.append({"provider": spec.name, "skipped": f"cooldown:{str(db_st.get('cooldown_reason',''))[:80]}"})
                 continue
             if spec.api_key_env and not spec.api_key:
