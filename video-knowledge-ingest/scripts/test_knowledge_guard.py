@@ -48,6 +48,7 @@ class TestKnowledgeGuard(unittest.TestCase):
                 "check-feedback",
                 "check-skill",
                 "check-anchors",
+                "check-cards",
                 "check-handoff",
                 "hook-stop",
             },
@@ -1361,6 +1362,144 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertEqual(d_ok["error_count"], 0)
         self.assertEqual(d_ok["warning_count"], 0)
         self.assertEqual(d_ok["wiring"]["wired"], ["bloated-ops"])
+
+    def test_check_cards_stage_gate_supersedes_and_tiered_handoff(self) -> None:
+        repo = self.tmp / "cards_repo"
+        cards_dir = repo / "playbooks" / "cards"
+        (cards_dir / "negotiation").mkdir(parents=True)
+        (cards_dir / "compliance").mkdir(parents=True)
+        (cards_dir / "bad_domain").mkdir(parents=True)
+
+        # 1. Valid active stage_0_1 card + valid dormant stage_1_10 card + superseded old card
+        (cards_dir / "negotiation" / "neg-old.md").write_text(
+            "---\n"
+            "card_id: neg-old\n"
+            "title: 旧砍价卡\n"
+            "business_stage: stage_0_1\n"
+            "workflow_stage: [reply_negotiation]\n"
+            "triggers: [PRICE_COMPARISON]\n"
+            "tracks: [ALL]\n"
+            "markets: [ALL]\n"
+            "priority: 60\n"
+            "status: superseded\n"
+            "supersedes: []\n"
+            "evidence_sources: ['7719121228921007361']\n"
+            "updated_at: '2026-12-01'\n"
+            "---\n"
+            "旧版处理方式已被四维拆价卡替代。\n",
+            encoding="utf-8",
+        )
+        (cards_dir / "negotiation" / "neg-price-split-4dim.md").write_text(
+            "---\n"
+            "card_id: neg-price-split-4dim\n"
+            "title: 客户嫌贵比价时拆四维配置保单价\n"
+            "business_stage: stage_0_1\n"
+            "workflow_stage: [reply_negotiation, formal_quoting]\n"
+            "triggers: [PRICE_COMPARISON, buyer_says_expensive]\n"
+            "tracks: [ALL]\n"
+            "markets: [ALL]\n"
+            "priority: 90\n"
+            "status: active\n"
+            "supersedes: [neg-old]\n"
+            "evidence_sources: ['7719121228921007361']\n"
+            "updated_at: '2026-12-28'\n"
+            "---\n"
+            "拆产品、包材、物流、收款四维配置，给 A/B/C 三方案替代直接降价。\n",
+            encoding="utf-8",
+        )
+        (cards_dir / "compliance" / "comp-1039-hosting.md").write_text(
+            "---\n"
+            "card_id: comp-1039-hosting\n"
+            "title: 1039 市场采购托管（休眠示范）\n"
+            "business_stage: stage_1_10\n"
+            "workflow_stage: [customs_export]\n"
+            "triggers: [1039_hosting]\n"
+            "tracks: [ALL]\n"
+            "markets: [ALL]\n"
+            "priority: 80\n"
+            "status: active\n"
+            "supersedes: []\n"
+            "evidence_sources: ['TEXT-CUSTOMS-1039']\n"
+            "updated_at: '2026-12-28'\n"
+            "---\n"
+            "单票不超过 15 万美元时按 1039 市场采购出口，进入 1->10 阶段启用。\n",
+            encoding="utf-8",
+        )
+        # Invalid domain + oversized body check
+        bad_card = cards_dir / "bad_domain" / "bad-card.md"
+        bad_card.write_text(
+            "---\n"
+            "card_id: wrong-id\n"
+            "title: 错误卡\n"
+            "business_stage: stage_99\n"
+            "workflow_stage: []\n"
+            "triggers: [x]\n"
+            "tracks: [ALL]\n"
+            "markets: [ALL]\n"
+            "priority: 200\n"
+            "status: active\n"
+            "supersedes: []\n"
+            "evidence_sources: []\n"
+            "updated_at: 'bad-date'\n"
+            "---\n"
+            + ("超长正文内容" * 100) + "\n",
+            encoding="utf-8",
+        )
+        rc_bad, d_bad = self._run_json(["check-cards", "--path", str(cards_dir), "--active-stage", "stage_0_1"])
+        self.assertEqual(rc_bad, 1)
+        bad_codes = {e["code"] for e in d_bad["errors"]}
+        self.assertTrue(
+            {
+                "INVALID_CARD_DOMAIN",
+                "CARD_ID_MISMATCH",
+                "INVALID_BUSINESS_STAGE",
+                "INVALID_CARD_PRIORITY",
+                "INVALID_UPDATED_AT",
+                "CARD_BODY_TOO_LONG",
+            }.issubset(bad_codes),
+            bad_codes,
+        )
+
+        # Remove bad card & test INDEX.md dormant leak detection
+        shutil.rmtree(cards_dir / "bad_domain")
+        index_md = repo / "playbooks" / "INDEX.md"
+        index_md.write_text("# Index\n- neg-price-split-4dim\n- comp-1039-hosting\n", encoding="utf-8")
+        rc_leak, d_leak = self._run_json(["check-cards", "--path", str(cards_dir), "--active-stage", "stage_0_1"])
+        self.assertEqual(rc_leak, 1)
+        self.assertIn("DORMANT_CARD_LEAKED_IN_INDEX", {e["code"] for e in d_leak["errors"]})
+
+        # Clean INDEX.md with only stage_0_1 active card passes 100%
+        index_md.write_text("# Index\n- neg-price-split-4dim: 客户嫌贵比价时拆四维配置保单价\n", encoding="utf-8")
+        rc_ok, d_ok = self._run_json(["check-cards", "--path", str(cards_dir), "--active-stage", "stage_0_1", "--strict"])
+        self.assertEqual(rc_ok, 0, d_ok)
+        self.assertEqual(d_ok["total_cards"], 3)
+        self.assertEqual(d_ok["stage_counts"]["stage_0_1"], 2)
+        self.assertEqual(d_ok["stage_counts"]["stage_1_10"], 1)
+
+        # Tiered check-handoff: linking verified atomic card in playbooks/cards/ closes cleanly without heavy Swarm
+        (repo / "项目管理").mkdir(parents=True)
+        (repo / "视频学习" / "抖音-样例").mkdir(parents=True)
+        for i in (1, 2, 3):
+            (repo / "视频学习" / "抖音-样例" / f"v{i}.md").write_text(f"# L2 {i}\n", encoding="utf-8")
+        tiered_review = repo / "项目管理" / "分级收口.md"
+        tiered_review.write_text(
+            "### 2026-12-28 谈判技巧分级收口\n"
+            "- **现状对标**：当前 5 条现役赛道在途、蓄水池 `60/95`。\n"
+            "- **执行栈核查**：已核对 `prompts/`、`SKILL.md` 并通过 `knowledge-guard check-cards`。\n"
+            "- **已顺手落地**：完成 [v1](../视频学习/抖音-样例/v1.md)、[v2](../视频学习/抖音-样例/v2.md)、[v3](../视频学习/抖音-样例/v3.md)，并编译原子卡 [neg-price-split-4dim](../playbooks/cards/negotiation/neg-price-split-4dim.md)。\n"
+            "- **当下查漏补缺与探索小实验**：\n"
+            "  - **主营提效轨**：在 S09 热回复注入四维拆价原子卡并补回归 Eval。\n"
+            "  - **全域探索与行动轨**：将 1039 托管规则标 `stage_1_10` 休眠入库不污染现役上下文。\n"
+            "- **已备好待触发**：1039 托管等月出货破门槛启用。\n"
+            "- **需老板拍板**：0 项。\n",
+            encoding="utf-8",
+        )
+        rc_tier, d_tier = self._run_json([
+            "check-handoff", "--report", str(tiered_review), "--section", "分级收口",
+            "--repo-root", str(repo), "--strict", "--require-deep",
+        ])
+        self.assertEqual(rc_tier, 0, msg=f"Expected tiered atomic-card closure pass, got: {d_tier}")
+        self.assertIn("playbooks/cards/negotiation/neg-price-split-4dim.md", d_tier["verified_deliverables"])
 
 
 if __name__ == "__main__":

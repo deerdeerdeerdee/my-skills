@@ -5,9 +5,9 @@
 ## 1. 仓库感知写作与四层隔离防膨胀
 
 - **文风跟随目标仓**：禁把 `4+1`、`Delta`、`A/B/C 类`、`原位更新` 这类内部方法论黑话写进业务仓库。一律用短句、大白话写清具体动作与适用前提，句末挂简洁出处锚点。
-- **L1 瘦身 + L1.5 按需加载 + L2 留底**：
+- **L1 瘦身 + L1.5 原子卡片按阶段隔离 + L2 留底**：
   - 日常加载的 L1（`AGENTS.md` + `SKILL.md`）保持极简（单份 `SKILL.md` ≤14 KB、无 >700 字长行）；
-  - 多流派打法横向汇聚到对应技能的 `references/`（L1.5 场景策略矩阵），只有撞到对应业务场景才读；
+  - 可复用打法优先编译为 `playbooks/cards/<domain>/<card_id>.md`（单卡正文 `≤ 500` 字，带 `business_stage` 与 `supersedes`）并由脚本自动编译 `≤ 2.5 KB` 的 `playbooks/INDEX.md`（仅含当前活跃阶段卡片，休眠阶段零注入）；跑 `knowledge-guard check-cards` 校验新陈代谢与阶段隔离；
   - 根目录 `视频学习/`（L2）服务于人类精读复习与跨端回查，通过 `视频学习/README.md` 提供**按博主 + 按业务主题**双入口 1 跳可达。
 - **1 跳可达与防僵尸技能**：每次新增文档、策略表或项目技能，必须确认顺着 `AGENTS.md` 或主 `SKILL.md` 或自动化 `prompts/` 能在 1 跳内触达，并用 `check-skill --repo-root . --strict-tracking --strict-quality --strict-wiring` 机读验证。
 
@@ -17,7 +17,7 @@
 |---|---|---|
 | **1. 本机原片缓存与可选冷备（L3）** | 磁盘占用偏高或已完成 L2/快读落账 | 仓库 L2 图文与核验截图已随 Git 自洽留档；云盘冷备纯属可选。本机 `~/.video2agent/` 原片按 **14–30 天 / 10–15 GB** 滚动清理（显式执行 `video2agent gc --sources --older-than-days 30 --max-gb 15 --dry-run --json` 保留 `library.db` 索引） |
 | **2. 已筛账本（`.agents/.video-triage-ledger.json`）** | 早期纯水片 `skipped` 记录超 1 年无用 | 运行 `knowledge-guard triage-ledger --root . --action prune --older-than-days 365`（只清理老 `skipped`，**永不误删** `deferred` 备查和 `reviewed_no_delta` 快读记录） |
-| **3. 业务文档、L2 源文档与过期锚点** | 旧法规过期或旧打法被实盘连续证伪 | **废止即删/降级**：失效硬规则直接删改（Git 历史自动保留）；过时 L2 退役时连同 `assets/<视频ID>/` 一并清理。定期跑 `check-anchors --stale-days 180` 扫出超半年未复核的 `[TEXT ...]` 锚点与断图 |
+| **3. 原子知识卡片、L2 源文档与过期锚点** | 旧法规过期、被新卡 `supersedes` 覆盖或 60 天 `hit_count == 0` | **废止即标记/归档**：同场景优化升级必标 `supersedes: [old_card_id]` 并将旧卡置为 `superseded`（跑 `knowledge-guard check-cards` 硬拦冲突）；连续 60 天未命中的冗余卡由月度 GC 汇总交人一键归档；定期跑 `check-anchors --stale-days 180` 扫过期 `[TEXT ...]` 锚点 |
 | **4. 失效或冗余项目技能** | 长期未触发、或已合并进同域主技能 | 从 `.agents/skills/`、`.gitignore` 白名单及路由入口同步移除（若已通用化，先上收 `my-skills`） |
 
 ## 3. 多流派策略的实盘回流闭环（`check-feedback`）

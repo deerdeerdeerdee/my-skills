@@ -39,7 +39,21 @@ for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
+
+_CARD_VALID_DOMAINS = frozenset({
+    "prospecting",
+    "outreach",
+    "negotiation",
+    "sourcing",
+    "fulfillment",
+    "compliance",
+})
+_CARD_VALID_BUSINESS_STAGES = frozenset({"stage_0_1", "stage_1_10", "stage_10_100"})
+_CARD_VALID_STATUSES = frozenset({"active", "superseded", "deprecated"})
+_CARD_MAX_BODY_CHARS = 500
+_CARD_INDEX_MAX_BYTES = 2560
+_CARD_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _VALID_LEDGER_STATUSES = (
     "ingested",
@@ -240,6 +254,11 @@ def cmd_guide(args: argparse.Namespace) -> int:
                 "example": "knowledge-guard check-anchors --path 视频学习 --ledger .agents/.video-triage-ledger.json --strict-coverage",
             },
             {
+                "name": "check-cards",
+                "when": "Validate Stage-Gated atomic playbook cards (playbooks/cards/<domain>/<card_id>.md), supersedes hygiene, <=500-char body cap, and <=2.5KB playbooks/INDEX.md dormant isolation",
+                "example": "knowledge-guard check-cards --path playbooks/cards --active-stage stage_0_1",
+            },
+            {
                 "name": "check-handoff",
                 "when": "Verify post-learning wrap-up grounds on live repo status, audits active execution stack (prompts/skills/scripts), and includes Gap Fixes & Low-Cost Experiments",
                 "example": "knowledge-guard check-handoff --report 项目管理/阶段复盘与下一步计划.md --section 本轮复盘 --repo-root . --strict",
@@ -261,7 +280,7 @@ def cmd_guide(args: argparse.Namespace) -> int:
     lines = [
         "[knowledge-guard] Agent-first PEP 723 guardrails (Python >= 3.12 via uv run)",
         "Exit codes: 0=pass | 1=guardrail failed | 2=usage/input error",
-        "Subcommands: guide | doctor | setup-repo | triage-ledger | inspect-dsh-memory | verify-gates | check-feedback | check-skill | check-anchors | check-handoff | hook-stop",
+        "Subcommands: guide | doctor | setup-repo | triage-ledger | inspect-dsh-memory | verify-gates | check-feedback | check-skill | check-anchors | check-cards | check-handoff | hook-stop",
         "Run `<subcommand> --help` for exact flags, or pass `--json` for machine output.",
     ]
     return _emit(payload, lines, args.json, 0)
@@ -2599,6 +2618,9 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
                 "detail": "--require-deep requires explicit dual-track actions (`主营提效轨` + `全域探索与行动轨`, or `Core Track` + `Exploration Track`) in the Gap Fixes & Experiments bucket.",
             })
         has_swarm_exec = bool(_DEEP_SWARM_EXEC_RE.search(check_text)) or bool(swarm_evidence and swarm_evidence.get("summary_ok"))
+        has_atomic_card_deliverable = any(
+            rel.startswith(("playbooks/cards/", "evals/")) for rel in verified_non_l2_deliverables
+        )
         has_single_escape = bool(_SINGLE_DOMAIN_ESCAPE_RE.search(check_text))
         domain_hit_count = sum(1 for pat in _FIVE_DOMAIN_HITS_RE if pat.search(check_text))
         is_batch_learning = len(verified_l2_study_links) >= min_l2_for_swarm
@@ -2611,18 +2633,22 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
                         "location": location_label,
                         "detail": "--require-swarm requires verified `--swarm-dir` disk evidence or concrete external Swarm + cross-model Red-Team execution (no `单域说明` bypass).",
                     })
+        elif has_atomic_card_deliverable:
+            # Tiered v2 closure: tactical/negotiation/risk lessons distilled into verified atomic cards
+            # (`playbooks/cards/`) or regression evals (`evals/`) close cleanly without forcing a heavy 5-way Swarm.
+            pass
         elif is_batch_learning and has_single_escape and not (swarm_evidence and swarm_evidence.get("deliverable_md_count", 0) > 0):
             errors.append({
                 "code": "BATCH_SWARM_REQUIRED",
                 "location": location_label,
-                "detail": f"Batch learning with >={min_l2_for_swarm} L2 study docs ({len(verified_l2_study_links)} linked) cannot bypass Stage-2 external Swarm via `单域说明`/`SINGLE_DOMAIN_REASON`; dispatch external `agent-scheduler` Swarm + cross-model Red-Team and pass `--swarm-dir` or link verified deliverables.",
+                "detail": f"Batch learning with >={min_l2_for_swarm} L2 study docs ({len(verified_l2_study_links)} linked) cannot bypass Stage-2 external Swarm via `单域说明`/`SINGLE_DOMAIN_REASON`; dispatch external `agent-scheduler` Swarm + cross-model Red-Team and pass `--swarm-dir` or link verified atomic cards / deliverables.",
             })
         elif not has_swarm_exec:
             if not (has_single_escape and domain_hit_count >= 2):
                 errors.append({
                     "code": "MISSING_SWARM_OR_MULTIDOMAIN_SIGNAL",
                     "location": location_label,
-                    "detail": "--require-deep requires concrete Swarm/cross-model Red-Team execution (`Swarm`/`agent-scheduler`/`multi_agent_pipeline`/`异模型`/`红队`) or a grounded `SINGLE_DOMAIN_REASON`/`单域说明` after scanning >=2 domains.",
+                    "detail": "--require-deep requires verified `playbooks/cards/` atomic card deliverables, concrete Swarm/cross-model Red-Team execution, or a grounded `SINGLE_DOMAIN_REASON`/`单域说明` after scanning >=2 domains.",
                 })
         elif has_single_escape and _LAZY_STAGE_EXCUSE_RE.search(check_text) and not (swarm_evidence and swarm_evidence.get("deliverable_md_count", 0) > 0):
             errors.append({
@@ -3007,6 +3033,370 @@ def _turn_already_verified_handoff(payload: dict[str, Any], *, dirty_l2_count: i
     return True
 
 
+def _parse_yaml_frontmatter_and_body(text: str) -> tuple[dict[str, Any] | None, str, str | None]:
+    m = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n?(.*)$", text, re.DOTALL)
+    if not m:
+        return None, text, "Missing YAML frontmatter block (`--- ... ---`)"
+    raw_yaml, body = m.group(1), m.group(2)
+    try:
+        import yaml  # type: ignore[import-untyped]
+
+        parsed = yaml.safe_load(raw_yaml)
+    except ImportError:
+        # Lightweight fallback parser when PyYAML is not installed (handles inline lists & scalars)
+        parsed = {}
+        for line in raw_yaml.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            kv = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", s)
+            if not kv:
+                continue
+            k, v = kv.group(1), kv.group(2).strip()
+            if v.startswith("[") and v.endswith("]"):
+                inner = v[1:-1].strip()
+                parsed[k] = [
+                    x.strip().strip('"').strip("'")
+                    for x in inner.split(",")
+                    if x.strip()
+                ] if inner else []
+            elif re.fullmatch(r"-?\d+", v):
+                parsed[k] = int(v)
+            else:
+                if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+                    v = v[1:-1]
+                parsed[k] = v
+    except Exception as exc:
+        return None, body, f"Invalid YAML frontmatter: {exc}"
+    if not isinstance(parsed, dict):
+        return None, body, "YAML frontmatter must be a mapping"
+    return parsed, body, None
+
+
+def _detect_active_stage_from_repo(cards_dir: Path) -> str:
+    for parent in (cards_dir.parent, cards_dir.parent.parent, Path.cwd()):
+        pol_path = parent / "scripts" / "soho-policy.default.json"
+        if pol_path.is_file():
+            try:
+                pol = json.loads(_read_utf8(pol_path))
+                st = str(pol.get("current_business_stage") or "").strip()
+                if st in _CARD_VALID_BUSINESS_STAGES:
+                    return st
+            except (OSError, json.JSONDecodeError):
+                pass
+    return ""
+
+
+def _validate_str_list_field(
+    fm: dict[str, Any],
+    field: str,
+    rel: str,
+    errors: list[dict[str, str]],
+    *,
+    allow_empty: bool = False,
+) -> list[str]:
+    val = fm.get(field)
+    if val is None and allow_empty:
+        return []
+    if not isinstance(val, list):
+        errors.append({
+            "code": "INVALID_CARD_LIST_FIELD",
+            "location": rel,
+            "detail": f"Frontmatter field `{field}` must be a YAML list of strings.",
+        })
+        return []
+    cleaned = [str(x).strip() for x in val if str(x).strip()]
+    if not allow_empty and not cleaned:
+        errors.append({
+            "code": "INVALID_CARD_LIST_FIELD",
+            "location": rel,
+            "detail": f"Frontmatter field `{field}` must be a non-empty list.",
+        })
+    return cleaned
+
+
+def cmd_check_cards(args: argparse.Namespace) -> int:
+    cards_dir = Path(args.path).resolve()
+    if not cards_dir.is_dir():
+        return _emit(
+            {
+                "ok": False,
+                "error": f"Cards directory not found: {cards_dir}",
+                "remedies": ["Create playbooks/cards/<domain>/<card_id>.md or pass --path <dir>"],
+            },
+            [f"[ERROR] Cards directory not found: {cards_dir}"],
+            args.json,
+            2,
+        )
+
+    max_body_chars = max(50, int(args.max_body_chars))
+    max_index_bytes = max(512, int(args.max_index_bytes))
+    active_stage = (args.active_stage or "").strip() or _detect_active_stage_from_repo(cards_dir)
+    index_path: Path | None = None
+    if args.index:
+        index_path = Path(args.index).resolve()
+    else:
+        cand_idx = cards_dir.parent / "INDEX.md"
+        if cand_idx.is_file():
+            index_path = cand_idx
+
+    errors: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+    parsed_cards: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+
+    md_files = sorted(
+        p for p in cards_dir.rglob("*.md")
+        if p.is_file() and p.name.lower() != "readme.md"
+    )
+    if not md_files:
+        errors.append({
+            "code": "NO_CARDS_FOUND",
+            "location": str(cards_dir),
+            "detail": "No atomic playbook card Markdown files found under cards directory.",
+        })
+
+    for md_path in md_files:
+        try:
+            rel = md_path.relative_to(cards_dir).as_posix()
+        except ValueError:
+            rel = md_path.name
+        rel_parts = Path(rel).parts
+        domain = rel_parts[0] if len(rel_parts) >= 2 else ""
+        if domain not in _CARD_VALID_DOMAINS:
+            errors.append({
+                "code": "INVALID_CARD_DOMAIN",
+                "location": rel,
+                "detail": f"Card must live under one of {sorted(_CARD_VALID_DOMAINS)}, got `{domain or '<root>'}`.",
+            })
+
+        raw_text = _read_utf8(md_path)
+        for h_issue in _find_hygiene_issues(raw_text, rel):
+            errors.append(h_issue)
+
+        fm, body, parse_err = _parse_yaml_frontmatter_and_body(raw_text)
+        if parse_err or fm is None:
+            errors.append({
+                "code": "MISSING_OR_INVALID_FRONTMATTER",
+                "location": rel,
+                "detail": parse_err or "Missing YAML frontmatter",
+            })
+            continue
+
+        cid = str(fm.get("card_id") or "").strip()
+        if not cid:
+            errors.append({"code": "MISSING_CARD_FIELD", "location": rel, "detail": "Missing frontmatter `card_id`."})
+        else:
+            if not _KEBAB_RE.fullmatch(cid):
+                errors.append({"code": "INVALID_CARD_ID", "location": rel, "detail": f"`card_id` must be kebab-case, got `{cid}`."})
+            if cid != md_path.stem:
+                errors.append({
+                    "code": "CARD_ID_MISMATCH",
+                    "location": rel,
+                    "detail": f"Frontmatter card_id `{cid}` does not match filename `{md_path.stem}.md`.",
+                })
+            if cid in by_id:
+                errors.append({
+                    "code": "DUPLICATE_CARD_ID",
+                    "location": rel,
+                    "detail": f"Duplicate card_id `{cid}` (also in `{by_id[cid]['rel']}`).",
+                })
+
+        title = str(fm.get("title") or "").strip()
+        if not title:
+            errors.append({"code": "MISSING_CARD_FIELD", "location": rel, "detail": "Missing frontmatter `title`."})
+
+        bstage = str(fm.get("business_stage") or "").strip()
+        if bstage not in _CARD_VALID_BUSINESS_STAGES:
+            errors.append({
+                "code": "INVALID_BUSINESS_STAGE",
+                "location": rel,
+                "detail": f"`business_stage` must be one of {sorted(_CARD_VALID_BUSINESS_STAGES)}, got `{bstage}`.",
+            })
+
+        wstages = _validate_str_list_field(fm, "workflow_stage", rel, errors)
+        triggers = _validate_str_list_field(fm, "triggers", rel, errors)
+        tracks = _validate_str_list_field(fm, "tracks", rel, errors)
+        markets = _validate_str_list_field(fm, "markets", rel, errors)
+        supersedes = _validate_str_list_field(fm, "supersedes", rel, errors, allow_empty=True)
+        evidence_sources = _validate_str_list_field(
+            fm, "evidence_sources", rel, errors, allow_empty=bool(args.allow_empty_evidence)
+        )
+
+        prio = fm.get("priority")
+        if isinstance(prio, bool) or not isinstance(prio, int) or not (1 <= prio <= 100):
+            errors.append({
+                "code": "INVALID_CARD_PRIORITY",
+                "location": rel,
+                "detail": f"`priority` must be an integer in 1..100, got `{prio!r}`.",
+            })
+
+        status = str(fm.get("status") or "").strip()
+        if status not in _CARD_VALID_STATUSES:
+            errors.append({
+                "code": "INVALID_CARD_STATUS",
+                "location": rel,
+                "detail": f"`status` must be one of {sorted(_CARD_VALID_STATUSES)}, got `{status}`.",
+            })
+
+        upd = fm.get("updated_at")
+        upd_str = upd.isoformat() if isinstance(upd, (date, datetime)) else str(upd or "").strip()
+        if not _CARD_DATE_RE.fullmatch(upd_str):
+            errors.append({
+                "code": "INVALID_UPDATED_AT",
+                "location": rel,
+                "detail": f"`updated_at` must be YYYY-MM-DD, got `{upd_str}`.",
+            })
+
+        compact_body = re.sub(r"\s+", "", body.strip())
+        body_chars = len(compact_body)
+        if body_chars == 0:
+            errors.append({"code": "EMPTY_CARD_BODY", "location": rel, "detail": "Card body cannot be empty."})
+        elif body_chars > max_body_chars:
+            errors.append({
+                "code": "CARD_BODY_TOO_LONG",
+                "location": rel,
+                "detail": f"Card body has {body_chars} non-space chars (limit {max_body_chars}). Keep atomic cards concise.",
+            })
+
+        card_rec = {
+            "card_id": cid,
+            "rel": rel,
+            "domain": domain,
+            "title": title,
+            "business_stage": bstage,
+            "workflow_stage": wstages,
+            "triggers": triggers,
+            "tracks": tracks,
+            "markets": markets,
+            "priority": prio if isinstance(prio, int) and not isinstance(prio, bool) else 50,
+            "status": status,
+            "supersedes": supersedes,
+            "evidence_sources": evidence_sources,
+            "updated_at": upd_str,
+            "body_chars": body_chars,
+        }
+        parsed_cards.append(card_rec)
+        if cid and cid not in by_id:
+            by_id[cid] = card_rec
+
+    # Cross-card supersedes & overlap checks
+    active_cards = [c for c in parsed_cards if c["status"] == "active"]
+    for c in active_cards:
+        for old_id in c["supersedes"]:
+            target = by_id.get(old_id)
+            if target is None:
+                item = {
+                    "code": "SUPERSEDES_TARGET_NOT_FOUND",
+                    "location": c["rel"],
+                    "detail": f"Card `{c['card_id']}` supersedes `{old_id}`, which was not found in cards directory.",
+                }
+                (errors if args.strict else warnings).append(item)
+            elif target["status"] == "active":
+                errors.append({
+                    "code": "SUPERSEDED_CARD_STILL_ACTIVE",
+                    "location": target["rel"],
+                    "detail": f"Card `{old_id}` is superseded by `{c['card_id']}` but still has `status: active`.",
+                })
+
+    for i in range(len(active_cards)):
+        for j in range(i + 1, len(active_cards)):
+            a, b = active_cards[i], active_cards[j]
+            if a["domain"] != b["domain"] or a["business_stage"] != b["business_stage"]:
+                continue
+            shared_ws = set(a["workflow_stage"]) & set(b["workflow_stage"])
+            shared_tr = set(a["triggers"]) & set(b["triggers"])
+            if shared_ws and (len(shared_tr) >= 2 or (shared_tr and set(a["triggers"]) == set(b["triggers"]))):
+                item = {
+                    "code": "OVERLAPPING_ACTIVE_CARDS",
+                    "location": f"{a['rel']} <-> {b['rel']}",
+                    "detail": (
+                        f"Active cards `{a['card_id']}` and `{b['card_id']}` overlap on "
+                        f"stage={sorted(shared_ws)} triggers={sorted(shared_tr)}; merge or use `supersedes`."
+                    ),
+                }
+                (errors if args.strict else warnings).append(item)
+
+    # Optional INDEX.md size & Stage-Gate isolation audit
+    index_audit: dict[str, Any] = {"checked": False}
+    if index_path is not None:
+        index_audit["checked"] = True
+        index_audit["path"] = str(index_path)
+        if not index_path.is_file():
+            errors.append({
+                "code": "MISSING_PLAYBOOK_INDEX",
+                "location": str(index_path),
+                "detail": "Playbook INDEX.md not found; run `playbook_router.py build-index`.",
+            })
+        else:
+            idx_bytes = index_path.stat().st_size
+            idx_text = _read_utf8(index_path)
+            index_audit["bytes"] = idx_bytes
+            index_audit["max_bytes"] = max_index_bytes
+            if idx_bytes > max_index_bytes:
+                errors.append({
+                    "code": "INDEX_TOO_LARGE",
+                    "location": index_path.name,
+                    "detail": f"{index_path.name} is {idx_bytes} bytes (limit {max_index_bytes} bytes).",
+                })
+            if active_stage:
+                index_audit["active_stage"] = active_stage
+                for c in parsed_cards:
+                    cid = c["card_id"]
+                    if not cid:
+                        continue
+                    in_index = bool(re.search(rf"\b{re.escape(cid)}\b", idx_text))
+                    if c["status"] == "active" and c["business_stage"] == active_stage:
+                        if not in_index:
+                            errors.append({
+                                "code": "ACTIVE_CARD_MISSING_FROM_INDEX",
+                                "location": index_path.name,
+                                "detail": f"Active `{active_stage}` card `{cid}` is missing from `{index_path.name}`.",
+                            })
+                    elif c["business_stage"] != active_stage:
+                        if in_index:
+                            errors.append({
+                                "code": "DORMANT_CARD_LEAKED_IN_INDEX",
+                                "location": index_path.name,
+                                "detail": f"Dormant `{c['business_stage']}` card `{cid}` leaked into `{index_path.name}` (active={active_stage}).",
+                            })
+
+    stage_counts: dict[str, int] = {}
+    status_counts: dict[str, int] = {}
+    for c in parsed_cards:
+        st_k = c["business_stage"] or "unknown"
+        stage_counts[st_k] = stage_counts.get(st_k, 0) + 1
+        su_k = c["status"] or "unknown"
+        status_counts[su_k] = status_counts.get(su_k, 0) + 1
+
+    ok = len(errors) == 0
+    payload = {
+        "ok": ok,
+        "cards_dir": str(cards_dir),
+        "total_cards": len(parsed_cards),
+        "stage_counts": stage_counts,
+        "status_counts": status_counts,
+        "active_stage": active_stage,
+        "index_audit": index_audit,
+        "errors": errors,
+        "warnings": warnings,
+        "remedies": [f"{e['location']}: {e['detail']}" for e in errors],
+    }
+    lines = [
+        f"[check-cards] {'OK' if ok else 'FAIL'} | cards={len(parsed_cards)} | stages={stage_counts} | ERROR={len(errors)} | WARN={len(warnings)}"
+    ]
+    if index_audit.get("checked") and "bytes" in index_audit:
+        lines.append(
+            f"  [INDEX] {index_path.name if index_path else 'INDEX.md'}: {index_audit['bytes']}/{max_index_bytes} bytes"
+            + (f" | active_stage={active_stage}" if active_stage else "")
+        )
+    for e in errors:
+        lines.append(f"  [ERROR] ({e['code']}) {e['location']}: {e['detail']}")
+    for w in warnings:
+        lines.append(f"  [WARN ] ({w['code']}) {w['location']}: {w['detail']}")
+    return _emit(payload, lines, args.json, 0 if ok else 1)
+
+
 def cmd_hook_stop(args: argparse.Namespace) -> int:
     """Dual-host Stop hook (Antigravity + Claude Code): fail-open on errors, guard learning edits until check-handoff runs."""
     if args.dry_run_payload:
@@ -3220,6 +3610,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--list-stale", action="store_true", help="List file:line locations for all stale markers found")
     p_an.add_argument("--json", action="store_true", help="Emit JSON output")
     p_an.set_defaults(func=cmd_check_anchors)
+
+    p_cc = sub.add_parser(
+        "check-cards",
+        help="Validate Stage-Gated atomic playbook cards (frontmatter, <=500 chars, supersedes, and INDEX.md dormant isolation)",
+    )
+    p_cc.add_argument("--path", default="playbooks/cards", help="Atomic cards root directory (default: playbooks/cards)")
+    p_cc.add_argument("--index", help="Optional path to playbooks/INDEX.md (auto-detects sibling INDEX.md if present)")
+    p_cc.add_argument("--active-stage", default="", help="Active business_stage to verify INDEX.md dormant isolation (e.g. stage_0_1)")
+    p_cc.add_argument("--max-body-chars", type=int, default=_CARD_MAX_BODY_CHARS, help="Max non-space chars per card body (default: 500)")
+    p_cc.add_argument("--max-index-bytes", type=int, default=_CARD_INDEX_MAX_BYTES, help="Max UTF-8 bytes for INDEX.md (default: 2560)")
+    p_cc.add_argument("--allow-empty-evidence", action="store_true", help="Allow empty evidence_sources list")
+    p_cc.add_argument("--strict", action="store_true", help="Treat overlap and missing-supersedes-target warnings as ERROR")
+    p_cc.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_cc.set_defaults(func=cmd_check_cards)
 
     p_ho = sub.add_parser("check-handoff", help="Verify post-learning closure includes live status grounding, execution-stack audit, and 4 buckets")
     p_ho.add_argument("--report", help="Path to Markdown review/closure report")
