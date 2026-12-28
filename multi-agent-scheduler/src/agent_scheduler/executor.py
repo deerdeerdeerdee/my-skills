@@ -248,16 +248,9 @@ def execute_tier_step(
             att_dir = ws.run_dir / f"attempt-{safe_step}-{retry_index}-{seq}"
             supports_stream = adapter.capabilities().supports_stream_events if hasattr(adapter, "capabilities") else True
             req = RunRequest(
-                model=resolved_model,
-                effort=effort,
-                prompt=prompt_text,
-                cwd=ws.cwd,
-                timeout_seconds=attempt_budget,
-                output_dir=att_dir,
-                idle_timeout_seconds=idle_s if supports_stream else 0,
-                loop_repeat_threshold=loop_rep if supports_stream else 0,
-                loop_error_threshold=loop_err if supports_stream else 0,
-                on_progress=_on_prog,
+                model=resolved_model, effort=effort, prompt=prompt_text, cwd=ws.cwd, timeout_seconds=attempt_budget, output_dir=att_dir,
+                idle_timeout_seconds=idle_s if supports_stream else 0, loop_repeat_threshold=loop_rep if supports_stream else 0,
+                loop_error_threshold=loop_err if supports_stream else 0, allowed_mcps=tuple(sorted(req_mcp_set)), on_progress=_on_prog,
             )
             res: RunResult = adapter.run(req, binary_override=binary_override)
         finally:
@@ -286,37 +279,30 @@ def execute_tier_step(
         store.record_attempt(
             step_run_id=step_run_id, seq=seq, agent=agent_name, model=resolved_model, effort=effort,
             exit_code=rc_eff, error_kind=err_kind, raw_error=raw_err, session_id=res.session_id,
-            elapsed_seconds=res.elapsed_seconds, now_utc=now_utc,
+            elapsed_seconds=res.elapsed_seconds, input_tokens=res.input_tokens, output_tokens=res.output_tokens,
+            cache_read_tokens=res.cache_read_tokens, est_cost_usd=res.est_cost_usd, now_utc=now_utc,
         )
         attempts_log.append({
             "seq": seq, "agent": agent_name, "model": resolved_model, "effort": effort, "ok": att_ok,
             "recovered_after_timeout": recovered_after_timeout, "exit_code": rc_eff, "error_kind": err_kind,
             "raw_error": raw_err, "session_id": res.session_id, "elapsed_seconds": round(res.elapsed_seconds, 3),
+            "input_tokens": res.input_tokens, "output_tokens": res.output_tokens,
+            "cache_read_tokens": res.cache_read_tokens, "est_cost_usd": res.est_cost_usd,
         })
         if att_ok:
             st_status = "needs_human" if (isinstance(payload, dict) and str(payload.get("status") or "").upper() == "NEEDS_HUMAN") else "succeeded"
             store.finish_step_run(step_run_id, status=st_status, output_path=str(ws.output_path) if ws.output_path.is_file() else "", elapsed_seconds=time.monotonic() - t_step, now_utc=now_utc)
-            return {"ok": True, "status": st_status, "recovered_after_timeout": recovered_after_timeout, "step_run_id": step_run_id, "winner": {"agent": agent_name, "model": resolved_model, "effort": effort, "session_id": res.session_id}, "output_text": res.output_text, "output_json": payload, "attempts": attempts_log}
+            usage_tot = {k: (round(sum(float(a.get(k) or 0) for a in attempts_log), 6) if k == "est_cost_usd" else sum(int(a.get(k) or 0) for a in attempts_log)) for k in ("input_tokens", "output_tokens", "cache_read_tokens", "est_cost_usd")}
+            return {"ok": True, "status": st_status, "recovered_after_timeout": recovered_after_timeout, "step_run_id": step_run_id, "winner": {"agent": agent_name, "model": resolved_model, "effort": effort, "session_id": res.session_id}, "output_text": res.output_text, "output_json": payload, "attempts": attempts_log, "usage": usage_tot}
         error_parts.append(f"{agent_name}/{resolved_model}: {raw_err or f'exit={res.exit_code}'}")
 
     joined_err = " | ".join(error_parts)
     exec_attempts = [a for a in attempts_log if a.get("error_kind")]
     all_quota = bool(exec_attempts) and all(a.get("error_kind") in ("auth_or_quota", "breaker_open") for a in exec_attempts) and any(a.get("error_kind") == "auth_or_quota" for a in exec_attempts)
     final_fail_status = "deferred_quota" if all_quota else "failed"
-    store.finish_step_run(
-        step_run_id,
-        status=final_fail_status,
-        error_summary=joined_err,
-        elapsed_seconds=time.monotonic() - t_step,
-        now_utc=now_utc,
-    )
-    return {
-        "ok": False,
-        "status": final_fail_status,
-        "step_run_id": step_run_id,
-        "error": joined_err,
-        "attempts": attempts_log,
-    }
+    store.finish_step_run(step_run_id, status=final_fail_status, error_summary=joined_err, elapsed_seconds=time.monotonic() - t_step, now_utc=now_utc)
+    usage_tot = {k: (round(sum(float(a.get(k) or 0) for a in attempts_log), 6) if k == "est_cost_usd" else sum(int(a.get(k) or 0) for a in attempts_log)) for k in ("input_tokens", "output_tokens", "cache_read_tokens", "est_cost_usd")}
+    return {"ok": False, "status": final_fail_status, "step_run_id": step_run_id, "error": joined_err, "attempts": attempts_log, "usage": usage_tot}
 
 
 def exec_tier(
@@ -331,6 +317,7 @@ def exec_tier(
     explicit_output_path: str | Path | None = None,
     forbid_agents: list[str] | None = None,
     preload_skills: list[str] | None = None,
+    required_mcps: list[str] | None = None,
     output_contract: dict[str, Any] | None = None,
     locks: list[str] | None = None,
     timeout_seconds: int | None = None,
@@ -400,6 +387,7 @@ def exec_tier(
             ws=ws,
             timeout_seconds=timeout_s,
             forbid_agents=set(forbid_agents or []),
+            required_mcps=required_mcps,
             output_contract=output_contract,
             adapters=adapters,
             concurrency_wait_seconds=concurrency_wait_seconds,
@@ -427,6 +415,7 @@ def exec_tier(
             "artifacts_dir": str(ws.artifacts_dir),
             "workspace": ws_meta,
             "winner": step_res.get("winner"),
+            "usage": step_res.get("usage") or {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "est_cost_usd": 0.0},
             "summary": summary,
             "attempts": step_res.get("attempts") or [],
             "next_action": (

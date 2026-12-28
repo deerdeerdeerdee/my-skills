@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tomllib
 from pathlib import Path
@@ -14,6 +15,7 @@ from .base import (
     RunRequest,
     RunResult,
     classify_error,
+    estimate_cost_usd,
     first_meaningful_error,
     probe_cli_version,
     run_process_tree,
@@ -132,6 +134,12 @@ class CodexAdapter:
             binary, "exec", "--json", "--dangerously-bypass-approvals-and-sandbox",
             "--disable", "memories", "-c", "mcp_servers.node_repl.enabled=false",
         ]
+        if req.allowed_mcps is not None:
+            allowed = {m.strip() for m in req.allowed_mcps if m.strip()}
+            for m_name in self.list_mcps(binary_override):
+                if m_name not in allowed and m_name != "node_repl":
+                    key = m_name if re.fullmatch(r"[A-Za-z0-9_-]+", m_name) else f'"{m_name}"'
+                    cmd.extend(["-c", f"mcp_servers.{key}.enabled=false"])
         if req.model:
             cmd.extend(["-m", req.model])
         if req.effort:
@@ -150,19 +158,26 @@ class CodexAdapter:
             on_stdout_line=lambda ln: mon.feed(self.parse_stream_line(ln)) if ln.strip().startswith("{") else mon.touch(),
             abort_check=mon.check_abort,
         )
-        sid, err_text, response_text = _parse_stream(stdout, last_msg)
+        sid, err_text, response_text, in_tok, out_tok, ca_tok, rep_cost = _parse_stream(stdout, last_msg)
+        est_cost = estimate_cost_usd(req.model, in_tok, out_tok, ca_tok, rep_cost)
         ok = (rc == 0) and (not timed_out) and (not mon.stop_reason) and (not err_text)
         if not ok:
             raw_err = mon.stop_detail or (f"timed out after {elapsed:.0f}s" if timed_out else (err_text or first_meaningful_error(stderr, stdout, f"codex exit={rc}")))
             return RunResult(
                 ok=False, output_text=response_text, session_id=sid, exit_code=rc, elapsed_seconds=elapsed,
                 error_kind=classify_error(raw_err, timed_out=timed_out, stop_reason=mon.stop_reason), raw_error=raw_err,
+                input_tokens=in_tok, output_tokens=out_tok, cache_read_tokens=ca_tok, est_cost_usd=est_cost,
             )
-        return RunResult(ok=True, output_text=response_text, session_id=sid, exit_code=0, elapsed_seconds=elapsed)
+        return RunResult(
+            ok=True, output_text=response_text, session_id=sid, exit_code=0, elapsed_seconds=elapsed,
+            input_tokens=in_tok, output_tokens=out_tok, cache_read_tokens=ca_tok, est_cost_usd=est_cost,
+        )
 
 
-def _parse_stream(stdout_text: str, last_msg_path: Path) -> tuple[str, str, str]:
+def _parse_stream(stdout_text: str, last_msg_path: Path) -> tuple[str, str, str, int, int, int, float]:
     sid = err = ""
+    in_tok = out_tok = ca_tok = 0
+    rep_cost = 0.0
     for line in (stdout_text or "").splitlines():
         s = line.strip()
         if not s:
@@ -175,7 +190,15 @@ def _parse_stream(stdout_text: str, last_msg_path: Path) -> tuple[str, str, str]
             continue
         if ev.get("thread_id") or ev.get("session_id"):
             sid = str(ev.get("thread_id") or ev.get("session_id"))
+        if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
+            u = ev["usage"]
+            tot_in = int(u.get("input_tokens") or 0)
+            cached = int(u.get("cached_input_tokens") or u.get("cache_read_input_tokens") or 0)
+            in_tok += max(0, tot_in - cached)
+            ca_tok += cached
+            out_tok += int(u.get("output_tokens") or 0)
+            rep_cost += float(u.get("cost_usd") or ev.get("cost_usd") or 0.0)
         if ev.get("type") == "error" or ev.get("error"):
             err = str(ev.get("message") or ev.get("error") or err)
     last_text = last_msg_path.read_text(encoding="utf-8", errors="replace").strip() if last_msg_path.is_file() else ""
-    return sid, err, last_text or stdout_text
+    return sid, err, last_text or stdout_text, in_tok, out_tok, ca_tok, rep_cost

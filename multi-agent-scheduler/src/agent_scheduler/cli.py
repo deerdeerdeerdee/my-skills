@@ -136,6 +136,7 @@ def _cmd_exec(args: argparse.Namespace) -> int:
                 "candidates": [s for s in tier.get("steps") or [] if s.get("enabled", True) is not False],
                 "forbid_agents": args.forbid_agent or [],
                 "preload_skills": args.skill or [],
+                "required_mcps": args.mcp or [],
                 "prompt_chars": len(prompt_text),
             },
             args.json,
@@ -161,6 +162,7 @@ def _cmd_exec(args: argparse.Namespace) -> int:
                 "explicit_output_path": args.out,
                 "forbid_agents": args.forbid_agent or [],
                 "preload_skills": args.skill or [],
+                "required_mcps": args.mcp or [],
                 "output_contract": contract,
                 "locks": args.lock or [],
                 "timeout_seconds": args.timeout,
@@ -192,6 +194,7 @@ def _cmd_exec(args: argparse.Namespace) -> int:
         explicit_output_path=args.out,
         forbid_agents=args.forbid_agent,
         preload_skills=args.skill,
+        required_mcps=args.mcp,
         output_contract=contract,
         locks=args.lock,
         timeout_seconds=args.timeout,
@@ -286,6 +289,10 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
                             "error_kind": a["error_kind"],
                             "raw_error": a["raw_error"][:240],
                             "elapsed_seconds": a["elapsed_seconds"],
+                            "input_tokens": a.get("input_tokens", 0),
+                            "output_tokens": a.get("output_tokens", 0),
+                            "cache_read_tokens": a.get("cache_read_tokens", 0),
+                            "est_cost_usd": a.get("est_cost_usd", 0.0),
                         }
                         for a in (st.get("attempts") or [])
                     ],
@@ -390,7 +397,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_exec.add_argument(flag, default=None)
     p_exec.add_argument("--task-id", default="adhoc-exec")
     p_exec.add_argument("--workspace", choices=("repo", "isolated", "worktree"), default=None)
-    for flag in ("--forbid-agent", "--skill", "--lock", "--require-key"):
+    for flag in ("--forbid-agent", "--skill", "--mcp", "--lock", "--require-key"):
         p_exec.add_argument(flag, action="append", default=[])
     p_exec.add_argument("--timeout", type=int, default=None)
     p_exec.add_argument("--idle-timeout", dest="idle_timeout", type=int, default=None)

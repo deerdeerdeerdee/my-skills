@@ -16,6 +16,7 @@ from .base import (
     RunRequest,
     RunResult,
     classify_error,
+    estimate_cost_usd,
     first_meaningful_error,
     probe_cli_version,
     run_process_tree,
@@ -117,12 +118,6 @@ class DshAdapter:
                 mcps.add(str(cfg["serverName"]).strip())
         return sorted(mcps)
 
-    def _resolve_provider_for_model(self, model: str, binary_override: str = "") -> str:
-        for prov_name, opt in self._extract_provider_models(self._dump_entries(binary_override)):
-            if opt.id == model:
-                return prov_name
-        return ""
-
     def parse_stream_line(self, line: str) -> StreamEvent | None:
         s = (line or "").strip()
         if not s or not s.startswith("{"):
@@ -153,52 +148,56 @@ class DshAdapter:
             return RunResult(ok=False, output_text="", session_id="", exit_code=127, elapsed_seconds=0.0, error_kind="cli_error", raw_error="dsh binary not found")
 
         cmd = [binary, "--profile", self._profile]
+        entries = self._dump_entries(binary_override) if (req.model or req.allowed_mcps is not None) else []
+        patch_items: list[dict[str, Any]] = []
         if req.model:
-            req.output_dir.mkdir(parents=True, exist_ok=True)
-            prov = self._resolve_provider_for_model(req.model, binary_override)
+            prov = next((pn for pn, opt in self._extract_provider_models(entries) if opt.id == req.model), "")
             patch_cfg: dict[str, Any] = {"model": req.model}
             if prov:
                 patch_cfg["provider"] = prov
             if req.effort:
                 patch_cfg["reasoningEffort"] = req.effort
+            patch_items.append({"id": "agent-default-model", "config": patch_cfg})
+        if req.allowed_mcps is not None:
+            allowed = {m.strip() for m in req.allowed_mcps if m.strip()}
+            for entry in entries:
+                cfg = entry.get("config")
+                sname = str(cfg.get("serverName") or "").strip() if (entry.get("disabled") is not True and isinstance(cfg, dict)) else ""
+                eid = str(entry.get("id") or "").strip()
+                if sname and eid and sname not in allowed and eid not in allowed:
+                    patch_items.append({"id": eid, "disabled": True})
+        if patch_items:
+            req.output_dir.mkdir(parents=True, exist_ok=True)
             patch_path = req.output_dir / "dsh-model-patch.json"
-            patch_path.write_text(json.dumps([{"id": "agent-default-model", "config": patch_cfg}], ensure_ascii=False, indent=2), encoding="utf-8")
+            patch_path.write_text(json.dumps(patch_items, ensure_ascii=False, indent=2), encoding="utf-8")
             cmd.extend(["--patch", str(patch_path)])
         cmd.extend(["--json", "--permission-mode", "danger-full-access", "-"])
 
-        mon = StreamMonitor(
-            idle_timeout_seconds=req.idle_timeout_seconds,
-            loop_repeat_threshold=req.loop_repeat_threshold,
-            loop_error_threshold=req.loop_error_threshold,
-            on_progress=req.on_progress,
-        )
+        mon = StreamMonitor(idle_timeout_seconds=req.idle_timeout_seconds, loop_repeat_threshold=req.loop_repeat_threshold, loop_error_threshold=req.loop_error_threshold, on_progress=req.on_progress)
         rc, stdout, stderr, timed_out, elapsed = run_process_tree(
-            cmd, cwd=req.cwd, timeout_seconds=req.timeout_seconds, stdin_text=req.prompt,
-            log_path=req.output_dir / "attempt.log",
-            on_stdout_line=lambda ln: mon.feed(self.parse_stream_line(ln)) if ln.strip().startswith("{") else mon.touch(),
-            abort_check=mon.check_abort,
+            cmd, cwd=req.cwd, timeout_seconds=req.timeout_seconds, stdin_text=req.prompt, log_path=req.output_dir / "attempt.log",
+            on_stdout_line=lambda ln: mon.feed(self.parse_stream_line(ln)) if ln.strip().startswith("{") else mon.touch(), abort_check=mon.check_abort,
         )
-        sid, saw_final, response_text, err_text, last_step, last_tool = _parse_stream(stdout)
+        sid, saw_final, response_text, err_text, last_step, last_tool, in_tok, out_tok, ca_tok, rep_cost = _parse_stream(stdout)
+        est_cost = estimate_cost_usd(req.model, in_tok, out_tok, ca_tok, rep_cost)
         ok = (rc == 0) and (not timed_out) and (not mon.stop_reason) and (saw_final or not err_text)
         if not ok:
             if mon.stop_detail:
                 raw_err = mon.stop_detail
             elif timed_out:
-                step_hint = f" at step {last_step}" if last_step > 0 else ""
-                tool_hint = f" ({last_tool})" if last_tool else ""
-                raw_err = f"timed out after {elapsed:.0f}s{step_hint}{tool_hint}"
+                raw_err = f"timed out after {elapsed:.0f}s" + (f" at step {last_step}" if last_step > 0 else "") + (f" ({last_tool})" if last_tool else "")
             else:
                 raw_err = err_text or first_meaningful_error(stderr, stdout, f"dsh exit={rc}")
-            return RunResult(
-                ok=False, output_text=response_text, session_id=sid, exit_code=rc, elapsed_seconds=elapsed,
-                error_kind=classify_error(raw_err, timed_out=timed_out, stop_reason=mon.stop_reason), raw_error=raw_err,
-            )
-        return RunResult(ok=True, output_text=response_text, session_id=sid, exit_code=0, elapsed_seconds=elapsed)
+            return RunResult(False, response_text, sid, rc, elapsed, classify_error(raw_err, timed_out=timed_out, stop_reason=mon.stop_reason), raw_err, in_tok, out_tok, ca_tok, est_cost)
+        return RunResult(True, response_text, sid, 0, elapsed, "", "", in_tok, out_tok, ca_tok, est_cost)
 
 
-def _parse_stream(stdout_text: str) -> tuple[str, bool, str, str, int, str]:
+def _parse_stream(stdout_text: str) -> tuple[str, bool, str, str, int, str, int, int, int, float]:
     sid = final_text = err = last_tool = ""
     parts, saw_final, last_step = [], False, 0
+    in_tok = out_tok = ca_tok = 0
+    rep_cost = 0.0
+    final_usage: dict[str, Any] | None = None
     for line in (stdout_text or "").splitlines():
         s = line.strip()
         if not s:
@@ -214,6 +213,15 @@ def _parse_stream(stdout_text: str) -> tuple[str, bool, str, str, int, str]:
         if isinstance(ev.get("step"), int) and ev["step"] > last_step:
             last_step = int(ev["step"])
         etype = str(ev.get("type") or "").lower()
+        usage = ev.get("usage")
+        if isinstance(usage, dict):
+            if etype == "final":
+                final_usage = usage
+            else:
+                in_tok += int(usage.get("inputTokens") or usage.get("input_tokens") or 0)
+                out_tok += int(usage.get("outputTokens") or usage.get("output_tokens") or 0)
+                ca_tok += int(usage.get("cacheReadTokens") or usage.get("cache_read_tokens") or usage.get("cache_read_input_tokens") or 0)
+                rep_cost += float(usage.get("costUsd") or usage.get("cost_usd") or 0.0)
         if etype in {"tool_call", "tool_use"} and (ev.get("tool") or ev.get("name")):
             last_tool = str(ev.get("tool") or ev.get("name")).strip()
         if etype == "final" and not ev.get("error"):
@@ -229,4 +237,9 @@ def _parse_stream(stdout_text: str) -> tuple[str, bool, str, str, int, str]:
                     final_text = val
                 else:
                     parts.append(val)
-    return sid, saw_final, final_text or "\n".join(parts) or stdout_text, err, last_step, last_tool
+    if final_usage and in_tok == 0 and out_tok == 0 and ca_tok == 0:
+        in_tok = int(final_usage.get("inputTokens") or final_usage.get("input_tokens") or 0)
+        out_tok = int(final_usage.get("outputTokens") or final_usage.get("output_tokens") or 0)
+        ca_tok = int(final_usage.get("cacheReadTokens") or final_usage.get("cache_read_tokens") or 0)
+        rep_cost = float(final_usage.get("costUsd") or final_usage.get("cost_usd") or rep_cost)
+    return sid, saw_final, final_text or "\n".join(parts) or stdout_text, err, last_step, last_tool, in_tok, out_tok, ca_tok, rep_cost

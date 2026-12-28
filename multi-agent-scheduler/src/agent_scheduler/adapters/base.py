@@ -17,6 +17,7 @@ __all__ = [
     "RunResult",
     "StreamEvent",
     "classify_error",
+    "estimate_cost_usd",
     "first_meaningful_error",
     "probe_cli_version",
     "run_process_tree",
@@ -65,6 +66,7 @@ class RunRequest:
     idle_timeout_seconds: int = 240
     loop_repeat_threshold: int = 4
     loop_error_threshold: int = 6
+    allowed_mcps: tuple[str, ...] | None = None
     on_progress: Callable[[int, str], None] | None = field(default=None, compare=False)
 
 
@@ -77,6 +79,10 @@ class RunResult:
     elapsed_seconds: float
     error_kind: str = ""
     raw_error: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    est_cost_usd: float = 0.0
 
 
 class AgentAdapter(Protocol):
@@ -137,6 +143,29 @@ def first_meaningful_error(stderr: str, stdout: str, fallback: str) -> str:
         if cleaned:
             return cleaned[-1][:500]
     return fallback[:500]
+
+
+_MODEL_USD_PER_M: tuple[tuple[tuple[str, ...], tuple[float, float, float]], ...] = (
+    (("deepseek",), (0.28, 0.028, 0.42)), (("glm", "qwen", "kimi", "minimax", "mimo"), (0.30, 0.03, 0.90)),
+    (("opus",), (15.0, 1.50, 75.0)), (("haiku",), (0.80, 0.08, 4.00)), (("sonnet", "claude"), (3.00, 0.30, 15.0)),
+    (("gemini", "flash"), (0.15, 0.0375, 0.60)), (("gemini",), (1.25, 0.3125, 10.0)),
+    (("mini", "nano", "sol"), (0.40, 0.04, 1.60)), (("gpt", "codex", "o3", "o4", "astra"), (2.50, 0.25, 10.0)),
+)
+
+
+def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int, cache_read_tokens: int = 0, reported_cost_usd: float = 0.0) -> float:
+    """Estimate USD cost from token counts (prefers CLI-reported total_cost_usd when > 0)."""
+    if reported_cost_usd and reported_cost_usd > 0:
+        return round(float(reported_cost_usd), 6)
+    in_t, out_t, ca_t = max(0, int(input_tokens)), max(0, int(output_tokens)), max(0, int(cache_read_tokens))
+    if not (in_t or out_t or ca_t):
+        return 0.0
+    low, (in_r, ca_r, out_r) = (model or "").lower(), (1.00, 0.10, 4.00)
+    for keys, rates in _MODEL_USD_PER_M:
+        if (keys == ("gemini", "flash") and "gemini" in low and "flash" in low) or (keys != ("gemini", "flash") and any(k in low for k in keys)):
+            in_r, ca_r, out_r = rates
+            break
+    return round((in_t * in_r + ca_t * ca_r + out_t * out_r) / 1_000_000.0, 6)
 
 
 def probe_cli_version(binary: str, *, cwd: Path, args: tuple[str, ...] = ("--version",)) -> str:

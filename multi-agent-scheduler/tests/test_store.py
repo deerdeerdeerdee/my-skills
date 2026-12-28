@@ -18,14 +18,22 @@ class StoreTests(unittest.TestCase):
             srid = store.create_step_run(run_id=rid, step_id="collect", kind="agent", tier_used="bulk", now_utc=t0)
             store.record_attempt(
                 step_run_id=srid, seq=1, agent="dsh", model="m1", effort="high",
-                exit_code=1, error_kind="timeout", raw_error="timed out after 60s", session_id="s1", elapsed_seconds=60.0, now_utc=t0,
+                exit_code=1, error_kind="timeout", raw_error="timed out after 60s", session_id="s1", elapsed_seconds=60.0,
+                input_tokens=1200, output_tokens=300, cache_read_tokens=4500, est_cost_usd=0.0045, now_utc=t0,
             )
             store.finish_step_run(srid, status="failed", error_summary="dsh/m1: timed out", elapsed_seconds=60.0, now_utc=t0)
             store.finish_run(rid, status="failed", summary="dsh/m1: timed out", elapsed_seconds=60.0, now_utc=t0)
 
             inspected = store.inspect_run(rid)
             self.assertIsNotNone(inspected)
-            self.assertEqual(inspected["steps"][0]["attempts"][0]["raw_error"], "timed out after 60s")
+            att0 = inspected["steps"][0]["attempts"][0]
+            self.assertEqual(att0["raw_error"], "timed out after 60s")
+            self.assertEqual(att0["input_tokens"], 1200)
+            self.assertEqual(att0["output_tokens"], 300)
+            self.assertEqual(att0["cache_read_tokens"], 4500)
+            self.assertAlmostEqual(att0["est_cost_usd"], 0.0045, places=6)
+            self.assertEqual(inspected["usage"]["input_tokens"], 1200)
+            self.assertAlmostEqual(inspected["usage"]["est_cost_usd"], 0.0045, places=6)
             self.assertEqual(store.recent_consecutive_failures("r1", "t1"), 1)
 
     def test_locks_and_oneshots_and_prune(self) -> None:

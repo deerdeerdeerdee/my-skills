@@ -13,6 +13,7 @@ from .base import (
     RunRequest,
     RunResult,
     classify_error,
+    estimate_cost_usd,
     first_meaningful_error,
     probe_cli_version,
     run_process_tree,
@@ -139,19 +140,26 @@ class AgyAdapter:
             on_stdout_line=lambda ln: mon.feed(self.parse_stream_line(ln)) if ln.strip().startswith("{") else mon.touch(),
             abort_check=mon.check_abort,
         )
-        conv_id, status, response_text, err_text = _parse_stream(stdout)
+        conv_id, status, response_text, err_text, in_tok, out_tok, ca_tok, rep_cost = _parse_stream(stdout)
+        est_cost = estimate_cost_usd(req.model, in_tok, out_tok, ca_tok, rep_cost)
         ok = (rc == 0) and (not timed_out) and (not mon.stop_reason) and status in {"SUCCESS", ""}
         if not ok:
             raw_err = mon.stop_detail or (f"timed out after {elapsed:.0f}s" if timed_out else (err_text or first_meaningful_error(stderr, stdout, f"agy exit={rc}")))
             return RunResult(
                 ok=False, output_text=response_text, session_id=conv_id, exit_code=rc, elapsed_seconds=elapsed,
                 error_kind=classify_error(raw_err, timed_out=timed_out, stop_reason=mon.stop_reason), raw_error=raw_err,
+                input_tokens=in_tok, output_tokens=out_tok, cache_read_tokens=ca_tok, est_cost_usd=est_cost,
             )
-        return RunResult(ok=True, output_text=response_text, session_id=conv_id, exit_code=0, elapsed_seconds=elapsed)
+        return RunResult(
+            ok=True, output_text=response_text, session_id=conv_id, exit_code=0, elapsed_seconds=elapsed,
+            input_tokens=in_tok, output_tokens=out_tok, cache_read_tokens=ca_tok, est_cost_usd=est_cost,
+        )
 
 
-def _parse_stream(stdout_text: str) -> tuple[str, str, str, str]:
+def _parse_stream(stdout_text: str) -> tuple[str, str, str, str, int, int, int, float]:
     conv_id = status = response = err = ""
+    in_tok = out_tok = ca_tok = 0
+    rep_cost = 0.0
     for line in (stdout_text or "").splitlines():
         s = line.strip()
         if not s:
@@ -170,4 +178,10 @@ def _parse_stream(stdout_text: str) -> tuple[str, str, str, str]:
             status = str(res.get("status") or "")
             response = str(res.get("response") or "")
             err = str(res.get("error") or "")
-    return conv_id, status, response, err
+            u = res.get("usage") if isinstance(res.get("usage"), dict) else (ev.get("usage") if isinstance(ev.get("usage"), dict) else {})
+            if u:
+                in_tok = int(u.get("input_tokens") or u.get("inputTokens") or in_tok)
+                out_tok = int(u.get("output_tokens") or u.get("outputTokens") or out_tok)
+                ca_tok = int(u.get("cache_read_tokens") or u.get("cacheReadTokens") or ca_tok)
+            rep_cost = float(res.get("total_cost_usd") or res.get("cost_usd") or rep_cost)
+    return conv_id, status, response, err, in_tok, out_tok, ca_tok, rep_cost

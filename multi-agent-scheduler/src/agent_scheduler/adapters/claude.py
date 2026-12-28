@@ -13,6 +13,7 @@ from .base import (
     RunRequest,
     RunResult,
     classify_error,
+    estimate_cost_usd,
     first_meaningful_error,
     probe_cli_version,
     run_process_tree,
@@ -141,6 +142,21 @@ class ClaudeAdapter:
             return RunResult(ok=False, output_text="", session_id="", exit_code=127, elapsed_seconds=0.0, error_kind="cli_error", raw_error="claude binary not found")
 
         cmd = [binary, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions"]
+        if req.allowed_mcps is not None:
+            allowed = {m.strip() for m in req.allowed_mcps if m.strip()}
+            servers: dict[str, Any] = {}
+            cfg_p = self._user_home / ".claude.json"
+            if cfg_p.is_file():
+                try:
+                    raw_cfg = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("mcpServers"), dict):
+                        servers = {k: v for k, v in raw_cfg["mcpServers"].items() if str(k) in allowed}
+                except (OSError, json.JSONDecodeError):
+                    pass
+            req.output_dir.mkdir(parents=True, exist_ok=True)
+            mcp_path = req.output_dir / "claude-mcp.json"
+            mcp_path.write_text(json.dumps({"mcpServers": servers}, ensure_ascii=False, indent=2), encoding="utf-8")
+            cmd.extend(["--strict-mcp-config", "--mcp-config", str(mcp_path)])
         if req.model:
             cmd.extend(["--model", req.model])
         if req.effort:
@@ -158,20 +174,27 @@ class ClaudeAdapter:
             on_stdout_line=lambda ln: mon.feed(self.parse_stream_line(ln)) if ln.strip().startswith("{") else mon.touch(),
             abort_check=mon.check_abort,
         )
-        sid, is_err, response_text, err_text = _parse_stream(stdout)
+        sid, is_err, response_text, err_text, in_tok, out_tok, ca_tok, rep_cost = _parse_stream(stdout)
+        est_cost = estimate_cost_usd(req.model, in_tok, out_tok, ca_tok, rep_cost)
         ok = (rc == 0) and (not timed_out) and (not mon.stop_reason) and (not is_err)
         if not ok:
             raw_err = mon.stop_detail or (f"timed out after {elapsed:.0f}s" if timed_out else (err_text or first_meaningful_error(stderr, stdout, f"claude exit={rc}")))
             return RunResult(
                 ok=False, output_text=response_text, session_id=sid, exit_code=rc, elapsed_seconds=elapsed,
                 error_kind=classify_error(raw_err, timed_out=timed_out, stop_reason=mon.stop_reason), raw_error=raw_err,
+                input_tokens=in_tok, output_tokens=out_tok, cache_read_tokens=ca_tok, est_cost_usd=est_cost,
             )
-        return RunResult(ok=True, output_text=response_text, session_id=sid, exit_code=0, elapsed_seconds=elapsed)
+        return RunResult(
+            ok=True, output_text=response_text, session_id=sid, exit_code=0, elapsed_seconds=elapsed,
+            input_tokens=in_tok, output_tokens=out_tok, cache_read_tokens=ca_tok, est_cost_usd=est_cost,
+        )
 
 
-def _parse_stream(stdout_text: str) -> tuple[str, bool, str, str]:
+def _parse_stream(stdout_text: str) -> tuple[str, bool, str, str, int, int, int, float]:
     sid = response = err = ""
     is_err = False
+    in_tok = out_tok = ca_tok = 0
+    rep_cost = 0.0
     for line in (stdout_text or "").splitlines():
         s = line.strip()
         if not s:
@@ -191,4 +214,10 @@ def _parse_stream(stdout_text: str) -> tuple[str, bool, str, str]:
                 err = result_val
             else:
                 response = result_val
-    return sid, is_err, response, err
+            rep_cost = float(ev.get("total_cost_usd") or ev.get("cost_usd") or rep_cost)
+            u = ev.get("usage")
+            if isinstance(u, dict):
+                in_tok = int(u.get("input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                out_tok = int(u.get("output_tokens") or 0)
+                ca_tok = int(u.get("cache_read_input_tokens") or 0)
+    return sid, is_err, response, err, in_tok, out_tok, ca_tok, rep_cost

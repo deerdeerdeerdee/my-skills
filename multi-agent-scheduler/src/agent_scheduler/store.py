@@ -54,7 +54,9 @@ CREATE TABLE IF NOT EXISTS attempts (
     attempt_id TEXT PRIMARY KEY, step_run_id TEXT NOT NULL REFERENCES step_runs(step_run_id) ON DELETE CASCADE,
     seq INTEGER NOT NULL, agent TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL DEFAULT '',
     exit_code INTEGER NOT NULL DEFAULT 0, error_kind TEXT NOT NULL DEFAULT '', raw_error TEXT NOT NULL DEFAULT '',
-    session_id TEXT NOT NULL DEFAULT '', elapsed_seconds REAL NOT NULL DEFAULT 0.0, started_at_utc TEXT NOT NULL
+    session_id TEXT NOT NULL DEFAULT '', elapsed_seconds REAL NOT NULL DEFAULT 0.0,
+    input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0, est_cost_usd REAL NOT NULL DEFAULT 0.0, started_at_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_attempts_step ON attempts(step_run_id, seq ASC);
 CREATE TABLE IF NOT EXISTS oneshot_jobs (
@@ -94,6 +96,10 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("oneshot_jobs", "on_interrupt", "TEXT NOT NULL DEFAULT 'abort'"),
     ("oneshot_jobs", "retry_count", "INTEGER NOT NULL DEFAULT 0"),
     ("resource_locks", "host_boot_id", "TEXT NOT NULL DEFAULT ''"),
+    ("attempts", "input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("attempts", "output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("attempts", "cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("attempts", "est_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
 )
 
 
@@ -218,12 +224,12 @@ class SchedulerStore:
         with self._connect() as conn:
             conn.execute("UPDATE step_runs SET status=?, output_path=?, error_summary=?, elapsed_seconds=?, finished_at_utc=? WHERE step_run_id=?", (status, output_path, error_summary[:1200], round(elapsed_seconds, 3), to_utc_iso(now_utc), step_run_id))
 
-    def record_attempt(self, *, step_run_id: str, seq: int, agent: str, model: str, effort: str, exit_code: int, error_kind: str, raw_error: str, session_id: str, elapsed_seconds: float, now_utc: dt.datetime | None = None) -> str:
+    def record_attempt(self, *, step_run_id: str, seq: int, agent: str, model: str, effort: str, exit_code: int, error_kind: str, raw_error: str, session_id: str, elapsed_seconds: float, input_tokens: int = 0, output_tokens: int = 0, cache_read_tokens: int = 0, est_cost_usd: float = 0.0, now_utc: dt.datetime | None = None) -> str:
         aid = f"att-{uuid.uuid4().hex[:10]}"
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO attempts (attempt_id, step_run_id, seq, agent, model, effort, exit_code, error_kind, raw_error, session_id, elapsed_seconds, started_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (aid, step_run_id, seq, agent, model, effort, int(exit_code), error_kind, raw_error[:1000], session_id, round(elapsed_seconds, 3), to_utc_iso(now_utc)),
+                "INSERT INTO attempts (attempt_id, step_run_id, seq, agent, model, effort, exit_code, error_kind, raw_error, session_id, elapsed_seconds, input_tokens, output_tokens, cache_read_tokens, est_cost_usd, started_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (aid, step_run_id, seq, agent, model, effort, int(exit_code), error_kind, raw_error[:1000], session_id, round(elapsed_seconds, 3), int(input_tokens or 0), int(output_tokens or 0), int(cache_read_tokens or 0), round(float(est_cost_usd or 0.0), 6), to_utc_iso(now_utc)),
             )
         return aid
 
@@ -235,9 +241,15 @@ class SchedulerStore:
                 return None
             run = dict(row)
             steps = [dict(r) for r in conn.execute("SELECT * FROM step_runs WHERE run_id=? ORDER BY started_at_utc ASC", (run_id,)).fetchall()]
+            in_t = out_t = ca_t = 0
+            cost = 0.0
             for st in steps:
                 st["attempts"] = [dict(a) for a in conn.execute("SELECT * FROM attempts WHERE step_run_id=? ORDER BY seq ASC", (st["step_run_id"],)).fetchall()]
+                for a in st["attempts"]:
+                    in_t, out_t, ca_t = in_t + int(a.get("input_tokens") or 0), out_t + int(a.get("output_tokens") or 0), ca_t + int(a.get("cache_read_tokens") or 0)
+                    cost += float(a.get("est_cost_usd") or 0.0)
             run["steps"] = steps
+            run["usage"] = {"input_tokens": in_t, "output_tokens": out_t, "cache_read_tokens": ca_t, "est_cost_usd": round(cost, 6)}
             return run
 
     def list_runs(self, *, repo_id: str = "", task_id: str = "", status: str = "", limit: int = 40) -> list[dict[str, Any]]:

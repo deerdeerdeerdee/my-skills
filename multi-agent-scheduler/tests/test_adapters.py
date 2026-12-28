@@ -113,6 +113,103 @@ class AdaptersTests(unittest.TestCase):
                 self.assertIn("--effort", cx_cmd)
                 self.assertFalse(any("model_reasoning_effort" in tok for tok in cx_cmd))
 
+    def test_headless_mcp_whitelist_and_usage_extraction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / ".claude.json").write_text(
+                json.dumps({"mcpServers": {"web-gateway": {"cmd": "w"}, "img-tool": {"cmd": "i"}}}),
+                encoding="utf-8",
+            )
+            (home / ".codex").mkdir()
+            (home / ".codex" / "config.toml").write_text(
+                'model = "gpt-sol"\n[mcp_servers.web-gateway]\ncommand = "w"\n[mcp_servers.img-tool]\ncommand = "i"\n',
+                encoding="utf-8",
+            )
+            adapters = build_adapters(user_home=home)
+
+            # 1. DSH: whitelist disables unlisted MCPs + sums step_end usage
+            dump_yaml = """\
+- id: llm-pi-ai
+  config:
+    providers:
+      p1:
+        models:
+          - id: deepseek-v4-flash
+            name: DeepSeek
+- id: mcp-web-gateway
+  config:
+    serverName: web-gateway
+- id: mcp-img-tool
+  config:
+    serverName: img-tool
+"""
+            dsh_stream = "\n".join([
+                json.dumps({"type": "status", "phase": "step_end", "step": 1, "usage": {"inputTokens": 1000, "outputTokens": 200, "cacheReadTokens": 5000}}),
+                json.dumps({"type": "status", "phase": "step_end", "step": 2, "usage": {"inputTokens": 500, "outputTokens": 300, "cacheReadTokens": 6000}}),
+                json.dumps({"type": "final", "sessionId": "ds-u", "text": "OK"}),
+            ]) + "\n"
+            with mock.patch("agent_scheduler.adapters.dsh.shutil.which", return_value="/bin/dsh"), \
+                 mock.patch("agent_scheduler.adapters.dsh.run_process_tree") as m_dsh:
+                m_dsh.side_effect = [(0, dump_yaml, "", False, 0.1), (0, dsh_stream, "", False, 0.5)]
+                out_dir = home / "dsh-iso"
+                res_d = adapters["dsh"].run(RunRequest(
+                    model="deepseek-v4-flash", effort="medium", prompt="hi", cwd=home,
+                    timeout_seconds=30, output_dir=out_dir, allowed_mcps=("web-gateway",),
+                ))
+                self.assertTrue(res_d.ok)
+                patch_data = json.loads((out_dir / "dsh-model-patch.json").read_text(encoding="utf-8"))
+                disabled_ids = {p["id"] for p in patch_data if p.get("disabled") is True}
+                self.assertEqual(disabled_ids, {"mcp-img-tool"})
+                self.assertEqual(res_d.input_tokens, 1500)
+                self.assertEqual(res_d.output_tokens, 500)
+                self.assertEqual(res_d.cache_read_tokens, 11000)
+                self.assertGreater(res_d.est_cost_usd, 0.0)
+
+            # 2. Codex: disables unlisted MCPs via -c and parses turn.completed usage
+            cx_stream = "\n".join([
+                json.dumps({"thread_id": "th-u"}),
+                json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10000, "cached_input_tokens": 8000, "output_tokens": 500}}),
+            ]) + "\n"
+            with mock.patch("agent_scheduler.adapters.codex.shutil.which", return_value="/bin/codex"), \
+                 mock.patch("agent_scheduler.adapters.codex.run_process_tree") as m_cx:
+                m_cx.return_value = (0, cx_stream, "", False, 0.4)
+                res_c = adapters["codex"].run(RunRequest(
+                    model="gpt-sol", effort="medium", prompt="hi", cwd=home,
+                    timeout_seconds=30, output_dir=home / "cx-iso", allowed_mcps=("web-gateway",),
+                ))
+                self.assertTrue(res_c.ok)
+                cx_cmd = m_cx.call_args.args[0]
+                self.assertIn("mcp_servers.img-tool.enabled=false", cx_cmd)
+                self.assertNotIn("mcp_servers.web-gateway.enabled=false", cx_cmd)
+                self.assertEqual(res_c.input_tokens, 2000)
+                self.assertEqual(res_c.cache_read_tokens, 8000)
+                self.assertEqual(res_c.output_tokens, 500)
+                self.assertGreater(res_c.est_cost_usd, 0.0)
+
+            # 3. Claude: --strict-mcp-config + filtered JSON + reported total_cost_usd
+            cl_stream = json.dumps({
+                "type": "result", "session_id": "cl-u", "is_error": False, "result": "OK",
+                "total_cost_usd": 0.1234,
+                "usage": {"input_tokens": 400, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 3000, "output_tokens": 250},
+            }) + "\n"
+            with mock.patch("agent_scheduler.adapters.claude.shutil.which", return_value="/bin/claude"), \
+                 mock.patch("agent_scheduler.adapters.claude.run_process_tree") as m_cl:
+                m_cl.return_value = (0, cl_stream, "", False, 0.4)
+                cl_out = home / "cl-iso"
+                res_cl = adapters["claude"].run(RunRequest(
+                    model="claude-sonnet", effort="high", prompt="hi", cwd=home,
+                    timeout_seconds=30, output_dir=cl_out, allowed_mcps=(),
+                ))
+                self.assertTrue(res_cl.ok)
+                cl_cmd = m_cl.call_args.args[0]
+                self.assertIn("--strict-mcp-config", cl_cmd)
+                mcp_json = json.loads((cl_out / "claude-mcp.json").read_text(encoding="utf-8"))
+                self.assertEqual(mcp_json, {"mcpServers": {}})
+                self.assertEqual(res_cl.input_tokens, 500)
+                self.assertEqual(res_cl.cache_read_tokens, 3000)
+                self.assertEqual(res_cl.output_tokens, 250)
+                self.assertAlmostEqual(res_cl.est_cost_usd, 0.1234, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

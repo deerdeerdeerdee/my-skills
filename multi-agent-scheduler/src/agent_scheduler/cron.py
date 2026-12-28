@@ -253,6 +253,7 @@ def run_tick(
                 explicit_output_path=payload.get("explicit_output_path"),
                 forbid_agents=payload.get("forbid_agents"),
                 preload_skills=payload.get("preload_skills"),
+                required_mcps=payload.get("required_mcps"),
                 output_contract=payload.get("output_contract"),
                 locks=payload.get("locks"),
                 timeout_seconds=payload.get("timeout_seconds"),

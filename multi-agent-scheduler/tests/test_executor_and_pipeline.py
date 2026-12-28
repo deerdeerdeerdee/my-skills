@@ -73,8 +73,8 @@ class ExecutorAndPipelineTests(unittest.TestCase):
             self._setup_env(home, repo)
 
             adapters = {
-                "dsh": _FakeAdapter("dsh", lambda req: RunResult(False, "", "", 1, 0.2, "timeout", "dsh upstream timed out 60s")),
-                "codex": _FakeAdapter("codex", lambda req: RunResult(True, '{"status":"OK","val":42}', "th-1", 0, 0.3)),
+                "dsh": _FakeAdapter("dsh", lambda req: RunResult(False, "", "", 1, 0.2, "timeout", "dsh upstream timed out 60s", 500, 100, 2000, 0.001)),
+                "codex": _FakeAdapter("codex", lambda req: RunResult(True, '{"status":"OK","val":42}', "th-1", 0, 0.3, "", "", 1000, 200, 4000, 0.002)),
                 "claude": _FakeAdapter("claude", lambda req: RunResult(True, '{"status":"OK"}', "c-1", 0, 0.1)),
                 "agy": _FakeAdapter("agy", lambda req: RunResult(True, '{"status":"OK"}', "a-1", 0, 0.1)),
             }
@@ -84,6 +84,9 @@ class ExecutorAndPipelineTests(unittest.TestCase):
             )
             self.assertTrue(res["ok"])
             self.assertEqual(res["winner"]["agent"], "codex")
+            self.assertEqual(adapters["dsh"].calls[0].allowed_mcps, ())
+            self.assertEqual(res["usage"]["input_tokens"], 1500)
+            self.assertAlmostEqual(res["usage"]["est_cost_usd"], 0.003, places=6)
             self.assertEqual(len(res["attempts"]), 2)
             self.assertIn("dsh upstream timed out 60s", res["attempts"][0]["raw_error"])
 
