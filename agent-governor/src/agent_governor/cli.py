@@ -1,0 +1,358 @@
+"""Unified CLI entrypoint for `agent-governor` / `agov`."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+from .audit import audit_repo, doctor_repo
+from .compiler import compile_index, load_or_compile_index
+from .config import MANIFEST_REL, load_config, resolve_repo_root, scaffold_governor_yaml, to_posix
+from .hooks import handle_hook, sync_host_hooks
+from .receipts import (
+    compute_content_hash,
+    gc_receipts,
+    hash_directory_tree,
+    hash_file,
+    issue_receipt,
+    list_receipts,
+    verify_receipt,
+)
+from .router import check_tool_bypass, find_capabilities, route_task_prefetch, route_turn_intent
+from .telemetry import build_telemetry_report, record_miss, record_usage
+
+
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _emit(data: Any, *, as_json: bool = True) -> None:
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(data, ensure_ascii=False))
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo).expanduser().resolve() if args.repo else resolve_repo_root()
+    manifest = repo_root / MANIFEST_REL
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    created_manifest = False
+    if not manifest.is_file() or args.force:
+        manifest.write_text(scaffold_governor_yaml(args.id or repo_root.name, args.name or ""), encoding="utf-8")
+        created_manifest = True
+    gi = repo_root / ".gitignore"
+    entry = ".agent-governor/state/"
+    gi_updated = False
+    if gi.is_file():
+        txt = gi.read_text(encoding="utf-8-sig", errors="replace")
+        if entry not in txt:
+            gi.write_text(txt.rstrip() + "\n" + entry + "\n", encoding="utf-8")
+            gi_updated = True
+    else:
+        gi.write_text(entry + "\n", encoding="utf-8")
+        gi_updated = True
+    cfg = load_config(repo_root)
+    sync_res = sync_host_hooks(cfg, write_agy=True, write_claude=True)
+    idx = compile_index(cfg, include_global_skills=not args.no_global_skills)
+    _emit({"ok": True, "repo_root": to_posix(repo_root), "manifest_path": to_posix(manifest), "created_manifest": created_manifest, "gitignore_updated": gi_updated, "hooks_written": sync_res["written"], "index_counts": idx["counts"]})
+    return 0
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    cfg = load_config(args.repo, state_dir_override=args.state_dir)
+    sync_res = sync_host_hooks(cfg, write_agy=not args.skip_agy, write_claude=not args.skip_claude)
+    idx = compile_index(cfg, include_global_skills=not args.no_global_skills)
+    _emit({"ok": True, "project_id": cfg.project_id, "hooks_written": sync_res["written"], "index_counts": idx["counts"], "fingerprint": idx["fingerprint"][:16]})
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    rep = doctor_repo(load_config(args.repo, state_dir_override=args.state_dir))
+    _emit(rep)
+    return 0 if rep["ok"] else 1
+
+
+def _cmd_compile(args: argparse.Namespace) -> int:
+    cfg = load_config(args.repo, state_dir_override=args.state_dir)
+    idx = compile_index(cfg, include_global_skills=not args.no_global_skills, probe_binaries=bool(args.probe_binaries))
+    _emit({"ok": True, "project_id": cfg.project_id, "active_stage": idx["active_stage"], "fingerprint": idx["fingerprint"], "counts": idx["counts"]})
+    return 0
+
+
+def _cmd_find(args: argparse.Namespace) -> int:
+    cfg = load_config(args.repo, state_dir_override=args.state_dir, allow_missing=True)
+    idx = load_or_compile_index(cfg, include_global_skills=not args.no_global_skills)
+    _emit(find_capabilities(idx, args.query, cfg=cfg, top_k=args.top, domain=args.domain, enforcement=args.enforcement))
+    return 0
+
+
+def _cmd_route(args: argparse.Namespace) -> int:
+    cfg = load_config(args.repo, state_dir_override=args.state_dir)
+    idx = load_or_compile_index(cfg, include_global_skills=not args.no_global_skills)
+    mode = args.mode
+    if mode == "turn_intent":
+        res = route_turn_intent(cfg, idx, args.text)
+    elif mode == "task_prefetch":
+        trigs = [x.strip() for x in (args.triggers or "").split(",") if x.strip()]
+        res = route_task_prefetch(cfg, idx, task_id=args.task_id, domain=args.domain, workflow_stage=args.workflow_stage, triggers=trigs, track_id=args.track_id, market=args.market, workspace_mode=args.workspace_mode, max_bytes=args.max_bytes)
+    elif mode == "check_bypass":
+        res = check_tool_bypass(cfg, args.tool_name, json.loads(args.tool_args_json) if args.tool_args_json else {})
+    else:
+        from .hooks import _run_session_start_brief
+        brief = _run_session_start_brief(cfg)
+        res = {"ok": True, "mode": "session_start", "inject_text": brief, "bytes": len(brief.encode("utf-8"))}
+    _emit(res)
+    return 0
+
+
+def _resolve_cli_hash(args: argparse.Namespace) -> str:
+    if args.content_hash:
+        return args.content_hash
+    if args.hash_file:
+        return hash_file(args.hash_file)
+    if args.hash_dir:
+        return hash_directory_tree(args.hash_dir)
+    return compute_content_hash(args.hash_text) if args.hash_text else ""
+
+
+def _cmd_receipt(args: argparse.Namespace) -> int:
+    cfg = load_config(args.repo, state_dir_override=args.state_dir)
+    act = args.receipt_cmd
+    if act == "issue":
+        meta = json.loads(args.meta_json) if args.meta_json else {}
+        _emit(issue_receipt(cfg.receipt_db, gate_kind=args.kind, subject_key=args.subject, content_hash=_resolve_cli_hash(args), verdict=args.verdict, issuer=args.issuer, caller_mode=args.caller_mode, ttl_hours=args.ttl_hours, meta=meta))
+        return 0
+    if act == "verify":
+        ctx = json.loads(args.context_json) if args.context_json else {}
+        res = verify_receipt(cfg, rule_id=args.rule, subject_key=args.subject, content_hash=_resolve_cli_hash(args), context=ctx, emergency_override=bool(args.emergency_override), override_reason=args.override_reason, caller_mode=args.caller_mode)
+        _emit(res)
+        return 0 if res.get("ok") else 1
+    if act == "list":
+        rows = list_receipts(cfg.receipt_db, gate_kind=args.kind, subject_key=args.subject, active_only=not args.all, limit=args.limit)
+        _emit({"ok": True, "count": len(rows), "receipts": rows})
+        return 0
+    if act == "gc":
+        _emit(gc_receipts(cfg.receipt_db, keep_expired_days=args.keep_days))
+        return 0
+    return 2
+
+
+def _cmd_hook(args: argparse.Namespace) -> int:
+    raw_stdin = sys.stdin.read() if not sys.stdin.isatty() else "{}"
+    try:
+        payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
+    except json.JSONDecodeError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    repo_hint = args.repo or payload.get("cwd") or (payload.get("workspacePaths") or [""])[0] or None
+    try:
+        cfg = load_config(repo_hint, state_dir_override=args.state_dir)
+    except Exception:
+        print("{}")
+        return 0
+    out = handle_hook(cfg, host=args.host, event=args.event, payload=payload)
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    cfg = load_config(args.repo, state_dir_override=args.state_dir)
+    rep = audit_repo(
+        cfg,
+        check_routing_eval=not args.skip_routing_eval,
+        include_global_skills=bool(args.include_global_skills),
+    )
+    _emit(rep, as_json=True)
+    return 0 if rep["ok"] else 1
+
+
+def _cmd_telemetry(args: argparse.Namespace) -> int:
+    cfg = load_config(args.repo, state_dir_override=args.state_dir)
+    if args.tel_cmd == "record-usage":
+        res = record_usage(cfg, capability_id=args.capability_id, caller_mode=args.caller_mode, host=args.host, ok=not args.failed)
+        _emit(res, as_json=True)
+        return 0
+    if args.tel_cmd == "record-miss":
+        res = record_miss(
+            cfg,
+            miss_type=args.miss_type,
+            rule_id=args.rule_id,
+            mode=args.mode,
+            host=args.host,
+            caller_mode=args.caller_mode,
+            subject=args.subject,
+            reason=args.reason,
+        )
+        _emit(res, as_json=True)
+        return 0
+    idx = load_or_compile_index(cfg, include_global_skills=False)
+    rep = build_telemetry_report(cfg, idx, days=args.days)
+    _emit(rep, as_json=True)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agov", description="Cross-repo, cross-host agent capability governance CLI.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def _add_common(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--repo", default="", help="Repository root path (defaults to cwd walk-up)")
+        sp.add_argument("--state-dir", default="", help="Optional state directory override")
+        sp.add_argument("--json", action="store_true", help="Emit structured JSON (default)")
+
+    p_init = sub.add_parser("init", help="Scaffold .agent-governor/governor.yaml and host hooks in a repo")
+    _add_common(p_init)
+    p_init.add_argument("--id", default="", help="Project ID")
+    p_init.add_argument("--name", default="", help="Project display name")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing governor.yaml")
+    p_init.add_argument("--no-global-skills", action="store_true")
+    p_init.set_defaults(func=_cmd_init)
+
+    p_sync = sub.add_parser("sync", help="Recompile index and render host hooks")
+    _add_common(p_sync)
+    p_sync.add_argument("--skip-agy", action="store_true")
+    p_sync.add_argument("--skip-claude", action="store_true")
+    p_sync.add_argument("--no-global-skills", action="store_true")
+    p_sync.set_defaults(func=_cmd_sync)
+
+    p_doc = sub.add_parser("doctor", help="Audit 4-host CLIs, hooks, skills parity, and index health")
+    _add_common(p_doc)
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    p_comp = sub.add_parser("compile", help="Force recompile capability graph index")
+    _add_common(p_comp)
+    p_comp.add_argument("--no-global-skills", action="store_true")
+    p_comp.add_argument("--probe-binaries", action="store_true")
+    p_comp.set_defaults(func=_cmd_compile)
+
+    p_find = sub.add_parser("find", help="0-Token capability discovery across scripts, skills, playbooks, and CLIs")
+    p_find.add_argument("query", help="Natural-language intent or keyword")
+    _add_common(p_find)
+    p_find.add_argument("--top", type=int, default=5)
+    p_find.add_argument("--domain", default="")
+    p_find.add_argument("--enforcement", default="")
+    p_find.add_argument("--no-global-skills", action="store_true")
+    p_find.set_defaults(func=_cmd_find)
+
+    p_rt = sub.add_parser("route", help="Run deterministic context routing")
+    _add_common(p_rt)
+    p_rt.add_argument("--mode", required=True, choices=("session_start", "turn_intent", "task_prefetch", "check_bypass"))
+    p_rt.add_argument("--text", default="")
+    p_rt.add_argument("--task-id", default="")
+    p_rt.add_argument("--domain", default="")
+    p_rt.add_argument("--workflow-stage", default="")
+    p_rt.add_argument("--triggers", default="")
+    p_rt.add_argument("--track-id", default="")
+    p_rt.add_argument("--market", default="")
+    p_rt.add_argument("--workspace-mode", default="repo")
+    p_rt.add_argument("--max-bytes", type=int, default=1500)
+    p_rt.add_argument("--tool-name", default="")
+    p_rt.add_argument("--tool-args-json", default="")
+    p_rt.add_argument("--no-global-skills", action="store_true")
+    p_rt.set_defaults(func=_cmd_route)
+
+    p_rc = sub.add_parser("receipt", help="Issue, verify, list, or GC fail-closed Class A receipts")
+    rc_sub = p_rc.add_subparsers(dest="receipt_cmd", required=True)
+
+    rc_is = rc_sub.add_parser("issue")
+    _add_common(rc_is)
+    rc_is.add_argument("--kind", required=True)
+    rc_is.add_argument("--subject", required=True)
+    rc_is.add_argument("--content-hash", default="")
+    rc_is.add_argument("--hash-file", default="")
+    rc_is.add_argument("--hash-dir", default="")
+    rc_is.add_argument("--hash-text", default="")
+    rc_is.add_argument("--verdict", default="pass")
+    rc_is.add_argument("--issuer", default="")
+    rc_is.add_argument("--caller-mode", default="")
+    rc_is.add_argument("--ttl-hours", type=float, default=72.0)
+    rc_is.add_argument("--meta-json", default="")
+    rc_is.set_defaults(func=_cmd_receipt)
+
+    rc_vf = rc_sub.add_parser("verify")
+    _add_common(rc_vf)
+    rc_vf.add_argument("--rule", required=True)
+    rc_vf.add_argument("--subject", required=True)
+    rc_vf.add_argument("--content-hash", default="")
+    rc_vf.add_argument("--hash-file", default="")
+    rc_vf.add_argument("--hash-dir", default="")
+    rc_vf.add_argument("--hash-text", default="")
+    rc_vf.add_argument("--context-json", default="")
+    rc_vf.add_argument("--emergency-override", action="store_true")
+    rc_vf.add_argument("--override-reason", default="")
+    rc_vf.add_argument("--caller-mode", default="")
+    rc_vf.set_defaults(func=_cmd_receipt)
+
+    rc_ls = rc_sub.add_parser("list")
+    _add_common(rc_ls)
+    rc_ls.add_argument("--kind", default="")
+    rc_ls.add_argument("--subject", default="")
+    rc_ls.add_argument("--all", action="store_true")
+    rc_ls.add_argument("--limit", type=int, default=50)
+    rc_ls.set_defaults(func=_cmd_receipt)
+
+    rc_gc = rc_sub.add_parser("gc")
+    _add_common(rc_gc)
+    rc_gc.add_argument("--keep-days", type=int, default=30)
+    rc_gc.set_defaults(func=_cmd_receipt)
+
+    p_hk = sub.add_parser("hook", help="Host hook protocol entrypoint (reads stdin JSON)")
+    p_hk.add_argument("host", choices=("agy", "claude"))
+    p_hk.add_argument("event", choices=("SessionStart", "PreInvocation", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"))
+    p_hk.add_argument("--repo", default="")
+    p_hk.add_argument("--state-dir", default="")
+    p_hk.set_defaults(func=_cmd_hook)
+
+    p_au = sub.add_parser("audit", help="Audit capability registry, hooks, dangling refs, and routing evals")
+    _add_common(p_au)
+    p_au.add_argument("--skip-routing-eval", action="store_true")
+    p_au.add_argument("--include-global-skills", action="store_true")
+    p_au.set_defaults(func=_cmd_audit)
+
+    p_tl = sub.add_parser("telemetry", help="Record or report usage and miss telemetry")
+    tl_sub = p_tl.add_subparsers(dest="tel_cmd", required=True)
+    tl_rep = tl_sub.add_parser("report")
+    _add_common(tl_rep)
+    tl_rep.add_argument("--days", type=int, default=30)
+    tl_rep.set_defaults(func=_cmd_telemetry)
+
+    tl_u = tl_sub.add_parser("record-usage")
+    _add_common(tl_u)
+    tl_u.add_argument("--capability-id", required=True)
+    tl_u.add_argument("--caller-mode", default="interactive")
+    tl_u.add_argument("--host", default="")
+    tl_u.add_argument("--failed", action="store_true")
+    tl_u.set_defaults(func=_cmd_telemetry)
+
+    tl_m = tl_sub.add_parser("record-miss")
+    _add_common(tl_m)
+    tl_m.add_argument("--miss-type", required=True)
+    tl_m.add_argument("--rule-id", required=True)
+    tl_m.add_argument("--mode", default="warn_only")
+    tl_m.add_argument("--host", default="")
+    tl_m.add_argument("--caller-mode", default="interactive")
+    tl_m.add_argument("--subject", default="")
+    tl_m.add_argument("--reason", default="")
+    tl_m.set_defaults(func=_cmd_telemetry)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

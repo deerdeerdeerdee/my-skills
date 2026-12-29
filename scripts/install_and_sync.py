@@ -26,6 +26,7 @@ UV_TOOL_MAP: dict[str, str] = {
     "media-forge": "media-forge",
     "agent-hands": "agent-hands",
     "cad-forge": "cad-forge",
+    "agent-governor": "agent-governor",
 }
 
 SHADOW_DIRS = ("src", "scripts", "tests", "__pycache__")

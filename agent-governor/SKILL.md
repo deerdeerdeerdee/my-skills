@@ -1,0 +1,60 @@
+---
+name: agent-governor
+description: >-
+  Cross-repo, cross-host agent capability governance CLI (`agent-governor` /
+  `agov`) providing zero-copy capability graph compilation, 0-Token intent
+  routing and discovery (`agov find`), fail-closed SQLite Receipt Gates
+  (`agov receipt`), thin Antigravity/Claude Code lifecycle hook adapters
+  (`agov hook`, `agov sync`), anti-drift auditing (`agov audit`), and
+  usage/miss telemetry (`agov telemetry`). Use when onboarding a repository to
+  capability governance, finding an existing project script/skill/card before
+  writing ad-hoc code, issuing or verifying Class A gate receipts, syncing host
+  hooks across machines, or auditing capability drift and zero-hit tools. Do
+  NOT use for scheduling background cron jobs (use `multi-agent-scheduler`),
+  browser routing (use `agent-hands`), or web scraping (use `agent-web-gateway`).
+---
+
+# Agent Governor (`agov`)
+
+A host-agnostic capability control plane separating **deterministic enforcement (Class A)**, **0-Token contextual push (Class B)**, and **low-friction on-demand discovery (Class C)** across interactive, headed, headless, and background agents.
+
+## 10 Core Verbs (Always `--json`)
+
+```bash
+# 1. Onboard any new repository (scaffolds .agent-governor/governor.yaml + portable .agents/hooks.json)
+agov init --repo . --id my-project --json
+
+# 2. Recompile index, render .claude/settings.json hooks, and check cross-host parity
+agov sync --repo . --json
+
+# 3. Audit 4-host CLIs, hooks, external tools, index health, and receipt DB
+agov doctor --repo . --json
+
+# 4. Find existing scripts, skills, playbook cards, or external CLIs BEFORE writing ad-hoc code
+agov find "<what I am about to do>" --repo . --top 5 --json
+
+# 5. Run deterministic context routing (used by hooks and background pipelines)
+agov route --mode session_start --repo . --json
+agov route --mode turn_intent --text "<user message>" --repo . --json
+agov route --mode task_prefetch --domain "<domain>" --workspace-mode isolated --repo . --json
+
+# 6. Issue, verify, inspect, or prune fail-closed Class A receipts
+agov receipt issue --repo . --kind <gate_kind> --subject <key> --content-hash <sha256> --issuer <script> --ttl-hours 72 --json
+agov receipt verify --repo . --rule <rule_id> --subject <key> --content-hash <sha256> --json
+agov receipt list --repo . --json
+agov receipt gc --repo . --json
+
+# 7. Validate registry governance fields, dangling gate refs, CLI commands, and routing evals
+agov audit --repo . --json
+
+# 8. Inspect usage frequency, intercepted misses, zero-hit stale assets, and repeating ephemeral scripts
+agov telemetry report --repo . --days 30 --json
+```
+
+## Standard Operating Rules
+
+1. **Search before DIY**: Whenever unsure whether a repo already has a script, skill, playbook card, or CLI for a task—and before writing any temporary `.py` scraper/helper—run `agov find "<intent>" --repo . --json` first.
+2. **Never bypass Class A Receipt Gates**: If a downstream command blocks with `gate_blocked` and returns `next_command`, run the exact upstream verification command instead of inventing workarounds. Reserve `--emergency-override` strictly for explicit human-authorized emergencies with a logged reason.
+3. **Keep metadata co-located (Zero Dual-Write)**: Maintain script governance fields (`enforcement`, `intent_tags`, `replaces_diy`, `canonical_cmd`, `preconditions`) directly in the repo's single script registry and skill/card YAML frontmatters; run `agov audit --repo . --json` after adding, renaming, or retiring any tool.
+4. **Shadow-Before-Enforce rollout**: When introducing a new Class A gate to an active repo, start with `mode: warn_only` in `.agent-governor/governor.yaml`, inspect `capability-misses.jsonl` for 3–7 days to close hidden legitimate paths, then switch to `mode: enforce`.
+5. **Cross-machine portability**: Commit `.agent-governor/governor.yaml` and path-free `.agents/hooks.json` in Git; keep compiled index caches, receipts, telemetry logs, and rendered `.claude/settings.json` out of Git and rebuild them on any new machine via `agov sync --repo . --json`.

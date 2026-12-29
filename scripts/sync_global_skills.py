@@ -17,6 +17,7 @@ import sys
 from typing import Any
 
 DEFAULT_ACTIVE_SKILLS: list[str] = [
+    "agent-governor",
     "agent-hands",
     "agent-web-gateway",
     "agent-contact-gateway",

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-governor"
+version = "1.0.0"
+description = "Cross-repo, cross-host agent capability governance kernel: zero-copy capability graph compiler, 0-token deterministic intent router, fail-closed SQLite Receipt Gates, thin host hook adapters (agy/claude), and miss-telemetry flywheel."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+  "pyyaml>=6.0.2",
+]
+
+[project.urls]
+Repository = "https://github.com/deerdeerdeerdee/my-skills"
+
+[project.scripts]
+agent-governor = "agent_governor.cli:main"
+agov = "agent_governor.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_governor"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "pyproject.toml",
+  "README.md",
+  "SKILL.md",
+  "src",
+  "tests",
+]
