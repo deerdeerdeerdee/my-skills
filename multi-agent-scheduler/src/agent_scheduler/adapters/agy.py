@@ -6,17 +6,10 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from ..monitor import StreamEvent, StreamMonitor, short_args_hash
+from ..monitor import StreamEvent, short_args_hash
 from .base import (
-    AgentCapabilities,
-    ModelOption,
-    RunRequest,
-    RunResult,
-    classify_error,
-    estimate_cost_usd,
-    first_meaningful_error,
-    probe_cli_version,
-    run_process_tree,
+    AgentCapabilities, ModelOption, RunRequest, RunResult, build_stream_monitor,
+    classify_error, estimate_cost_usd, first_meaningful_error, monitor_process_kwargs, probe_cli_version, run_process_tree,
 )
 
 
@@ -116,9 +109,10 @@ class AgyAdapter:
         if not binary:
             return RunResult(ok=False, output_text="", session_id="", exit_code=127, elapsed_seconds=0.0, error_kind="cli_error", raw_error="agy binary not found")
 
+        cli_timeout = max(int(req.timeout_seconds), int(req.hard_ceiling_seconds or 0))
         cmd = [
             binary, "--input-format", "stream-json", "--output-format", "stream-json",
-            "--mode", "accept-edits", "--print-timeout", f"{int(req.timeout_seconds)}s", "--dangerously-skip-permissions",
+            "--mode", "accept-edits", "--print-timeout", f"{cli_timeout}s", "--dangerously-skip-permissions",
         ]
         if req.model:
             cmd.extend(["--model", req.model])
@@ -128,17 +122,11 @@ class AgyAdapter:
             cmd.extend(["--effort", req.effort])
 
         stdin_payload = json.dumps({"event": "user", "message": {"content": req.prompt}}, ensure_ascii=False) + "\n"
-        mon = StreamMonitor(
-            idle_timeout_seconds=req.idle_timeout_seconds,
-            loop_repeat_threshold=req.loop_repeat_threshold,
-            loop_error_threshold=req.loop_error_threshold,
-            on_progress=req.on_progress,
-        )
+        mon = build_stream_monitor(req)
         rc, stdout, stderr, timed_out, elapsed = run_process_tree(
             cmd, cwd=req.cwd, timeout_seconds=req.timeout_seconds, stdin_text=stdin_payload,
             log_path=req.output_dir / "attempt.log",
-            on_stdout_line=lambda ln: mon.feed(self.parse_stream_line(ln)) if ln.strip().startswith("{") else mon.touch(),
-            abort_check=mon.check_abort,
+            **monitor_process_kwargs(req, mon, self.parse_stream_line),
         )
         conv_id, status, response_text, err_text, in_tok, out_tok, ca_tok, rep_cost = _parse_stream(stdout)
         est_cost = estimate_cost_usd(req.model, in_tok, out_tok, ca_tok, rep_cost)

@@ -430,6 +430,14 @@ class SchedulerStore:
         with self._connect() as conn:
             conn.execute("DELETE FROM resource_locks WHERE lock_name=? AND owner_run_id=?", (lock_name, owner_run_id))
 
+    def renew_lock(self, lock_name: str, owner_run_id: str, ttl_seconds: int = 300, now_utc: dt.datetime | None = None) -> bool:
+        exp = to_utc_iso((now_utc or utc_now()) + dt.timedelta(seconds=max(30, ttl_seconds)))
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE resource_locks SET expires_at_utc=? WHERE lock_name=? AND owner_run_id=?",
+                (exp, lock_name, owner_run_id),
+            ).rowcount > 0
+
     def add_oneshot(self, *, job_id: str, repo_id: str, title: str, run_at_utc: str, payload: dict[str, Any], expires_at_utc: str = "", on_interrupt: str = "abort", now_utc: dt.datetime | None = None) -> dict[str, Any]:
         ts = to_utc_iso(now_utc)
         with self._connect() as conn:

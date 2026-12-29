@@ -6,22 +6,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from ..monitor import StreamEvent
+from ..monitor import StreamEvent, StreamMonitor
 from ..process import run_process_tree, terminate_process_tree
 
 __all__ = [
-    "AgentAdapter",
-    "AgentCapabilities",
-    "ModelOption",
-    "RunRequest",
-    "RunResult",
-    "StreamEvent",
-    "classify_error",
-    "estimate_cost_usd",
-    "first_meaningful_error",
-    "probe_cli_version",
-    "run_process_tree",
-    "terminate_process_tree",
+    "AgentAdapter", "AgentCapabilities", "ModelOption", "RunRequest", "RunResult", "StreamEvent",
+    "build_stream_monitor", "classify_error", "estimate_cost_usd", "first_meaningful_error",
+    "monitor_process_kwargs", "probe_cli_version", "run_process_tree", "terminate_process_tree",
 ]
 
 
@@ -32,11 +23,7 @@ class AgentCapabilities:
     extra_settings: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "supports_stream_events": self.supports_stream_events,
-            "skills_dir": self.skills_dir,
-            "extra_settings": list(self.extra_settings),
-        }
+        return {"supports_stream_events": self.supports_stream_events, "skills_dir": self.skills_dir, "extra_settings": list(self.extra_settings)}
 
 
 @dataclass(frozen=True)
@@ -47,12 +34,7 @@ class ModelOption:
     description: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "label": self.label,
-            "efforts": list(self.efforts),
-            "description": self.description,
-        }
+        return {"id": self.id, "label": self.label, "efforts": list(self.efforts), "description": self.description}
 
 
 @dataclass(frozen=True)
@@ -68,6 +50,44 @@ class RunRequest:
     loop_error_threshold: int = 6
     allowed_mcps: tuple[str, ...] | None = None
     on_progress: Callable[[int, str], None] | None = field(default=None, compare=False)
+    first_event_grace_seconds: int = 0
+    soft_lease_seconds: int = 0
+    lease_extend_seconds: int = 0
+    hard_ceiling_seconds: int = 0
+    window_size: int = 10
+    consecutive_error_limit: int = 0
+    max_steps_without_output: int = 0
+    max_cost_usd: float = 0.0
+    watch_paths: tuple[Path, ...] = ()
+    on_heartbeat_tick: Callable[[float], None] | None = field(default=None, compare=False)
+
+
+def build_stream_monitor(req: RunRequest) -> StreamMonitor:
+    return StreamMonitor(
+        idle_timeout_seconds=req.idle_timeout_seconds, first_event_grace_seconds=req.first_event_grace_seconds,
+        loop_repeat_threshold=req.loop_repeat_threshold, loop_error_threshold=req.loop_error_threshold,
+        window_size=req.window_size, consecutive_error_limit=req.consecutive_error_limit,
+        max_steps_without_output=req.max_steps_without_output, max_cost_usd=req.max_cost_usd,
+        watch_paths=req.watch_paths, on_progress=req.on_progress,
+    )
+
+
+def monitor_process_kwargs(req: RunRequest, mon: StreamMonitor, parse_line: Callable[[str], StreamEvent | None]) -> dict[str, Any]:
+    kw: dict[str, Any] = {
+        "on_stdout_line": lambda ln: mon.feed(parse_line(ln)) if ln.strip().startswith("{") else mon.touch("stdout"),
+        "on_stderr_line": lambda ln: mon.touch("stderr") if ln.strip() else None,
+        "abort_check": mon.check_abort,
+    }
+    if req.on_heartbeat_tick is not None:
+        kw["on_heartbeat_tick"] = req.on_heartbeat_tick
+    if req.soft_lease_seconds > 0:
+        ext_s = req.lease_extend_seconds if req.lease_extend_seconds > 0 else 300
+        kw.update(
+            soft_lease_seconds=req.soft_lease_seconds, lease_extend_seconds=ext_s,
+            hard_ceiling_seconds=max(req.hard_ceiling_seconds, req.timeout_seconds, req.soft_lease_seconds),
+            can_extend_lease=lambda: mon.has_forward_progress(window_seconds=max(120.0, float(ext_s))),
+        )
+    return kw
 
 
 @dataclass(frozen=True)
@@ -120,7 +140,7 @@ _ERROR_SIGNAL_RE = re.compile(r"(error|exception|failed|fatal|refused|timed\s*ou
 
 
 def classify_error(text: str, *, timed_out: bool = False, stop_reason: str = "") -> str:
-    if stop_reason in ("stalled", "loop_detected"):
+    if stop_reason in ("stalled", "loop_detected", "zero_yield_drift", "cost_fuse", "lease_expired"):
         return stop_reason
     if timed_out:
         return "timeout"

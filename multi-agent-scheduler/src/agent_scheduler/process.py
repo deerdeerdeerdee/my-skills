@@ -142,31 +142,29 @@ def run_process_tree(
     env_extra: dict[str, str] | None = None,
     log_path: Path | None = None,
     on_stdout_line: Any = None,
+    on_stderr_line: Any = None,
     abort_check: Any = None,
+    soft_lease_seconds: float | None = None,
+    lease_extend_seconds: float = 0.0,
+    hard_ceiling_seconds: float | None = None,
+    can_extend_lease: Any = None,
+    on_lease_extend: Any = None,
+    on_heartbeat_tick: Any = None,
+    heartbeat_tick_interval: float = 60.0,
+    poll_interval_seconds: float = 0.2,
 ) -> tuple[int, str, str, bool, float]:
-    """Run a child command (agent or shell), enforce timeout + live stream monitor, and guarantee tree cleanup."""
+    """Run a child command (agent or shell), enforce adaptive lease + live stream monitor, and guarantee tree cleanup."""
     _install_cleanup_hooks()
     t0 = time.monotonic()
-    env = None
-    if env_extra:
-        env = os.environ.copy()
-        env.update(env_extra)
+    env = ({**os.environ, **env_extra}) if env_extra else None
     kwargs: dict[str, Any] = {
-        "shell": shell,
-        "cwd": str(cwd),
-        "env": env,
+        "shell": shell, "cwd": str(cwd), "env": env,
         "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
+        "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+        "text": True, "encoding": "utf-8", "errors": "replace",
     }
     if sys.platform == "win32":
-        kwargs["creationflags"] = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
         kwargs["start_new_session"] = True
 
@@ -174,7 +172,7 @@ def run_process_tree(
     with _ACTIVE_LOCK:
         _ACTIVE_PROCS.add(proc)
     try:
-        if on_stdout_line is None and abort_check is None:
+        if not any(x is not None for x in (on_stdout_line, on_stderr_line, abort_check, soft_lease_seconds, on_heartbeat_tick)):
             try:
                 stdout, stderr = proc.communicate(input=stdin_text, timeout=max(1.0, float(timeout_seconds)))
                 rc, timed_out = proc.returncode, False
@@ -192,12 +190,11 @@ def run_process_tree(
             err_chunks: list[str] = []
 
             def _feed_stdin() -> None:
-                if proc.stdin is None:
-                    return
                 try:
-                    if stdin_text is not None:
-                        proc.stdin.write(stdin_text)
-                    proc.stdin.close()
+                    if proc.stdin is not None:
+                        if stdin_text is not None:
+                            proc.stdin.write(stdin_text)
+                        proc.stdin.close()
                 except OSError:
                     pass
 
@@ -220,35 +217,49 @@ def run_process_tree(
                     except OSError:
                         pass
 
-            t_in = threading.Thread(target=_feed_stdin, daemon=True) if stdin_text is not None else None
+            if stdin_text is not None:
+                threading.Thread(target=_feed_stdin, daemon=True).start()
             t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks, on_stdout_line), daemon=True)
-            t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks, None), daemon=True)
-            if t_in is not None:
-                t_in.start()
+            t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks, on_stderr_line), daemon=True)
             t_out.start()
             t_err.start()
 
-            deadline = t0 + max(1.0, float(timeout_seconds))
-            timed_out = False
-            aborted = False
+            init_lease = float(soft_lease_seconds) if (soft_lease_seconds is not None and soft_lease_seconds > 0) else float(timeout_seconds)
+            deadline = t0 + max(0.2, init_lease)
+            hard_deadline = t0 + max(0.2, max(init_lease, float(hard_ceiling_seconds or timeout_seconds)))
+            last_hb, hb_iv, poll_iv = t0, max(0.2, float(heartbeat_tick_interval)), max(0.02, min(0.5, float(poll_interval_seconds)))
+            timed_out = aborted = False
             while proc.poll() is None:
-                if abort_check is not None:
-                    reason, _ = abort_check()
-                    if reason:
-                        aborted = True
-                        terminate_process_tree(proc)
-                        break
-                if time.monotonic() >= deadline:
-                    timed_out = True
+                now = time.monotonic()
+                if on_heartbeat_tick is not None and (now - last_hb) >= hb_iv:
+                    last_hb = now
+                    try:
+                        on_heartbeat_tick(now - t0)
+                    except Exception:
+                        pass
+                if abort_check is not None and abort_check()[0]:
+                    aborted = True
                     terminate_process_tree(proc)
                     break
-                time.sleep(0.2)
+                if now >= deadline:
+                    if soft_lease_seconds is not None and lease_extend_seconds > 0 and deadline < hard_deadline and callable(can_extend_lease) and can_extend_lease():
+                        deadline = min(hard_deadline, now + float(lease_extend_seconds))
+                        if callable(on_lease_extend):
+                            try:
+                                on_lease_extend(deadline - t0)
+                            except Exception:
+                                pass
+                    else:
+                        timed_out = True
+                        terminate_process_tree(proc)
+                        break
+                time.sleep(poll_iv)
             t_out.join(timeout=2.0)
             t_err.join(timeout=2.0)
             stdout, stderr = "".join(out_chunks), "".join(err_chunks)
             rc = -1 if (timed_out or aborted) else int(proc.returncode or 0)
             if timed_out and not stderr.strip():
-                stderr = f"timed out after {int(timeout_seconds)}s"
+                stderr = f"timed out after {int(time.monotonic() - t0)}s"
     finally:
         with _ACTIVE_LOCK:
             _ACTIVE_PROCS.discard(proc)

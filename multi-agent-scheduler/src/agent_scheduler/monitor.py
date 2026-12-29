@@ -1,12 +1,14 @@
-"""Real-time 3-signal stream monitor: liveness (stall detection), loop guard, and live progress."""
+"""Real-time 4-signal stream monitor v2: multi-source liveness, sliding-window loop guard, zero-yield drift, and forward-progress."""
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import dataclass
 import hashlib
 import json
+from pathlib import Path
 import threading
 import time
-from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 
 @dataclass(frozen=True)
@@ -17,6 +19,7 @@ class StreamEvent:
     args_hash: str = ""
     is_error: bool = False
     detail: str = ""
+    cost_usd: float = 0.0
 
 
 def short_args_hash(payload: Any) -> str:
@@ -27,93 +30,163 @@ def short_args_hash(payload: Any) -> str:
     return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:12]
 
 
-class StreamMonitor:
-    """Thread-safe observer for a running Agent CLI stream.
+def _snapshot_path(path: Path) -> tuple[bool, int, int]:
+    try:
+        if path.is_file():
+            st = path.stat()
+            return (True, int(st.st_mtime_ns), int(st.st_size))
+        if path.is_dir():
+            cnt, max_m, tot_s = 0, 0, 0
+            for child in path.iterdir():
+                try:
+                    st = child.stat()
+                    cnt += 1
+                    max_m = max(max_m, int(st.st_mtime_ns))
+                    tot_s += int(st.st_size)
+                except OSError:
+                    continue
+            return (True, max_m, cnt * 1_000_000_000 + tot_s)
+    except OSError:
+        pass
+    return (False, 0, 0)
 
-    Distinguishes healthy slow tasks from two deterministic failure modes:
-      1. Stall (liveness): zero stream bytes/events for `idle_timeout_seconds`.
-      2. Livelock (loop_guard): identical (tool, args_hash) repeated >= repeat_threshold
-         times consecutively, or >= error_threshold consecutive tool_result errors.
-    """
+
+class StreamMonitor:
+    """Thread-safe 4-signal observer for a running Agent CLI stream."""
 
     def __init__(
         self,
         *,
         idle_timeout_seconds: float = 240.0,
+        first_event_grace_seconds: float = 0.0,
         loop_repeat_threshold: int = 4,
         loop_error_threshold: int = 6,
+        window_size: int = 10,
+        window_repeat_limit: int | None = None,
+        consecutive_error_limit: int = 0,
+        error_rate_window: int = 12,
+        error_rate_threshold: float = 0.75,
+        max_steps_without_output: int = 0,
+        max_cost_usd: float = 0.0,
+        watch_paths: Iterable[str | Path] | None = None,
         on_progress: Callable[[int, str], None] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._idle_s = max(0.0, float(idle_timeout_seconds))
-        self._rep_lim = max(2, int(loop_repeat_threshold)) if loop_repeat_threshold > 0 else 0
+        self._first_grace_s = max(0.0, float(first_event_grace_seconds))
+        rep_base = loop_repeat_threshold if window_repeat_limit is None else window_repeat_limit
+        self._rep_lim = max(2, int(rep_base)) if rep_base and rep_base > 0 else 0
         self._err_lim = max(2, int(loop_error_threshold)) if loop_error_threshold > 0 else 0
-        self._on_progress = on_progress
-        self._clock = clock or time.monotonic
-        self._lock = threading.Lock()
-        self._started = self._clock()
-        self._last_activity = self._started
-        self.last_step = 0
-        self.last_tool = ""
-        self._last_sig = ""
-        self._prev_err_sig = ""
-        self._repeat_streak = 0
-        self._same_err_streak = 0
-        self._total_err_streak = 0
-        self.stop_reason = ""  # "" | "stalled" | "loop_detected"
-        self.stop_detail = ""
+        self._consec_err_lim = max(2, int(consecutive_error_limit)) if consecutive_error_limit > 0 else 0
+        self._err_rate_win, self._err_rate_thresh = max(4, int(error_rate_window)), float(error_rate_threshold)
+        self._max_no_out, self._max_cost_usd = max(0, int(max_steps_without_output)), max(0.0, float(max_cost_usd))
+        self._on_progress, self._clock, self._lock = on_progress, clock or time.monotonic, threading.Lock()
+        self._started = self._last_activity = self._last_progress_at = self._clock()
+        self._received_any_event, self._progress_count, self._steps_without_output, self._est_cost_usd = False, 0, 0, 0.0
+        self.last_step, self.last_tool, self._last_sig, self._prev_err_sig = 0, "", "", ""
+        self._call_window: deque[str] = deque(maxlen=max(4, int(window_size)))
+        self._err_window: deque[bool] = deque(maxlen=self._err_rate_win)
+        self._same_err_streak = self._total_err_streak = 0
+        self._watch_paths: tuple[Path, ...] = tuple(Path(p) for p in (watch_paths or ()))
+        self._watch_snaps: dict[Path, tuple[bool, int, int]] = {p: _snapshot_path(p) for p in self._watch_paths}
+        self.stop_reason = self.stop_detail = ""
 
-    def touch(self) -> None:
-        """Record raw byte/line activity even when a line is non-JSON."""
+    def _poll_watch_paths_locked(self, now: float) -> bool:
+        if not self._watch_paths:
+            return False
+        changed = False
+        for p in self._watch_paths:
+            snap = _snapshot_path(p)
+            if snap != self._watch_snaps.get(p):
+                self._watch_snaps[p] = snap
+                changed = changed or snap[0]
+        if changed:
+            self._last_activity = self._last_progress_at = now
+            self._received_any_event, self._steps_without_output = True, 0
+            self._progress_count += 1
+        return changed
+
+    def poll_watch_paths(self) -> bool:
         with self._lock:
-            self._last_activity = self._clock()
+            return self._poll_watch_paths_locked(self._clock())
+
+    def touch(self, source: str = "stdout") -> None:
+        with self._lock:
+            now = self._clock()
+            self._last_activity, self._received_any_event = now, True
+            if source == "disk":
+                self._last_progress_at, self._steps_without_output = now, 0
+                self._progress_count += 1
+
+    def record_cost(self, delta_or_total_usd: float, *, is_total: bool = False) -> None:
+        with self._lock:
+            val = float(delta_or_total_usd or 0.0)
+            self._est_cost_usd = max(self._est_cost_usd, val) if is_total else (self._est_cost_usd + max(0.0, val))
+
+    def has_forward_progress(self, window_seconds: float = 300.0) -> bool:
+        with self._lock:
+            now = self._clock()
+            self._poll_watch_paths_locked(now)
+            return (not self.stop_reason) and self._progress_count > 0 and (now - self._last_progress_at) <= max(1.0, float(window_seconds))
 
     def feed(self, ev: StreamEvent | None) -> None:
         notify: tuple[int, str] | None = None
         with self._lock:
-            self._last_activity = self._clock()
+            now = self._clock()
+            self._last_activity, self._received_any_event = now, True
             if ev is None or self.stop_reason:
                 return
+            if ev.cost_usd > 0:
+                self._est_cost_usd += float(ev.cost_usd)
+                if self._max_cost_usd > 0.0 and self._est_cost_usd >= self._max_cost_usd:
+                    self.stop_reason, self.stop_detail = "cost_fuse", f"cost_fuse: estimated cost ${self._est_cost_usd:.4f} >= limit ${self._max_cost_usd:.4f}"
+                    return
             if ev.step > self.last_step:
-                self.last_step = ev.step
-                notify = (self.last_step, self.last_tool)
+                self.last_step, notify = ev.step, (ev.step, self.last_tool)
             if ev.kind == "tool_call":
+                self._poll_watch_paths_locked(now)
                 tname = (ev.tool or "tool").strip()
-                self.last_tool = tname
-                notify = (self.last_step, self.last_tool)
+                self.last_tool, notify = tname, (self.last_step, tname)
+                self._steps_without_output += 1
                 if self._rep_lim and ev.args_hash:
                     sig = f"{tname}:{ev.args_hash}"
-                    if sig == self._last_sig:
-                        self._repeat_streak += 1
-                    else:
-                        self._last_sig = sig
-                        self._repeat_streak = 1
-                    if self._repeat_streak >= self._rep_lim:
+                    self._last_sig = sig
+                    self._call_window.append(sig)
+                    win_cnt = sum(1 for s in self._call_window if s == sig)
+                    if win_cnt == 1:
+                        self._last_progress_at = now
+                        self._progress_count += 1
+                    if win_cnt >= self._rep_lim:
                         self.stop_reason = "loop_detected"
-                        self.stop_detail = f"loop detected: repeated '{tname}' with identical args {self._repeat_streak}x (step {self.last_step})"
+                        self.stop_detail = f"loop detected: repeated '{tname}' with identical args {win_cnt}x in last {len(self._call_window)} calls (step {self.last_step})"
+                        return
+                if self._max_no_out > 0 and self._steps_without_output > self._max_no_out:
+                    self.stop_reason, self.stop_detail = "zero_yield_drift", f"zero_yield_drift: {self._steps_without_output} tool steps with zero output growth (last={tname})"
             elif ev.kind == "tool_result":
+                self._err_window.append(bool(ev.is_error))
                 if ev.is_error:
                     self._total_err_streak += 1
                     cur_sig = self._last_sig or self.last_tool or "tool"
-                    if cur_sig == self._prev_err_sig:
-                        self._same_err_streak += 1
-                    else:
-                        self._prev_err_sig = cur_sig
-                        self._same_err_streak = 1
+                    self._same_err_streak = (self._same_err_streak + 1) if cur_sig == self._prev_err_sig else 1
+                    self._prev_err_sig = cur_sig
                     if self._err_lim and self._same_err_streak >= self._err_lim:
-                        self.stop_reason = "loop_detected"
-                        self.stop_detail = f"loop detected: {self._same_err_streak} consecutive identical-target tool errors (tool={self.last_tool or 'tool'}, step {self.last_step})"
+                        self.stop_reason, self.stop_detail = "loop_detected", f"loop detected: {self._same_err_streak} consecutive identical-target tool errors (tool={self.last_tool or 'tool'}, step {self.last_step})"
+                    elif self._consec_err_lim and self._total_err_streak >= self._consec_err_lim:
+                        self.stop_reason, self.stop_detail = "loop_detected", f"loop detected: {self._total_err_streak} consecutive tool errors (limit={self._consec_err_lim}, step {self.last_step})"
                     elif self._err_lim and self._total_err_streak >= (self._err_lim * 3):
-                        self.stop_reason = "loop_detected"
-                        self.stop_detail = f"loop detected: {self._total_err_streak} consecutive tool errors with zero successes (last={self.last_tool or 'tool'}, step {self.last_step})"
+                        self.stop_reason, self.stop_detail = "loop_detected", f"loop detected: {self._total_err_streak} consecutive tool errors with zero successes (last={self.last_tool or 'tool'}, step {self.last_step})"
+                    elif self._err_lim and len(self._err_window) >= self._err_rate_win and (sum(self._err_window) / len(self._err_window)) >= self._err_rate_thresh:
+                        pct = int(round(100 * sum(self._err_window) / len(self._err_window)))
+                        self.stop_reason, self.stop_detail = "loop_detected", f"loop detected: {pct}% tool error rate over last {len(self._err_window)} results (step {self.last_step})"
                 else:
-                    self._same_err_streak = 0
-                    self._total_err_streak = 0
-                    self._prev_err_sig = ""
+                    self._same_err_streak = self._total_err_streak = 0
+                    self._prev_err_sig, self._last_progress_at = "", now
+                    self._progress_count += 1
             elif ev.kind == "final":
-                self._same_err_streak = 0
-                self._total_err_streak = 0
-                self._repeat_streak = 0
+                self._same_err_streak = self._total_err_streak = 0
+                self._call_window.clear()
+                self._last_progress_at = now
+                self._progress_count += 1
         if notify and self._on_progress:
             try:
                 self._on_progress(notify[0], notify[1])
@@ -122,14 +195,17 @@ class StreamMonitor:
 
     def check_abort(self) -> tuple[str, str]:
         with self._lock:
+            now = self._clock()
+            self._poll_watch_paths_locked(now)
             if self.stop_reason:
                 return self.stop_reason, self.stop_detail
-            if self._idle_s > 0.0:
-                idle = self._clock() - self._last_activity
-                if idle >= self._idle_s:
-                    self.stop_reason = "stalled"
-                    step_s = f" at step {self.last_step}" if self.last_step > 0 else ""
-                    tool_s = f" ({self.last_tool})" if self.last_tool else ""
-                    self.stop_detail = f"stalled: zero output for {idle:.0f}s{step_s}{tool_s}"
-                    return self.stop_reason, self.stop_detail
+            if self._max_cost_usd > 0.0 and self._est_cost_usd >= self._max_cost_usd:
+                self.stop_reason, self.stop_detail = "cost_fuse", f"cost_fuse: estimated cost ${self._est_cost_usd:.4f} >= limit ${self._max_cost_usd:.4f}"
+                return self.stop_reason, self.stop_detail
+            eff_idle = max(self._idle_s, self._first_grace_s) if (not self._received_any_event and self._first_grace_s > 0.0) else self._idle_s
+            if eff_idle > 0.0 and (now - self._last_activity) >= eff_idle:
+                idle = now - self._last_activity
+                self.stop_reason = "stalled"
+                self.stop_detail = f"stalled: zero output for {idle:.0f}s" + (f" at step {self.last_step}" if self.last_step > 0 else "") + (f" ({self.last_tool})" if self.last_tool else "")
+                return self.stop_reason, self.stop_detail
             return "", ""

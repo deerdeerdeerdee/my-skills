@@ -8,17 +8,10 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from ..monitor import StreamEvent, StreamMonitor, short_args_hash
+from ..monitor import StreamEvent, short_args_hash
 from .base import (
-    AgentCapabilities,
-    ModelOption,
-    RunRequest,
-    RunResult,
-    classify_error,
-    estimate_cost_usd,
-    first_meaningful_error,
-    probe_cli_version,
-    run_process_tree,
+    AgentCapabilities, ModelOption, RunRequest, RunResult, build_stream_monitor,
+    classify_error, estimate_cost_usd, first_meaningful_error, monitor_process_kwargs, probe_cli_version, run_process_tree,
 )
 
 
@@ -146,17 +139,11 @@ class CodexAdapter:
             cmd.extend(["--effort", req.effort])
         cmd.extend(["-C", str(req.cwd), "-o", str(last_msg), "-"])
 
-        mon = StreamMonitor(
-            idle_timeout_seconds=req.idle_timeout_seconds,
-            loop_repeat_threshold=req.loop_repeat_threshold,
-            loop_error_threshold=req.loop_error_threshold,
-            on_progress=req.on_progress,
-        )
+        mon = build_stream_monitor(req)
         rc, stdout, stderr, timed_out, elapsed = run_process_tree(
             cmd, cwd=req.cwd, timeout_seconds=req.timeout_seconds, stdin_text=req.prompt,
             log_path=req.output_dir / "attempt.log",
-            on_stdout_line=lambda ln: mon.feed(self.parse_stream_line(ln)) if ln.strip().startswith("{") else mon.touch(),
-            abort_check=mon.check_abort,
+            **monitor_process_kwargs(req, mon, self.parse_stream_line),
         )
         sid, err_text, response_text, in_tok, out_tok, ca_tok, rep_cost = _parse_stream(stdout, last_msg)
         est_cost = estimate_cost_usd(req.model, in_tok, out_tok, ca_tok, rep_cost)

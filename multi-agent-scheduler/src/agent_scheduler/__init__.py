@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from .cron import run_tick
 from .doctor import run_doctor, sync_project_skills
-from .executor import exec_tier
+from .executor import exec_single_prompt, exec_tier, invoke_role_step
 from .pipeline import run_task, run_workflow_spec
 
-__version__ = "3.4.0"
+__version__ = "3.5.0"
 from .schema import (
     ConfigConflictError,
     ConfigError,
@@ -22,7 +22,9 @@ __all__ = [
     "ConfigConflictError",
     "ConfigError",
     "SchedulerStore",
+    "exec_single_prompt",
     "exec_tier",
+    "invoke_role_step",
     "load_machine_config",
     "load_repo_config",
     "run_doctor",
