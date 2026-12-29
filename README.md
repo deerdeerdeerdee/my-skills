@@ -21,7 +21,7 @@ Single source of truth for personal reusable AI agent capabilities across **Anti
 
 | Component | Kind | Description |
 |---|---|---|
-| [agent-web-gateway](./agent-web-gateway) | **MCP + CLI + Skill** | Cross-agent global `web-gateway` CLI and 5-tool stdio MCP server (`web_search` / `web_fetch` incl. `branding` / `web_map` / `web_maps_search` / `web_quota_status`), zero-cost-first multi-provider routing, SQLite caching, budget circuit breaking, TUN/proxy diagnostics, and 4-host `install-mcp` (`agy`/`claude`/`codex`/`dsh`) |
+| [agent-web-gateway](./agent-web-gateway) | **MCP + CLI + Skill** | Cross-agent global `web-gateway` v1.0 CLI and concurrent 5-tool stdio MCP server (`gw_search` / `gw_fetch` incl. `urls` batch & `branding` / `gw_map` / `gw_maps_search` / `gw_quota_status`), declarative zero-code channel registry (`channels.yaml`), post-search fidelity gate, delta-safe budgets, negative cache, stdlib Thin Client, and 4-host `install-mcp` (`agy`/`claude`/`codex`/`dsh`) |
 | [agent-contact-gateway](./agent-contact-gateway) | **MCP + CLI + Skill** | Cross-agent global `contact-gateway` (`cgate`) CLI and 4-tool stdio MCP server (`cg_people_search` / `cg_email_enrich` / `cg_social_intel` / `cg_quota_status`) uniting Monid, official Apollo.io telemetry, and Hunter.io with strict endpoint allowlists, `maxCost=0` zero-cost defaults, 30-day SQLite caching, and 4-host `install-mcp` |
 | [multi-agent-scheduler](./multi-agent-scheduler) | **CLI + Web UI + Skill** | Repo-hosted deterministic scheduler (`UTC` + `CRON_TZ` DST) with async ticks, per-runner model/effort profiles (`agy`/`dsh`/`codex`/`claude`), dynamic `dsh` provider discovery, SQLite slot locks, clean retirement, and local Web console (`asched ui`) |
 | [agent-hands](./agent-hands) | **CLI + Skill** | Zero-dependency cross-agent browser & desktop capability router (`agent-hands` / `ahands`): 5 `cap:*` slots across interactive/headless modes, Chrome profile allowlists, 4-host MCP doctor, soft-probed degradation, and detached warm-window launch |
@@ -56,12 +56,13 @@ uv tool install "git+https://github.com/deerdeerdeerdee/my-skills.git#subdirecto
 ```
 
 After installation:
-- **`web-gateway` (`wgate`)** — unified search/fetch/site-map/branding gateway & 5-tool stdio MCP server across Antigravity, Claude Code, Codex, and DeepSeek Harness (`desktop` / `web` / `headless`):
+- **`web-gateway` (`wgate`)** — unified v1.0 search/fetch/site-map/branding gateway & concurrent 5-tool stdio MCP server across Antigravity, Claude Code, Codex, and DeepSeek Harness (`desktop` / `web` / `headless`):
   ```bash
-  web-gateway init --with-searxng
+  web-gateway init
   web-gateway install-mcp --all --dry-run
   web-gateway install-mcp --all
-  web-gateway doctor
+  web-gateway doctor --live
+  web-gateway channels list
   ```
 - **`knowledge-guard` (`kguard`)** — repo guardrails & skill QA (`knowledge-guard doctor`, `check-skill`, `setup-repo`, `check-handoff`).
 - **`agent-scheduler` (`asched`)** — three-layer profile router, headless multi-agent failover, and on-demand Web console (`asched ui`).
@@ -78,7 +79,7 @@ The bundled PEP 723 script paths (`uv run video-knowledge-ingest/scripts/knowled
 ### 2. Recommended Cross-Agent MCP Baseline
 
 For consistent behavior across Antigravity, Codex, Claude Code, and DeepSeek Harness without tool conflicts, schema bloat, or `npx` wrapper chains:
-- **`web-gateway`** (stdio, 5 tools / ~2.2 KB schema): Sole default web search, fetch, branding extraction, and site-map gateway (routes Python L1 / Jina / optional SearXNG / Tavily / Exa / Bright Data / DeepSeek / Firecrawl `scrape`+`map`+`branding` with shared cache and budget caps). Do **not** mount duplicate standalone `exa`, `tavily`, `brightdata`, or `firecrawl-mcp` servers alongside it.
+- **`web-gateway`** (stdio, 5 tools / concurrent worker pool): Sole default web search, fetch, branding extraction, and site-map gateway (declarative `channels.yaml` routing Keenable / LangSearch / Tavily / Serper / Jina / Bocha / Exa / Bright Data / DeepSeek / Firecrawl v2 with shared compressed SQLite cache, fidelity gates, and delta-safe budget caps; SearXNG retired by default). Do **not** mount duplicate standalone `exa`, `tavily`, `brightdata`, `serper`, or `firecrawl-mcp` servers alongside it.
 - **`cua-driver`** (stdio): Native Windows/macOS desktop GUI automation (`cua-driver update --apply` to upgrade).
 - Keep host-specific built-ins untouched (e.g., Codex's `node_repl`).
 
