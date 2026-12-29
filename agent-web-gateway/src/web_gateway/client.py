@@ -91,6 +91,7 @@ class WebGatewayClient:
     def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if self._rpc_fn is not None:
             return self._rpc_fn(tool_name, arguments)
+        last_err = ""
         with self._lock:
             for attempt in range(2):
                 try:
@@ -100,28 +101,40 @@ class WebGatewayClient:
                     content = result.get("content") or []
                     text = content[0].get("text", "{}") if content and isinstance(content[0], dict) else "{}"
                     parsed = json.loads(text)
-                    return parsed if isinstance(parsed, dict) else {"ok": False, "error": "invalid tool payload"}
-                except Exception:
+                    return parsed if isinstance(parsed, dict) else {"ok": False, "items": [], "urls": [], "markdown": "", "contacts": {}, "error": "invalid tool payload"}
+                except Exception as exc:  # noqa: BLE001
+                    last_err = str(exc)
                     self._terminate_unlocked()
                     if attempt == 1:
-                        raise
-        return {"ok": False, "error": "rpc failed"}
+                        break
+        return {
+            "ok": False,
+            "provider_used": "",
+            "cache_hit": False,
+            "items": [],
+            "urls": [],
+            "markdown": "",
+            "contacts": {},
+            "error": f"web_gateway_rpc_unavailable: {last_err or 'failed'}",
+        }
 
     def _terminate_unlocked(self) -> None:
         proc = self._proc
         self._proc = None
         if proc is None:
             return
-        try:
-            if proc.stdin:
-                proc.stdin.close()
-        except Exception:
-            pass
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
         try:
             proc.wait(timeout=2.0)
         except Exception:
             try:
                 proc.kill()
+                proc.wait(timeout=1.0)
             except Exception:
                 pass
 
