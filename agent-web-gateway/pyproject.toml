@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-web-gateway"
-version = "0.4.2"
-description = "Cross-agent unified local web search, HTML/PDF-to-Markdown & branding extraction, site-map discovery, quota guardrail CLI, and 5-tool stdio MCP server."
+version = "1.0.0"
+description = "Cross-agent unified global CLI & concurrent 5-tool MCP web search/fetch/map gateway with declarative channel registry, fidelity gates, delta-safe budgets, and compressed SQLite WAL cache."
 readme = "SKILL.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }

@@ -1,15 +1,18 @@
-"""Agent Web Gateway modular package public exports."""
+"""Agent Web Gateway v1.0 modular package public exports."""
 from __future__ import annotations
 
 from .budget import check_budget_before_call, classify_error, compute_family_remaining
 from .cli import main
+from .client import WebGatewayClient
 from .config import (
     GATEWAY_CRED_KEYS,
     MCP_PROTOCOL_VERSION,
     configure_utf8_stdio,
+    day_key_utc,
     detect_caller_host,
     find_template,
     format_utc,
+    get_package_version,
     get_state_dir,
     load_credentials,
     load_dotenv_map,
@@ -17,6 +20,7 @@ from .config import (
     load_routing_config,
     mask_secret,
     month_key_utc,
+    next_day_start_utc,
     next_month_start_utc,
     parse_utc,
     scrub_text,
@@ -33,10 +37,21 @@ from .extractors import (
     normalize_url,
     slice_markdown,
 )
+from .fidelity import evaluate_search_fidelity
 from .gateway import UNTRUSTED_WEB_NOTICE, WebGateway, format_health_line, format_summary_line, summarize_gateway_health
 from .host_installer import init_gateway_home, install_mcp_configs, run_doctor
 from .mcp_server import MCP_TOOLS, handle_mcp_request, run_mcp_stdio
-from .searxng_ops import install_wsl_keepalive_task, query_wsl_keepalive_status, start_searxng, sync_searxng_config
+from .query_analyzer import QueryFeatures, analyze_query, is_valid_result_url, normalize_search_query
+from .registry import ChannelRegistry, ChannelSpec
+from .router import DeadlineBudget, plan_fetch_route, plan_search_route, resolve_profile
+from .searxng_ops import (
+    install_wsl_keepalive_task,
+    query_wsl_keepalive_status,
+    remove_wsl_keepalive_task,
+    retire_searxng,
+    start_searxng,
+    sync_searxng_config,
+)
 from .storage import GatewayStorage, decode_payload, encode_payload
 from .transport import (
     decode_response_bytes,
@@ -53,18 +68,26 @@ __all__ = [
     "MCP_PROTOCOL_VERSION",
     "MCP_TOOLS",
     "UNTRUSTED_WEB_NOTICE",
+    "ChannelRegistry",
+    "ChannelSpec",
+    "DeadlineBudget",
     "GatewayStorage",
+    "QueryFeatures",
     "WebGateway",
+    "WebGatewayClient",
+    "analyze_query",
     "check_budget_before_call",
     "classify_error",
     "compute_family_remaining",
     "configure_utf8_stdio",
+    "day_key_utc",
     "decode_payload",
     "decode_response_bytes",
     "detect_caller_host",
     "detect_quality_flags",
     "detect_system_proxy",
     "encode_payload",
+    "evaluate_search_fidelity",
     "extract_contacts",
     "extract_directory_items",
     "extract_domain",
@@ -73,6 +96,7 @@ __all__ = [
     "format_health_line",
     "format_summary_line",
     "format_utc",
+    "get_package_version",
     "get_state_dir",
     "handle_mcp_request",
     "http_request",
@@ -82,6 +106,7 @@ __all__ = [
     "install_wsl_keepalive_task",
     "is_disallowed_target_url",
     "is_garbled_text",
+    "is_valid_result_url",
     "load_credentials",
     "load_dotenv_map",
     "load_host_policy",
@@ -89,12 +114,19 @@ __all__ = [
     "main",
     "mask_secret",
     "month_key_utc",
+    "next_day_start_utc",
     "next_month_start_utc",
     "normalize_html_to_markdown",
+    "normalize_search_query",
     "normalize_url",
     "parse_utc",
+    "plan_fetch_route",
+    "plan_search_route",
     "query_wsl_keepalive_status",
+    "remove_wsl_keepalive_task",
+    "resolve_profile",
     "resolve_transport",
+    "retire_searxng",
     "run_doctor",
     "run_mcp_stdio",
     "scrub_text",

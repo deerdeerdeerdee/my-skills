@@ -49,14 +49,16 @@ def make_gw(tmp_dir: str, *, http_fn=None, tcp_probe_fn=None, now_fn=None, creds
 class CoreRoutingAndTransportTests(unittest.TestCase):
     def test_routing_defaults_protect_exa_and_include_firecrawl_v2(self) -> None:
         cfg = wg.load_routing_config()
-        self.assertEqual(cfg["search_routes"]["general"], ["keenable", "searxng", "tavily", "firecrawl_search", "deepseek"])
+        self.assertEqual(cfg["search_routes"]["general"][:3], ["keenable", "langsearch", "tavily"])
+        self.assertNotIn("searxng", cfg["search_routes"]["general"])
         self.assertIn("keenable_fetch", cfg["fetch_routes"]["auto"])
+        self.assertNotIn("deepseek_fetch", cfg["fetch_routes"]["auto"])
         self.assertNotIn("exa", cfg["search_routes"]["general"])
         self.assertNotIn("exa", cfg["search_routes"]["google_serp"])
         self.assertEqual(cfg["search_routes"]["lookalike"][0], "exa_similar")
         self.assertEqual(cfg["search_routes"]["zh_supply"][0], "deepseek")
-        self.assertEqual(cfg["search_routes"]["it_docs"][:2], ["keenable", "searxng"])
-        self.assertEqual(cfg["search_routes"]["news"][:2], ["keenable", "searxng"])
+        self.assertEqual(cfg["search_routes"]["it_docs"][0], "keenable")
+        self.assertEqual(cfg["search_routes"]["news"][0], "keenable")
 
     def test_transport_and_ssrf_allow_tun_fakeip_block_private(self) -> None:
         _, m_local = wg.resolve_transport("http://127.0.0.1:8888/search", env={"HTTPS_PROXY": "http://127.0.0.1:9999"}, allow_local=True)
@@ -158,7 +160,18 @@ class CoreRoutingAndTransportTests(unittest.TestCase):
             return {"ok": False, "status": 500, "error": "unexpected", "headers": {}}
 
         with tempfile.TemporaryDirectory() as tmp:
-            gw = make_gw(tmp, http_fn=mock_http, tcp_probe_fn=lambda h, p, t: (True, 1.0, ""))
+            cfg = wg.load_routing_config()
+            cfg["search_routes"]["general"] = ["searxng", "tavily"]
+            reg = wg.ChannelRegistry.load(overrides={"searxng": {"status": "active"}})
+            gw = wg.WebGateway(
+                state_dir=Path(tmp),
+                config=cfg,
+                registry=reg,
+                creds=dict(TEST_CREDS),
+                http_fn=mock_http,
+                tcp_probe_fn=lambda h, p, t: (True, 1.0, ""),
+                caller_host="test-host",
+            )
             res = gw.web_search("python packaging pep 723", intent="general")
             self.assertTrue(res["ok"])
             self.assertEqual(res["provider_used"], "tavily")

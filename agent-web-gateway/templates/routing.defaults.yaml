@@ -1,0 +1,106 @@
+# Agent Web Gateway v1.0 — Declarative Routing, Profiles, Cache, and Guardrails
+version: "1.0"
+calibrated_from: "first-principles-v1-2026-12-29"
+
+budgets:
+  deepseek_monthly_rmb_cap: 20.0
+  deepseek_warn_ratio: 0.8
+  deepseek_search_cost_rmb: 0.005
+  deepseek_fetch_cost_rmb: 0.005
+  firecrawl_monthly_allowance: 1000
+  firecrawl_reserve_floor_credits: 200
+  firecrawl_search_cost_credits: 2.0
+  firecrawl_scrape_cost_credits: 1.0
+  firecrawl_map_cost_credits: 1.0
+  keenable_monthly_allowance: 100000
+  tavily_monthly_allowance: 1000
+  brightdata_monthly_allowance: 5000
+  exa_monthly_allowance: 1000
+  langsearch_daily_allowance: 1000
+  serper_onetime_allowance: 2500
+  bocha_onetime_allowance: 1000
+  jina_search_onetime_allowance: 1000
+  allow_paid_overage:
+    keenable: false
+    tavily: false
+    firecrawl: false
+    brightdata: false
+    exa: false
+    langsearch: false
+    serper: false
+    bocha: false
+    jina_search: false
+
+cache_ttl_days:
+  search: 7
+  maps: 7
+  fetch: 14
+  directory: 30
+
+negative_cache_ttl_hours:
+  dns_dead: 12
+  http_404_410: 6
+  cf_or_blocked: 2
+
+circuit_breaker:
+  failure_threshold: 3
+  cooldown_seconds: 600
+
+network:
+  default_timeout_seconds: 15.0
+  fetch_l4_timeout_seconds: 30.0
+  max_text_bytes: 4194304
+  max_pdf_bytes: 10485760
+  max_pdf_pages: 40
+  max_cache_chars: 250000
+  searxng_url: "http://127.0.0.1:8888"
+  searxng_probe_timeout_ms: 300
+  searxng_min_results: 3
+
+profiles:
+  fast:
+    search_max_wait_s: 15.0
+    fetch_max_wait_s: 18.0
+    fetch_layer_cap_s: 7.0
+    allow_metered_fallback: false
+    fetch_routes:
+      auto: [python_l1, jina_l2, keenable_fetch]
+      markdown: [python_l1, jina_l2, keenable_fetch]
+      contacts: [python_l1, jina_l2, keenable_fetch]
+      directory: [python_l1, jina_l2, keenable_fetch]
+  balanced:
+    search_max_wait_s: 25.0
+    fetch_max_wait_s: 35.0
+    fetch_layer_cap_s: 20.0
+    allow_metered_fallback: true
+  deep:
+    search_max_wait_s: 45.0
+    fetch_max_wait_s: 60.0
+    fetch_layer_cap_s: 30.0
+    allow_metered_fallback: true
+    fetch_routes:
+      auto: [python_l1, jina_l2, keenable_fetch, brightdata_fetch, firecrawl_scrape, deepseek_fetch]
+      markdown: [python_l1, jina_l2, keenable_fetch, brightdata_fetch, firecrawl_scrape, deepseek_fetch]
+      contacts: [python_l1, jina_l2, keenable_fetch, brightdata_fetch]
+      directory: [python_l1, jina_l2, keenable_fetch, brightdata_fetch]
+
+# Pure official API search routes (SearXNG retired by default)
+search_routes:
+  general: [keenable, langsearch, tavily, serper, jina_search, firecrawl_search, deepseek]
+  google_serp: [keenable, serper, langsearch, tavily, firecrawl_search, deepseek]
+  lookalike: [exa_similar, keenable, tavily, deepseek]
+  company_verify: [keenable, serper, langsearch, deepseek, tavily]
+  zh_supply: [deepseek, bocha, keenable, langsearch, tavily]
+  it_docs: [keenable, langsearch, jina_search, tavily, deepseek]
+  science: [keenable, langsearch, tavily, deepseek]
+  news: [keenable, serper, langsearch, tavily, deepseek]
+
+maps_routes:
+  default: [browser_handoff]
+
+# deepseek_fetch removed from default balanced overseas fetch (86.1% timeout failure rate)
+fetch_routes:
+  auto: [python_l1, jina_l2, keenable_fetch, brightdata_fetch, firecrawl_scrape]
+  markdown: [python_l1, jina_l2, keenable_fetch, brightdata_fetch, firecrawl_scrape]
+  contacts: [python_l1, jina_l2, keenable_fetch, brightdata_fetch]
+  directory: [python_l1, jina_l2, keenable_fetch, brightdata_fetch]

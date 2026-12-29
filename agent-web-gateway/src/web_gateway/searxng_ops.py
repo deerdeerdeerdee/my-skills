@@ -1,4 +1,4 @@
-"""SearXNG config sync (dynamic proxy split), WSL2 Docker lifecycle, and Windows silent login keep-alive."""
+"""Optional legacy SearXNG container lifecycle & clean retirement helper (retired by default in v1.0)."""
 from __future__ import annotations
 
 import os
@@ -11,6 +11,7 @@ import sys
 from typing import Any, Callable, Mapping
 
 from .config import find_template, get_state_dir
+from .registry import ChannelRegistry
 from .transport import detect_system_proxy, tcp_probe
 
 KEEPALIVE_TASK_NAME = "AgentWebGateway-WSL-KeepAlive"
@@ -50,13 +51,7 @@ def _render_proxy_block(proxy_url: str) -> str:
     clean = str(proxy_url or "").strip()
     if not clean:
         return "  # No local system/env proxy detected; overseas engines run direct (or via TUN)"
-    return "\n".join(
-        [
-            "  proxies:",
-            "    all://:",
-            f'      - "{clean}"',
-        ]
-    )
+    return "\n".join(["  proxies:", "    all://:", f'      - "{clean}"'])
 
 
 def sync_searxng_config(
@@ -121,7 +116,6 @@ def install_wsl_keepalive_task(
     wsl_distro: str = "Ubuntu",
     run_now: bool = True,
 ) -> dict[str, Any]:
-    """Register current-user Windows logon keep-alive via HKCU Run (no admin required, zero console window)."""
     if os.name != "nt":
         return {"ok": True, "skipped": "non_windows", "task_name": KEEPALIVE_TASK_NAME}
 
@@ -169,7 +163,6 @@ def install_wsl_keepalive_task(
 
     started = False
     if run_now:
-        # Launch detached via non-admin one-shot Task Scheduler tick so it escapes caller Job Object
         oneshot = f"{KEEPALIVE_TASK_NAME}-Now"
         c_res = subprocess.run(
             ["schtasks", "/Create", "/TN", oneshot, "/SC", "ONCE", "/ST", "23:59", "/TR", tr_cmd, "/F"],
@@ -212,6 +205,27 @@ def install_wsl_keepalive_task(
     }
 
 
+def remove_wsl_keepalive_task() -> dict[str, Any]:
+    """Remove the Windows HKCU Run autostart entry for SearXNG WSL keepalive."""
+    if os.name != "nt":
+        return {"ok": True, "removed": False, "reason": "non_windows"}
+    import winreg
+
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            winreg.DeleteValue(key, KEEPALIVE_TASK_NAME)
+        return {"ok": True, "removed": True, "task_name": KEEPALIVE_TASK_NAME}
+    except FileNotFoundError:
+        return {"ok": True, "removed": False, "reason": "not_installed"}
+    except OSError as exc:
+        return {"ok": False, "removed": False, "error": str(exc)}
+
+
 def query_wsl_keepalive_status() -> dict[str, Any]:
     if os.name != "nt":
         return {"supported": False, "installed": False}
@@ -245,37 +259,17 @@ def start_searxng(
     proxy_override: str | None = None,
     autostart: bool = False,
 ) -> dict[str, Any]:
-    """Sync SearXNG config, start agent-web-gateway-searxng via Docker (WSL2 on Windows), and optionally enable autostart."""
     sync_out = sync_searxng_config(state_dir=state_dir, proxy_override=proxy_override, force=True)
     sx_dir = Path(sync_out["searxng_dir"])
 
     if os.name == "nt":
         wsl_dir = _to_wsl_path(sx_dir)
-        cmd = [
-            "wsl.exe",
-            "-d",
-            wsl_distro,
-            "--",
-            "bash",
-            "-lc",
-            f"cd '{wsl_dir}' && docker compose up -d --force-recreate",
-        ]
+        cmd = ["wsl.exe", "-d", wsl_distro, "--", "bash", "-lc", f"cd '{wsl_dir}' && docker compose up -d --force-recreate"]
     else:
         cmd = ["docker", "compose", "-f", str(sx_dir / "docker-compose.yml"), "up", "-d", "--force-recreate"]
 
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-        **_win_subprocess_kwargs(),
-    )
-
-    autostart_out: dict[str, Any] | None = None
-    if autostart:
-        autostart_out = install_wsl_keepalive_task(state_dir=state_dir, wsl_distro=wsl_distro, run_now=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, **_win_subprocess_kwargs())
+    autostart_out = install_wsl_keepalive_task(state_dir=state_dir, wsl_distro=wsl_distro, run_now=True) if autostart else None
 
     import time
 
@@ -295,4 +289,36 @@ def start_searxng(
         "reachable": reachable,
         "latency_ms": lat_ms,
         "probe_error": probe_err,
+    }
+
+
+def retire_searxng(*, state_dir: str | Path | None = None, wsl_distro: str = "Ubuntu") -> dict[str, Any]:
+    """Cleanly stop & remove SearXNG Docker containers, remove Windows keepalive, and mark searxng retired."""
+    target_dir = get_state_dir(state_dir)
+    reg = ChannelRegistry.load(state_dir=target_dir)
+    reg_res = reg.set_status("searxng", "retired")
+
+    removed_containers: list[str] = []
+    docker_errors: list[str] = []
+    for cname in ("agent-web-gateway-searxng", "pengbridge-searxng"):
+        if os.name == "nt":
+            cmd = ["wsl.exe", "-d", wsl_distro, "--", "docker", "rm", "-f", cname]
+        else:
+            cmd = ["docker", "rm", "-f", cname]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, **_win_subprocess_kwargs())
+            if proc.returncode == 0:
+                removed_containers.append(cname)
+            elif "no such container" not in (proc.stderr or "").lower():
+                docker_errors.append(f"{cname}: {(proc.stderr or proc.stdout).strip()[:160]}")
+        except Exception as exc:  # noqa: BLE001
+            docker_errors.append(f"{cname}: {exc}")
+
+    keepalive_res = remove_wsl_keepalive_task()
+    return {
+        "ok": True,
+        "channel_status": reg_res,
+        "removed_containers": removed_containers,
+        "docker_notes": docker_errors,
+        "keepalive": keepalive_res,
     }

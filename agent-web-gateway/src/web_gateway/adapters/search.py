@@ -1,38 +1,12 @@
-"""Search provider adapters: SearXNG, Keenable, Tavily, Firecrawl v2 Search, Exa, and DeepSeek Search."""
+"""Native search adapters: Keenable, Tavily, Firecrawl v2, Exa, DeepSeek, and optional legacy SearXNG."""
 from __future__ import annotations
 
 import datetime as dt
-import threading
-import time
 from typing import Any, Callable
 import urllib.parse
 
 from ..extractors import extract_domain, safe_json_loads
-
-
-class SlidingWindowLimiter:
-    """Thread-safe monotonic sliding-window QPS limiter (e.g. DeepSeek 5 QPS account cap)."""
-
-    def __init__(self, max_per_second: int = 5) -> None:
-        self.max_per_second = max(0, int(max_per_second))
-        self._lock = threading.Lock()
-        self._starts: list[float] = []
-
-    def acquire(self) -> None:
-        if self.max_per_second <= 0:
-            return
-        while True:
-            wait_s = 0.0
-            with self._lock:
-                now = time.monotonic()
-                while self._starts and (now - self._starts[0]) >= 1.0:
-                    self._starts.pop(0)
-                if len(self._starts) < self.max_per_second:
-                    self._starts.append(now)
-                    return
-                wait_s = max(0.01, 1.005 - (now - self._starts[0]))
-            time.sleep(wait_s)
-
+from .generic_http import SlidingWindowLimiter, acquire_channel_qps
 
 _DEEPSEEK_SEARCH_LIMITER = SlidingWindowLimiter(max_per_second=5)
 _KEENABLE_SEARCH_LIMITER = SlidingWindowLimiter(max_per_second=10)
@@ -63,7 +37,9 @@ def search_searxng(
     config: dict[str, Any],
     http_call: Callable[..., dict[str, Any]],
     tcp_probe_fn: Callable[[str, int, float], tuple[bool, float, str]],
+    timeout_override: float | None = None,
 ) -> dict[str, Any]:
+    """Optional legacy SearXNG adapter (retired by default; surfaces unresponsive_engines if re-enabled)."""
     net_cfg = config.get("network") or {}
     base = str(net_cfg.get("searxng_url") or "http://127.0.0.1:8888").rstrip("/")
     parsed = urllib.parse.urlparse(base)
@@ -72,22 +48,24 @@ def search_searxng(
     probe_s = max(0.05, float(net_cfg.get("searxng_probe_timeout_ms", 300)) / 1000.0)
     ok_tcp, _, tcp_err = tcp_probe_fn(host, port, probe_s)
     if not ok_tcp:
-        return {"ok": False, "skipped": "wsl_offline", "status": 0, "items": [], "error": f"SearXNG offline ({tcp_err})"}
+        return {"ok": False, "skipped": "wsl_offline", "status": 0, "items": [], "market_applied": False, "error": f"SearXNG offline ({tcp_err})"}
 
-    lang = "zh-CN" if intent == "zh_supply" else "en"
-    category = "it" if intent == "it_docs" else ("news" if intent == "news" else "general")
-    params: dict[str, str] = {"q": query, "format": "json", "language": lang, "categories": category}
+    category = "it" if intent == "it_docs" else ("science" if intent == "science" else ("news" if intent == "news" else "general"))
+    params: dict[str, str] = {"q": query, "format": "json", "categories": category}
+    if category == "general":
+        params["language"] = "zh-CN" if intent == "zh_supply" else "en"
     if recency in _RECENCY_DAYS:
         params["time_range"] = recency
     qs = urllib.parse.urlencode(params)
-    timeout = float(net_cfg.get("default_timeout_seconds", 15.0))
+    timeout = float(timeout_override or net_cfg.get("default_timeout_seconds", 15.0))
     res = http_call(f"{base}/search?{qs}", method="GET", timeout=timeout, allow_local=True)
     if not res.get("ok"):
-        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": res.get("error", "searxng HTTP error")}
+        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "market_applied": False, "error": res.get("error", "searxng HTTP error")}
     data, jerr = safe_json_loads(res.get("body", ""), "searxng")
     if data is None:
-        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": jerr}
+        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "market_applied": False, "error": jerr}
     raw_items = data.get("results", []) or []
+    unresponsive = data.get("unresponsive_engines") or []
     cap = _snippet_cap(detail)
     items = [
         {
@@ -104,16 +82,18 @@ def search_searxng(
     ]
     min_results = int(net_cfg.get("searxng_min_results", 3))
     if not items:
-        return {"ok": False, "skipped": "searxng_empty", "status": 200, "items": [], "error": "searxng returned 0 results"}
+        return {"ok": False, "skipped": "searxng_empty", "status": 200, "items": [], "unresponsive_engines": unresponsive, "market_applied": False, "error": "searxng returned 0 results"}
     if len(items) < min_results and limit >= min_results:
         return {
             "ok": False,
             "skipped": "searxng_thin_results",
             "status": 200,
             "items": items,
+            "unresponsive_engines": unresponsive,
+            "market_applied": False,
             "error": f"searxng returned only {len(items)} (< {min_results}) results; escalating",
         }
-    return {"ok": True, "status": 200, "items": items, "credits": 0.0, "rmb": 0.0, "error": ""}
+    return {"ok": True, "status": 200, "items": items, "credits": 0.0, "rmb": 0.0, "unresponsive_engines": unresponsive, "market_applied": False, "error": ""}
 
 
 def search_keenable(
@@ -127,12 +107,13 @@ def search_keenable(
     creds: dict[str, str],
     config: dict[str, Any],
     http_call: Callable[..., dict[str, Any]],
+    timeout_override: float | None = None,
 ) -> dict[str, Any]:
     key = creds.get("KEENABLE_API_KEY", "").strip()
     if not key:
-        return {"ok": False, "skipped": "missing_key", "status": 0, "items": [], "error": "KEENABLE_API_KEY missing"}
+        return {"ok": False, "skipped": "missing_key", "status": 0, "items": [], "market_applied": False, "error": "KEENABLE_API_KEY missing"}
     net_cfg = config.get("network") or {}
-    timeout = float(net_cfg.get("default_timeout_seconds", 15.0))
+    timeout = float(timeout_override or net_cfg.get("default_timeout_seconds", 15.0))
     cap = _snippet_cap(detail)
     payload: dict[str, Any] = {
         "query": query,
@@ -147,8 +128,7 @@ def search_keenable(
 
     qps = int(net_cfg.get("keenable_search_qps", 10))
     if qps > 0:
-        _KEENABLE_SEARCH_LIMITER.max_per_second = qps
-        _KEENABLE_SEARCH_LIMITER.acquire()
+        acquire_channel_qps("keenable", qps)
 
     res = http_call(
         "https://api.keenable.ai/v1/search",
@@ -159,10 +139,10 @@ def search_keenable(
         follow_redirects=False,
     )
     if not res.get("ok"):
-        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": res.get("error", "keenable search error")}
+        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "market_applied": False, "error": res.get("error", "keenable search error")}
     data, jerr = safe_json_loads(res.get("body", ""), "keenable")
     if data is None:
-        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": jerr}
+        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "market_applied": False, "error": jerr}
     raw_items = data.get("results", []) or []
     items = [
         {
@@ -178,7 +158,7 @@ def search_keenable(
     ]
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     credits = float(usage.get("credits", 1.0)) if items else 0.0
-    return {"ok": bool(items), "status": 200, "items": items, "credits": credits, "rmb": 0.0, "error": "" if items else "empty results"}
+    return {"ok": bool(items), "status": 200, "items": items, "credits": credits, "rmb": 0.0, "market_applied": False, "error": "" if items else "empty results"}
 
 
 def search_tavily(
@@ -191,11 +171,12 @@ def search_tavily(
     creds: dict[str, str],
     config: dict[str, Any],
     http_call: Callable[..., dict[str, Any]],
+    timeout_override: float | None = None,
 ) -> dict[str, Any]:
     key = creds.get("TAVILY_API_KEY", "").strip()
     if not key:
-        return {"ok": False, "skipped": "missing_key", "status": 0, "items": [], "error": "TAVILY_API_KEY missing"}
-    timeout = float((config.get("network") or {}).get("default_timeout_seconds", 15.0))
+        return {"ok": False, "skipped": "missing_key", "status": 0, "items": [], "market_applied": False, "error": "TAVILY_API_KEY missing"}
+    timeout = float(timeout_override or (config.get("network") or {}).get("default_timeout_seconds", 15.0))
     payload: dict[str, Any] = {
         "api_key": key,
         "query": query,
@@ -210,10 +191,10 @@ def search_tavily(
             payload["days"] = _RECENCY_DAYS[recency]
     res = http_call("https://api.tavily.com/search", method="POST", json_body=payload, timeout=timeout, follow_redirects=False)
     if not res.get("ok"):
-        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": res.get("error", "tavily error")}
+        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "market_applied": False, "error": res.get("error", "tavily error")}
     data, jerr = safe_json_loads(res.get("body", ""), "tavily")
     if data is None:
-        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": jerr}
+        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "market_applied": False, "error": jerr}
     raw_items = data.get("results", []) or []
     cap = _snippet_cap(detail)
     items = [
@@ -229,7 +210,7 @@ def search_tavily(
         for i, it in enumerate(raw_items[:limit])
         if it.get("url")
     ]
-    return {"ok": bool(items), "status": 200, "items": items, "credits": 1.0 if items else 0.0, "rmb": 0.0, "error": "" if items else "empty results"}
+    return {"ok": bool(items), "status": 200, "items": items, "credits": 1.0 if items else 0.0, "rmb": 0.0, "market_applied": False, "error": "" if items else "empty results"}
 
 
 def search_firecrawl_v2(
@@ -238,18 +219,25 @@ def search_firecrawl_v2(
     limit: int,
     recency: str,
     detail: str,
+    market: str = "",
     creds: dict[str, str],
     config: dict[str, Any],
     http_call: Callable[..., dict[str, Any]],
+    timeout_override: float | None = None,
 ) -> dict[str, Any]:
     key = creds.get("FIRECRAWL_API_KEY", "").strip()
     if not key:
-        return {"ok": False, "skipped": "missing_key", "status": 0, "items": [], "error": "FIRECRAWL_API_KEY missing"}
-    timeout = float((config.get("network") or {}).get("default_timeout_seconds", 15.0))
+        return {"ok": False, "skipped": "missing_key", "status": 0, "items": [], "market_applied": False, "error": "FIRECRAWL_API_KEY missing"}
+    timeout = float(timeout_override or (config.get("network") or {}).get("default_timeout_seconds", 15.0))
     cost_credits = float((config.get("budgets") or {}).get("firecrawl_search_cost_credits", 2.0))
     payload: dict[str, Any] = {"query": query, "limit": max(1, min(limit, 10))}
     if recency in _FIRECRAWL_TBS:
         payload["tbs"] = _FIRECRAWL_TBS[recency]
+    market_applied = False
+    if market and len(market.strip()) == 2:
+        cc = "GB" if market.strip().upper() == "UK" else market.strip().upper()
+        payload["country"] = cc
+        market_applied = True
     res = http_call(
         "https://api.firecrawl.dev/v2/search",
         method="POST",
@@ -259,10 +247,10 @@ def search_firecrawl_v2(
         follow_redirects=False,
     )
     if not res.get("ok"):
-        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": res.get("error", "firecrawl v2 search error")}
+        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "market_applied": False, "error": res.get("error", "firecrawl v2 search error")}
     data, jerr = safe_json_loads(res.get("body", ""), "firecrawl_search")
     if data is None:
-        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": jerr}
+        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "market_applied": False, "error": jerr}
 
     raw_data = data.get("data")
     if isinstance(raw_data, dict):
@@ -291,6 +279,7 @@ def search_firecrawl_v2(
         "items": items,
         "credits": cost_credits if items else 0.0,
         "rmb": 0.0,
+        "market_applied": market_applied,
         "error": "" if items else "empty results",
     }
 
@@ -306,11 +295,12 @@ def search_exa(
     creds: dict[str, str],
     config: dict[str, Any],
     http_call: Callable[..., dict[str, Any]],
+    timeout_override: float | None = None,
 ) -> dict[str, Any]:
     key = creds.get("EXA_API_KEY", "").strip()
     if not key:
-        return {"ok": False, "skipped": "missing_key", "status": 0, "items": [], "error": "EXA_API_KEY missing"}
-    timeout = float((config.get("network") or {}).get("default_timeout_seconds", 15.0))
+        return {"ok": False, "skipped": "missing_key", "status": 0, "items": [], "market_applied": False, "error": "EXA_API_KEY missing"}
+    timeout = float(timeout_override or (config.get("network") or {}).get("default_timeout_seconds", 15.0))
     cutoff = _recency_cutoff_date(recency, now_dt)
     if similar_url:
         endpoint = "https://api.exa.ai/findSimilar"
@@ -322,10 +312,10 @@ def search_exa(
         payload["startPublishedDate"] = f"{cutoff}T00:00:00.000Z"
     res = http_call(endpoint, method="POST", headers={"x-api-key": key}, json_body=payload, timeout=timeout, follow_redirects=False)
     if not res.get("ok"):
-        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": res.get("error", "exa error")}
+        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "market_applied": False, "error": res.get("error", "exa error")}
     data, jerr = safe_json_loads(res.get("body", ""), "exa")
     if data is None:
-        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": jerr}
+        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "market_applied": False, "error": jerr}
     raw_items = data.get("results", []) or []
     cap = _snippet_cap(detail)
     items = [
@@ -340,7 +330,7 @@ def search_exa(
         for i, it in enumerate(raw_items[:limit])
         if it.get("url")
     ]
-    return {"ok": bool(items), "status": 200, "items": items, "credits": 1.0 if items else 0.0, "rmb": 0.0, "error": "" if items else "empty results"}
+    return {"ok": bool(items), "status": 200, "items": items, "credits": 1.0 if items else 0.0, "rmb": 0.0, "market_applied": False, "error": "" if items else "empty results"}
 
 
 def search_deepseek(
@@ -355,13 +345,14 @@ def search_deepseek(
     creds: dict[str, str],
     config: dict[str, Any],
     http_call: Callable[..., dict[str, Any]],
+    timeout_override: float | None = None,
 ) -> dict[str, Any]:
     key = creds.get("DEEPSEEK_API_KEY", "").strip()
     if not key:
-        return {"ok": False, "skipped": "missing_key", "status": 0, "items": [], "error": "DEEPSEEK_API_KEY missing"}
+        return {"ok": False, "skipped": "missing_key", "status": 0, "items": [], "market_applied": False, "error": "DEEPSEEK_API_KEY missing"}
     budgets = config.get("budgets") or {}
     cost = float(budgets.get("deepseek_search_cost_rmb", 0.005))
-    timeout = float((config.get("network") or {}).get("default_timeout_seconds", 15.0))
+    timeout = float(timeout_override or (config.get("network") or {}).get("default_timeout_seconds", 15.0))
 
     q_effective = query.strip()
     cutoff = _recency_cutoff_date(recency, now_dt)
@@ -379,8 +370,7 @@ def search_deepseek(
 
     qps = int((config.get("network") or {}).get("deepseek_search_qps", 5))
     if qps > 0:
-        _DEEPSEEK_SEARCH_LIMITER.max_per_second = qps
-        _DEEPSEEK_SEARCH_LIMITER.acquire()
+        acquire_channel_qps("deepseek", qps)
 
     res = http_call(
         "https://api.deepseek.com/v1/tools/search",
@@ -391,10 +381,10 @@ def search_deepseek(
         follow_redirects=False,
     )
     if not res.get("ok"):
-        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": res.get("error", "deepseek search error")}
+        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "market_applied": False, "error": res.get("error", "deepseek search error")}
     data, jerr = safe_json_loads(res.get("body", ""), "deepseek")
     if data is None:
-        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "error": jerr}
+        return {"ok": False, "status": int(res.get("status") or 0), "items": [], "market_applied": False, "error": jerr}
     raw_items = data.get("results", []) or []
     is_research = detail == "research"
     cap = 4000 if is_research else 500
@@ -420,4 +410,4 @@ def search_deepseek(
         items.append(entry)
 
     billed = cost if items else 0.0
-    return {"ok": bool(items), "status": 200, "items": items, "credits": 0.0, "rmb": billed, "error": "" if items else "empty results"}
+    return {"ok": bool(items), "status": 200, "items": items, "credits": 0.0, "rmb": billed, "market_applied": False, "error": "" if items else "empty results"}

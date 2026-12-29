@@ -1,13 +1,14 @@
-"""Configuration, time helpers, state directory resolution, and masked credential loading."""
+"""Configuration, version introspection, time helpers, state directory resolution, and dynamic credential loading."""
 from __future__ import annotations
 
 import datetime as dt
+from importlib.metadata import PackageNotFoundError, version as pkg_version
 import json
 import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 import yaml
 
@@ -15,15 +16,30 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_DIR.parent.parent
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
-GATEWAY_CRED_KEYS = (
+DEFAULT_VERSION = "1.0.0"
+
+# Default known credential keys (always augmented dynamically from ChannelRegistry auth_env fields)
+GATEWAY_CRED_KEYS: tuple[str, ...] = (
     "KEENABLE_API_KEY",
-    "EXA_API_KEY",
+    "LANGSEARCH_API_KEY",
+    "SERPER_API_KEY",
+    "JINA_API_KEY",
+    "BOCHA_API_KEY",
     "TAVILY_API_KEY",
     "BRIGHTDATA_API_TOKEN",
     "FIRECRAWL_API_KEY",
+    "EXA_API_KEY",
     "DEEPSEEK_API_KEY",
     "FIRECRAWL_CREDITS_REMAINING",
 )
+
+
+def get_package_version() -> str:
+    """Return installed package version dynamically, falling back to DEFAULT_VERSION."""
+    try:
+        return pkg_version("agent-web-gateway")
+    except PackageNotFoundError:
+        return DEFAULT_VERSION
 
 
 def configure_utf8_stdio() -> None:
@@ -65,6 +81,10 @@ def month_key_utc(ts: dt.datetime | None = None) -> str:
     return (ts or utc_now()).astimezone(dt.timezone.utc).strftime("%Y-%m")
 
 
+def day_key_utc(ts: dt.datetime | None = None) -> str:
+    return (ts or utc_now()).astimezone(dt.timezone.utc).strftime("%Y-%m-%d")
+
+
 def next_month_start_utc(ts: dt.datetime | None = None) -> dt.datetime:
     now = (ts or utc_now()).astimezone(dt.timezone.utc)
     if now.month == 12:
@@ -72,13 +92,19 @@ def next_month_start_utc(ts: dt.datetime | None = None) -> dt.datetime:
     return dt.datetime(now.year, now.month + 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc)
 
 
+def next_day_start_utc(ts: dt.datetime | None = None) -> dt.datetime:
+    now = (ts or utc_now()).astimezone(dt.timezone.utc)
+    nxt = now.date() + dt.timedelta(days=1)
+    return dt.datetime(nxt.year, nxt.month, nxt.day, 0, 0, 0, tzinfo=dt.timezone.utc)
+
+
 def get_state_dir(override: str | Path | None = None, *, home_dir: Path | None = None) -> Path:
+    """Resolve machine-global ~/.web-gateway state dir (decoupled from repo-local SOHO_STATE_DIR)."""
     if override:
         return Path(override)
-    for var in ("WEB_GATEWAY_HOME", "SOHO_STATE_DIR"):
-        env_dir = os.environ.get(var, "").strip()
-        if env_dir:
-            return Path(env_dir)
+    env_dir = os.environ.get("WEB_GATEWAY_HOME", "").strip()
+    if env_dir:
+        return Path(env_dir)
     return (home_dir or Path.home()) / ".web-gateway"
 
 
@@ -91,7 +117,7 @@ def detect_caller_host(env: Mapping[str, str] | None = None) -> str:
 
 
 def find_template(filename: str, *, state_dir: Path | None = None) -> Path:
-    if filename == "search-routing.json":
+    if filename in ("routing.defaults.yaml", "search-routing.json", "config.yaml"):
         env_rt = os.environ.get("WEB_GATEWAY_ROUTING", "").strip()
         if env_rt and Path(env_rt).is_file():
             return Path(env_rt)
@@ -121,16 +147,49 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
+def _load_structured_file(path: Path) -> dict[str, Any]:
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    if path.suffix.lower() in (".yaml", ".yml"):
+        parsed = yaml.safe_load(raw)
+    else:
+        parsed = json.loads(raw)
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def load_routing_config(path: Path | None = None, *, state_dir: Path | None = None) -> dict[str, Any]:
-    default_tpl = find_template("search-routing.json", state_dir=None)
-    defaults = json.loads(default_tpl.read_text(encoding="utf-8"))
-    target = Path(path) if path else find_template("search-routing.json", state_dir=state_dir)
-    if target.resolve() == default_tpl.resolve():
+    """Load default routing.defaults.yaml merged with ~/.web-gateway/config.yaml (and legacy search-routing.json)."""
+    default_tpl = find_template("routing.defaults.yaml", state_dir=None)
+    defaults = _load_structured_file(default_tpl)
+
+    if path is not None:
+        p = Path(path)
+        if p.is_file():
+            return _deep_merge(defaults, _load_structured_file(p))
         return defaults
-    loaded = json.loads(target.read_text(encoding="utf-8"))
-    if not isinstance(loaded, dict):
+
+    env_rt = os.environ.get("WEB_GATEWAY_ROUTING", "").strip()
+    if env_rt and Path(env_rt).is_file():
+        return _deep_merge(defaults, _load_structured_file(Path(env_rt)))
+
+    if state_dir is None:
         return defaults
-    return _deep_merge(defaults, loaded)
+
+    sdir = Path(state_dir)
+    merged = defaults
+    # Backward compatibility: read legacy search-routing.json budgets/network overrides without resurrecting retired searxng defaults
+    legacy_json = sdir / "search-routing.json"
+    user_yaml = sdir / "config.yaml"
+    if user_yaml.is_file():
+        merged = _deep_merge(merged, _load_structured_file(user_yaml))
+    elif legacy_json.is_file():
+        legacy = _load_structured_file(legacy_json)
+        # Preserve user budget/network/ttl overrides; upgrade old v2.1 routes cleanly unless user customized non-default routes
+        safe_legacy: dict[str, Any] = {}
+        for sec in ("budgets", "cache_ttl_days", "circuit_breaker", "network"):
+            if isinstance(legacy.get(sec), dict):
+                safe_legacy[sec] = legacy[sec]
+        merged = _deep_merge(merged, safe_legacy)
+    return merged
 
 
 def load_host_policy(state_dir: str | Path | None = None, *, home_dir: Path | None = None) -> dict[str, Any]:
@@ -153,7 +212,7 @@ def mask_secret(val: str) -> str:
 
 
 def scrub_text(text: str, secrets_list: list[str] | None = None) -> str:
-    cleaned = re.sub(r"token=[^\s&\"']+", "token=****", text)
+    cleaned = re.sub(r"token=[^\s&\"']+", "token=****", str(text or ""))
     for sec in secrets_list or []:
         if sec and len(sec) >= 8:
             cleaned = cleaned.replace(sec, "****")
@@ -182,8 +241,12 @@ def load_credentials(
     state_dir: str | Path | None = None,
     home_dir: Path | None = None,
     include_home: bool = True,
+    extra_keys: Iterable[str] = (),
 ) -> dict[str, str]:
-    """Load credentials read-only from .env layers, env, and optional ~/.dsh/.credentials.yaml."""
+    """Load credentials dynamically from ~/.web-gateway/.env, env, and optional ~/.dsh/.credentials.yaml.
+
+    Supports arbitrary auth_env keys declared in channels.yaml without editing Python allowlists.
+    """
     env_map = env if env is not None else os.environ
     dotenv: dict[str, str] = {}
     if env_path is not None:
@@ -208,8 +271,18 @@ def load_credentials(
             seen_paths.add(key)
             dotenv.update(load_dotenv_map(cand))
 
+    key_set: list[str] = list(GATEWAY_CRED_KEYS)
+    for k in extra_keys:
+        ks = str(k or "").strip()
+        if ks and ks not in key_set:
+            key_set.append(ks)
+    # Also include any key explicitly placed inside ~/.web-gateway/.env (gateway-scoped file)
+    for k in dotenv:
+        if k not in key_set:
+            key_set.append(k)
+
     creds: dict[str, str] = {}
-    for k in GATEWAY_CRED_KEYS:
+    for k in key_set:
         val = str(env_map.get(k) or dotenv.get(k) or "").strip()
         if val:
             creds[k] = val

@@ -1,4 +1,4 @@
-"""Machine bootstrap (init), 4-host MCP installation with WEB_GATEWAY_HOST injection, and doctor diagnostics."""
+"""Machine bootstrap (init), 4-host MCP installation with WEB_GATEWAY_HOST injection, and live doctor diagnostics."""
 from __future__ import annotations
 
 import json
@@ -14,6 +14,7 @@ import yaml
 from .config import (
     GATEWAY_CRED_KEYS,
     find_template,
+    get_package_version,
     get_state_dir,
     load_credentials,
     load_dotenv_map,
@@ -21,7 +22,8 @@ from .config import (
     mask_secret,
     utc_now,
 )
-from .gateway import summarize_gateway_health
+from .gateway import WebGateway, summarize_gateway_health
+from .registry import ChannelRegistry
 from .searxng_ops import query_wsl_keepalive_status, sync_searxng_config
 from .transport import resolve_transport, tcp_probe
 
@@ -50,7 +52,7 @@ def init_gateway_home(
     with_searxng: bool = False,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Initialize machine-wide ~/.web-gateway home, optionally importing ONLY gateway keys & SQLite DB."""
+    """Initialize machine-wide ~/.web-gateway home, templates, and optional key/DB migration."""
     target_dir = get_state_dir(state_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     created: list[str] = []
@@ -58,15 +60,20 @@ def init_gateway_home(
 
     example_path = target_dir / ".env.example"
     example_body = (
-        "# Agent Web Gateway credentials (never commit to Git)\n"
-        "# Recurring free pools ($0, no credit card):\n"
+        "# Agent Web Gateway v1.0 credentials (never commit to Git)\n"
+        "# Pool B — Recurring free pools ($0, no credit card):\n"
         "KEENABLE_API_KEY=\n"
+        "LANGSEARCH_API_KEY=\n"
         "TAVILY_API_KEY=\n"
         "FIRECRAWL_API_KEY=\n"
         "FIRECRAWL_CREDITS_REMAINING=1000\n"
         "BRIGHTDATA_API_TOKEN=\n"
+        "# Pool B — High-value starter grants (no card; auto-drained on exhaustion):\n"
+        "JINA_API_KEY=\n"
+        "SERPER_API_KEY=\n"
+        "BOCHA_API_KEY=\n"
         "EXA_API_KEY=\n"
-        "# Metered RMB floor fallback (¥0.005/call, auto-reads ~/.dsh/.credentials.yaml if unset):\n"
+        "# Pool C — Metered RMB floor fallback (¥0.005/call, auto-reads ~/.dsh/.credentials.yaml if unset):\n"
         "DEEPSEEK_API_KEY=\n"
     )
     if force or not example_path.exists():
@@ -102,13 +109,25 @@ def init_gateway_home(
         env_target.write_text("# Add your web-gateway API keys here (see .env.example)\n", encoding="utf-8")
         created.append(str(env_target))
 
-    routing_target = target_dir / "search-routing.json"
-    if force or not routing_target.exists():
-        src_routing = find_template("search-routing.json", state_dir=None)
-        routing_target.write_text(src_routing.read_text(encoding="utf-8"), encoding="utf-8")
-        created.append(str(routing_target))
+    config_target = target_dir / "config.yaml"
+    if force or not config_target.exists():
+        src_routing = find_template("routing.defaults.yaml", state_dir=None)
+        config_target.write_text(src_routing.read_text(encoding="utf-8"), encoding="utf-8")
+        created.append(str(config_target))
     else:
-        skipped.append(str(routing_target))
+        skipped.append(str(config_target))
+
+    channels_target = target_dir / "channels.yaml"
+    if not channels_target.exists():
+        channels_target.write_text(
+            "# Optional per-machine channel overrides & custom zero-code REST channels.\n"
+            "# Built-in defaults are loaded automatically from the installed agent-web-gateway package.\n"
+            "channels: {}\n",
+            encoding="utf-8",
+        )
+        created.append(str(channels_target))
+    else:
+        skipped.append(str(channels_target))
 
     db_copied = False
     db_target = target_dir / "web_gateway.db"
@@ -131,6 +150,7 @@ def init_gateway_home(
     loaded_creds = load_credentials(state_dir=target_dir, include_home=False)
     return {
         "ok": True,
+        "version": get_package_version(),
         "state_dir": str(target_dir),
         "created": created,
         "skipped": skipped,
@@ -301,7 +321,7 @@ def install_mcp_configs(
     dsh_profiles: list[str] | tuple[str, ...] = ("desktop", "web", "headless"),
     home_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Install or update web-gateway stdio MCP entry across Antigravity, Claude Code, Codex, and DeepSeek Harness with backups."""
+    """Install or update web-gateway stdio MCP entry across Antigravity, Claude Code, Codex, and DeepSeek Harness."""
     home = home_dir or Path.home()
     sdir = get_state_dir(state_dir, home_dir=home)
     cmd, base_args = _resolve_gateway_command(command=command, command_args=command_args)
@@ -324,13 +344,7 @@ def install_mcp_configs(
         if tgt == "dsh":
             profiles_root = dsh_root / "profiles"
             if not profiles_root.is_dir():
-                results["dsh"] = {
-                    "ok": True,
-                    "skipped": True,
-                    "reason": "dsh profiles directory not found",
-                    "path": str(profiles_root),
-                    "profiles": {},
-                }
+                results["dsh"] = {"ok": True, "skipped": True, "reason": "dsh profiles directory not found", "path": str(profiles_root), "profiles": {}}
                 continue
             prof_results: dict[str, Any] = {}
             for prof in dsh_profiles:
@@ -359,11 +373,7 @@ def install_mcp_configs(
                     "dry_run": dry_run,
                     "entry": {"command": cmd.replace("\\", "/"), "args": mcp_args, "env": {"WEB_GATEWAY_HOST": f"dsh-{prof}"}},
                 }
-            results["dsh"] = {
-                "ok": all(v.get("ok") for v in prof_results.values()),
-                "dry_run": dry_run,
-                "profiles": prof_results,
-            }
+            results["dsh"] = {"ok": all(v.get("ok") for v in prof_results.values()), "dry_run": dry_run, "profiles": prof_results}
             continue
 
         if tgt not in target_paths:
@@ -406,18 +416,12 @@ def install_mcp_configs(
             "entry": {"command": cmd, "args": mcp_args, "env": {"WEB_GATEWAY_HOST": tgt}},
         }
 
-    return {
-        "ok": all(v.get("ok") for v in results.values()),
-        "dry_run": dry_run,
-        "command": cmd,
-        "args": mcp_args,
-        "targets": results,
-    }
+    return {"ok": all(v.get("ok") for v in results.values()), "dry_run": dry_run, "command": cmd, "args": mcp_args, "targets": results}
 
 
 def _detect_redundant_mcps(home: Path) -> list[dict[str, str]]:
     redundant: list[dict[str, str]] = []
-    redundant_names = {"firecrawl-mcp", "firecrawl", "exa", "tavily", "brightdata"}
+    redundant_names = {"firecrawl-mcp", "firecrawl", "exa", "tavily", "brightdata", "serper"}
     for cfg_path in (
         home / ".gemini" / "settings.json",
         home / ".gemini" / "config" / "mcp_config.json",
@@ -438,7 +442,6 @@ def _detect_redundant_mcps(home: Path) -> list[dict[str, str]]:
 
 
 def _dsh_web_entry_configured(raw: str) -> bool:
-    """Return True only when the DSH web-gateway item has the fields DSH requires to load it."""
     lines = raw.splitlines()
     for i, line in enumerate(lines):
         m = re.match(r"^([ \t]*)-\s+id:\s*['\"]?mcp-web-gateway['\"]?\s*(?:#.*)?$", line)
@@ -446,7 +449,7 @@ def _dsh_web_entry_configured(raw: str) -> bool:
             continue
         indent_len = len(m.group(1))
         block = [line]
-        for ln in lines[i + 1:]:
+        for ln in lines[i + 1 :]:
             if not ln.strip():
                 continue
             stripped = ln.lstrip(" \t")
@@ -530,24 +533,31 @@ def run_doctor(
     tcp_probe_fn: Callable[[str, int, float], tuple[bool, float, str]] | None = None,
     home_dir: Path | None = None,
     include_home: bool = True,
+    live: bool = False,
 ) -> dict[str, Any]:
-    """Non-destructive diagnostic check for state home, routing, transport, credentials, SearXNG, and MCP mounts."""
+    """Diagnostic check for state home, channel registry, routing, transport, credentials, DB quota, and MCP mounts."""
     home = home_dir or Path.home()
     target_dir = get_state_dir(state_dir, home_dir=home)
-    routing_file = find_template("search-routing.json", state_dir=target_dir)
-    config = load_routing_config(routing_file)
-    creds = load_credentials(state_dir=target_dir, home_dir=home, include_home=include_home)
+    registry = ChannelRegistry.load(state_dir=target_dir)
+    config = load_routing_config(state_dir=target_dir)
+    creds = load_credentials(state_dir=target_dir, home_dir=home, include_home=include_home, extra_keys=registry.auth_env_keys())
     _, transport_mode = resolve_transport("https://example.com")
 
-    sx_url = str((config.get("network") or {}).get("searxng_url") or "http://127.0.0.1:8888")
-    import urllib.parse
+    sx_spec = registry.get("searxng")
+    sx_status = sx_spec.status if sx_spec else "retired"
+    sx_info: dict[str, Any] = {"status": sx_status, "retired": sx_status == "retired"}
+    if sx_status != "retired":
+        sx_url = str((config.get("network") or {}).get("searxng_url") or "http://127.0.0.1:8888")
+        import urllib.parse
 
-    sx_parsed = urllib.parse.urlparse(sx_url)
-    sx_host = sx_parsed.hostname or "127.0.0.1"
-    sx_port = sx_parsed.port or 8888
-    probe_ms = float((config.get("network") or {}).get("searxng_probe_timeout_ms", 300)) / 1000.0
-    probe_fn = tcp_probe_fn or tcp_probe
-    sx_ok, sx_lat, sx_err = probe_fn(sx_host, sx_port, probe_ms)
+        sx_parsed = urllib.parse.urlparse(sx_url)
+        sx_host = sx_parsed.hostname or "127.0.0.1"
+        sx_port = sx_parsed.port or 8888
+        probe_ms = float((config.get("network") or {}).get("searxng_probe_timeout_ms", 300)) / 1000.0
+        probe_fn = tcp_probe_fn or tcp_probe
+        sx_ok, sx_lat, sx_err = probe_fn(sx_host, sx_port, probe_ms)
+        sx_info.update({"url": sx_url, "reachable": sx_ok, "latency_ms": sx_lat, "error": sx_err})
+    sx_info["keepalive"] = query_wsl_keepalive_status() if include_home else {"supported": False, "installed": False}
 
     health = summarize_gateway_health(target_dir, config=config)
     mcp = _inspect_mcp_targets(
@@ -558,19 +568,46 @@ def run_doctor(
         home_dir=home,
     )
     redundant = _detect_redundant_mcps(home) if include_home else []
-    keepalive = query_wsl_keepalive_status() if include_home else {"supported": False, "installed": False}
-    return {
+
+    active_channels = [
+        c.to_summary(has_key=bool(c.auth_env and creds.get(c.auth_env)))
+        for c in registry.all_channels(include_retired=False)
+    ]
+
+    live_probes: list[dict[str, Any]] = []
+    if live:
+        gw = WebGateway(state_dir=target_dir, config=config, registry=registry, creds=creds)
+        for ch in registry.all_channels(kind="search", include_retired=False):
+            if ch.auth_env and not creds.get(ch.auth_env):
+                continue
+            blk, _ = gw.storage.get_health_block(ch.id)
+            if blk:
+                live_probes.append({"channel": ch.id, "skipped": blk})
+                continue
+            live_probes.append(gw.probe_channel(ch.id))
+
+    config_file = target_dir / "config.yaml"
+    legacy_file = target_dir / "search-routing.json"
+    routing_source = str(config_file if config_file.is_file() else (legacy_file if legacy_file.is_file() else find_template("routing.defaults.yaml")))
+
+    out: dict[str, Any] = {
         "ok": True,
-        "version": "0.4.1",
+        "version": get_package_version(),
         "python": sys.version.split()[0],
         "executable": sys.executable,
+        "global_cli": shutil.which("web-gateway") or "",
         "state_dir": str(target_dir),
-        "routing_file": str(routing_file),
+        "routing_file": routing_source,
         "transport_probe_mode": transport_mode,
-        "searxng": {"url": sx_url, "reachable": sx_ok, "latency_ms": sx_lat, "error": sx_err, "keepalive": keepalive},
+        "searxng": sx_info,
         "credentials_masked": {k: mask_secret(v) for k, v in creds.items() if k != "FIRECRAWL_CREDITS_REMAINING"},
+        "channels_configured": [c["id"] for c in active_channels if c["configured"]],
+        "channels_unconfigured_ready": [f"{c['id']} ({c['auth_env']})" for c in active_channels if not c["configured"]],
         "db_exists": (target_dir / "web_gateway.db").is_file(),
         "quota_summary": health,
         "mcp_targets": mcp,
         "redundant_standalone_mcps": redundant,
     }
+    if live:
+        out["live_probes"] = live_probes
+    return out

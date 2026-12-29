@@ -1,0 +1,542 @@
+# Agent Web Gateway v1.0 — Declarative Channel Registry Defaults
+# Override or add custom channels in ~/.web-gateway/channels.yaml without touching Python code.
+version: "1.0"
+
+channels:
+  # ---- Pool A: Zero Marginal Cost Local & Keyless ----
+  python_l1:
+    family: python_l1
+    kind: fetch
+    adapter: python_l1
+    status: active
+    cost_pool: pool_a_free
+    timeout_seconds: 12.0
+    quota:
+      reset_policy: unlimited
+      unit: calls
+      cost_per_call: 0.0
+    capabilities:
+      anti_bot_level: 0
+      supports_pdf: true
+      supports_js_render: false
+    priority_weight: 100
+
+  python_map_l1:
+    family: python_map_l1
+    kind: map
+    adapter: python_map_l1
+    status: active
+    cost_pool: pool_a_free
+    timeout_seconds: 10.0
+    quota:
+      reset_policy: unlimited
+      unit: calls
+      cost_per_call: 0.0
+    priority_weight: 100
+
+  jina_l2:
+    family: jina
+    kind: fetch
+    adapter: jina_l2
+    status: active
+    cost_pool: pool_a_free
+    auth_env: JINA_API_KEY
+    auth_optional: true
+    timeout_seconds: 15.0
+    quota:
+      reset_policy: unlimited
+      unit: calls
+      cost_per_call: 0.0
+    capabilities:
+      anti_bot_level: 1
+      supports_js_render: true
+    priority_weight: 90
+
+  # ---- Pool B: Recurring Free Pools (No Credit Card, Hard-Capped) ----
+  keenable:
+    family: keenable
+    kind: search
+    adapter: keenable_search
+    status: active
+    cost_pool: pool_b_recurring_free
+    auth_env: KEENABLE_API_KEY
+    timeout_seconds: 15.0
+    rate_limit:
+      qps: 10
+    quota:
+      reset_policy: monthly_utc
+      unit: credits
+      allowance: 100000
+      cost_per_call: 1.0
+      reserve_floor: 0
+      allow_paid_overage: false
+    capabilities:
+      supports_dork: true
+      supports_recency: true
+      supports_market: false
+      supports_zh: true
+      supports_en_global: true
+      supports_semantic: false
+      supports_full_content: false
+      categories: [general, google_serp, company_verify, it_docs, science, news, zh_supply]
+    priority_weight: 95
+
+  keenable_fetch:
+    family: keenable
+    kind: fetch
+    adapter: keenable_fetch
+    status: active
+    cost_pool: pool_b_recurring_free
+    auth_env: KEENABLE_API_KEY
+    timeout_seconds: 20.0
+    rate_limit:
+      qps: 10
+    quota:
+      reset_policy: monthly_utc
+      unit: credits
+      allowance: 100000
+      cost_per_call: 1.0
+      reserve_floor: 0
+      allow_paid_overage: false
+    capabilities:
+      anti_bot_level: 2
+      supports_js_render: true
+    priority_weight: 85
+
+  langsearch:
+    family: langsearch
+    kind: search
+    adapter: generic_http_search
+    status: active
+    cost_pool: pool_b_recurring_free
+    auth_env: LANGSEARCH_API_KEY
+    timeout_seconds: 15.0
+    rate_limit:
+      qps: 5
+    quota:
+      reset_policy: daily_utc
+      unit: credits
+      allowance: 1000
+      cost_per_call: 1.0
+      reserve_floor: 0
+      allow_paid_overage: false
+    capabilities:
+      supports_dork: true
+      supports_recency: true
+      supports_market: false
+      supports_zh: true
+      supports_en_global: true
+      supports_semantic: false
+      supports_full_content: true
+      categories: [general, google_serp, company_verify, it_docs, science, news, zh_supply]
+    http:
+      method: POST
+      url: "https://api.langsearch.com/v1/web-search"
+      auth:
+        type: header_bearer
+      body:
+        query: "{{query}}"
+        count: "{{limit}}"
+        freshness: "{{recency_mapped}}"
+        summary: true
+      recency_map:
+        "": "noLimit"
+        day: "oneDay"
+        week: "oneWeek"
+        month: "oneMonth"
+        year: "oneYear"
+      response:
+        items_path: "data.webPages.value"
+        title: "name"
+        url: "url"
+        snippet: ["summary", "snippet", "text"]
+        date: "datePublished"
+    priority_weight: 82
+
+  tavily:
+    family: tavily
+    kind: search
+    adapter: tavily_search
+    status: active
+    cost_pool: pool_b_recurring_free
+    auth_env: TAVILY_API_KEY
+    timeout_seconds: 15.0
+    quota:
+      reset_policy: monthly_utc
+      unit: credits
+      allowance: 1000
+      cost_per_call: 1.0
+      reserve_floor: 0
+      allow_paid_overage: false
+    capabilities:
+      supports_dork: true
+      supports_recency: true
+      supports_market: false
+      supports_zh: true
+      supports_en_global: true
+      supports_semantic: false
+      supports_full_content: false
+      categories: [general, google_serp, company_verify, it_docs, science, news, zh_supply]
+    priority_weight: 78
+
+  brightdata_fetch:
+    family: brightdata
+    kind: fetch
+    adapter: brightdata_fetch
+    status: active
+    cost_pool: pool_b_recurring_free
+    auth_env: BRIGHTDATA_API_TOKEN
+    timeout_seconds: 30.0
+    quota:
+      reset_policy: monthly_utc
+      unit: credits
+      allowance: 5000
+      cost_per_call: 1.0
+      reserve_floor: 0
+      allow_paid_overage: false
+    capabilities:
+      anti_bot_level: 3
+      supports_js_render: true
+    priority_weight: 75
+
+  firecrawl_search:
+    family: firecrawl
+    kind: search
+    adapter: firecrawl_search
+    status: active
+    cost_pool: pool_b_recurring_free
+    auth_env: FIRECRAWL_API_KEY
+    timeout_seconds: 20.0
+    quota:
+      reset_policy: monthly_utc
+      unit: credits
+      allowance: 1000
+      cost_per_call: 2.0
+      reserve_floor: 200
+      allow_paid_overage: false
+    capabilities:
+      supports_dork: true
+      supports_recency: true
+      supports_market: true
+      supports_zh: true
+      supports_en_global: true
+      supports_semantic: false
+      supports_full_content: false
+      categories: [general, google_serp, news]
+    priority_weight: 60
+
+  firecrawl_scrape:
+    family: firecrawl
+    kind: fetch
+    adapter: firecrawl_scrape
+    status: active
+    cost_pool: pool_b_recurring_free
+    auth_env: FIRECRAWL_API_KEY
+    timeout_seconds: 30.0
+    quota:
+      reset_policy: monthly_utc
+      unit: credits
+      allowance: 1000
+      cost_per_call: 1.0
+      reserve_floor: 200
+      allow_paid_overage: false
+    capabilities:
+      anti_bot_level: 3
+      supports_js_render: true
+    priority_weight: 60
+
+  firecrawl_map:
+    family: firecrawl
+    kind: map
+    adapter: firecrawl_map
+    status: active
+    cost_pool: pool_b_recurring_free
+    auth_env: FIRECRAWL_API_KEY
+    timeout_seconds: 30.0
+    quota:
+      reset_policy: monthly_utc
+      unit: credits
+      allowance: 1000
+      cost_per_call: 1.0
+      reserve_floor: 200
+      allow_paid_overage: false
+    priority_weight: 60
+
+  firecrawl_branding:
+    family: firecrawl
+    kind: branding
+    adapter: firecrawl_branding
+    status: active
+    cost_pool: pool_b_recurring_free
+    auth_env: FIRECRAWL_API_KEY
+    timeout_seconds: 30.0
+    quota:
+      reset_policy: monthly_utc
+      unit: credits
+      allowance: 1000
+      cost_per_call: 1.0
+      reserve_floor: 200
+      allow_paid_overage: false
+    priority_weight: 100
+
+  # ---- Pool B (One-Time Starter Grants — Auto-Drained Permanently on Exhaustion) ----
+  serper:
+    family: serper
+    kind: search
+    adapter: generic_http_search
+    status: active
+    cost_pool: pool_b_onetime_grant
+    auth_env: SERPER_API_KEY
+    timeout_seconds: 15.0
+    quota:
+      reset_policy: one_time
+      unit: credits
+      allowance: 2500
+      cost_per_call: 1.0
+      reserve_floor: 0
+      allow_paid_overage: false
+    capabilities:
+      supports_dork: true
+      supports_recency: true
+      supports_market: true
+      supports_zh: true
+      supports_en_global: true
+      supports_semantic: false
+      supports_full_content: false
+      categories: [general, google_serp, company_verify, it_docs, news]
+    http:
+      method: POST
+      url: "https://google.serper.dev/search"
+      auth:
+        type: header
+        name: "X-API-KEY"
+      body:
+        q: "{{query}}"
+        num: "{{limit}}"
+        gl: "{{market_lower}}"
+        tbs: "{{recency_mapped}}"
+      recency_map:
+        "": ""
+        day: "qdr:d"
+        week: "qdr:w"
+        month: "qdr:m"
+        year: "qdr:y"
+      response:
+        items_path: "organic"
+        title: "title"
+        url: "link"
+        snippet: "snippet"
+        date: "date"
+    priority_weight: 84
+
+  jina_search:
+    family: jina_search
+    kind: search
+    adapter: generic_http_search
+    status: active
+    cost_pool: pool_b_onetime_grant
+    auth_env: JINA_API_KEY
+    timeout_seconds: 20.0
+    quota:
+      reset_policy: one_time
+      unit: credits
+      allowance: 1000
+      cost_per_call: 1.0
+      reserve_floor: 0
+      allow_paid_overage: false
+    capabilities:
+      supports_dork: false
+      supports_recency: false
+      supports_market: false
+      supports_zh: true
+      supports_en_global: true
+      supports_semantic: false
+      supports_full_content: true
+      categories: [general, it_docs]
+    http:
+      method: POST
+      url: "https://s.jina.ai/"
+      auth:
+        type: header_bearer
+      headers:
+        Accept: "application/json"
+      body:
+        q: "{{query}}"
+      response:
+        items_path: "data"
+        title: "title"
+        url: "url"
+        snippet: ["description", "content"]
+        date: "publishedTime"
+    priority_weight: 70
+
+  bocha:
+    family: bocha
+    kind: search
+    adapter: generic_http_search
+    status: active
+    cost_pool: pool_b_onetime_grant
+    auth_env: BOCHA_API_KEY
+    timeout_seconds: 15.0
+    quota:
+      reset_policy: one_time
+      unit: credits
+      allowance: 1000
+      cost_per_call: 1.0
+      reserve_floor: 0
+      allow_paid_overage: false
+    capabilities:
+      supports_dork: true
+      supports_recency: true
+      supports_market: false
+      supports_zh: true
+      supports_en_global: false
+      supports_semantic: false
+      supports_full_content: false
+      categories: [zh_supply, general, news]
+    http:
+      method: POST
+      url: "https://api.bochaai.com/v1/web-search"
+      auth:
+        type: header_bearer
+      body:
+        query: "{{query}}"
+        count: "{{limit}}"
+        freshness: "{{recency_mapped}}"
+        summary: true
+      recency_map:
+        "": "noLimit"
+        day: "oneDay"
+        week: "oneWeek"
+        month: "oneMonth"
+        year: "oneYear"
+      response:
+        items_path: "data.webPages.value"
+        title: "name"
+        url: "url"
+        snippet: ["summary", "snippet"]
+        date: "datePublished"
+    priority_weight: 86
+
+  exa:
+    family: exa
+    kind: search
+    adapter: exa_search
+    status: active
+    cost_pool: pool_b_onetime_grant
+    auth_env: EXA_API_KEY
+    timeout_seconds: 15.0
+    quota:
+      reset_policy: one_time
+      unit: credits
+      allowance: 1000
+      cost_per_call: 1.0
+      reserve_floor: 0
+      allow_paid_overage: false
+    capabilities:
+      supports_dork: false
+      supports_recency: true
+      supports_market: false
+      supports_zh: false
+      supports_en_global: true
+      supports_semantic: true
+      categories: [lookalike]
+    priority_weight: 50
+
+  exa_similar:
+    family: exa
+    kind: search
+    adapter: exa_similar
+    status: active
+    cost_pool: pool_b_onetime_grant
+    auth_env: EXA_API_KEY
+    timeout_seconds: 15.0
+    quota:
+      reset_policy: one_time
+      unit: credits
+      allowance: 1000
+      cost_per_call: 1.0
+      reserve_floor: 0
+      allow_paid_overage: false
+    capabilities:
+      supports_dork: false
+      supports_recency: true
+      supports_market: false
+      supports_zh: false
+      supports_en_global: true
+      supports_semantic: true
+      categories: [lookalike]
+    priority_weight: 95
+
+  # ---- Pool C: Metered RMB Floor (Hard Monthly Cap) ----
+  deepseek:
+    family: deepseek
+    kind: search
+    adapter: deepseek_search
+    status: active
+    cost_pool: pool_c_metered
+    auth_env: DEEPSEEK_API_KEY
+    timeout_seconds: 15.0
+    rate_limit:
+      qps: 5
+    quota:
+      reset_policy: metered_monthly_cap
+      unit: rmb
+      allowance: 20.0
+      cost_per_call: 0.005
+      warn_ratio: 0.8
+      reserve_floor: 0.0
+      allow_paid_overage: false
+    capabilities:
+      supports_dork: true
+      supports_recency: true
+      supports_market: false
+      supports_zh: true
+      supports_en_global: true
+      supports_semantic: false
+      supports_full_content: true
+      categories: [general, google_serp, company_verify, zh_supply, it_docs, science, news]
+    priority_weight: 55
+
+  deepseek_fetch:
+    family: deepseek
+    kind: fetch
+    adapter: deepseek_fetch
+    status: active
+    cost_pool: pool_c_metered
+    auth_env: DEEPSEEK_API_KEY
+    timeout_seconds: 15.0
+    quota:
+      reset_policy: metered_monthly_cap
+      unit: rmb
+      allowance: 20.0
+      cost_per_call: 0.005
+      warn_ratio: 0.8
+      reserve_floor: 0.0
+      allow_paid_overage: false
+    capabilities:
+      anti_bot_level: 1
+      supports_js_render: false
+      supports_zh: true
+    priority_weight: 30
+
+  # ---- Retired Legacy Channels (Kept for Historical Ledger Compatibility Only) ----
+  searxng:
+    family: searxng
+    kind: search
+    adapter: searxng_search
+    status: retired
+    cost_pool: pool_a_free
+    timeout_seconds: 10.0
+    quota:
+      reset_policy: unlimited
+      unit: calls
+      cost_per_call: 0.0
+    capabilities:
+      supports_dork: false
+      supports_recency: true
+      supports_market: false
+      supports_zh: false
+      supports_en_global: false
+      categories: [it_docs, science]
+    priority_weight: 10

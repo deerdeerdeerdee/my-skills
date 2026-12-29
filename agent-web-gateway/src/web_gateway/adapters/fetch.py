@@ -1,4 +1,4 @@
-"""Fetch & site-map adapters: Python L1 (HTML + lightweight PDF), Jina L2, Keenable, BrightData (self-healing), DeepSeek, Firecrawl v2."""
+"""Fetch & site-map adapters: Python L1 (HTML + lightweight PDF), Jina L2 (optional key), Keenable, BrightData, DeepSeek, Firecrawl v2."""
 from __future__ import annotations
 
 import hashlib
@@ -26,9 +26,10 @@ def fetch_python_l1(
     http_call: Callable[..., dict[str, Any]],
     save_pdf: bool = False,
     pdf_dir: Path | None = None,
+    timeout_override: float | None = None,
 ) -> dict[str, Any]:
     net_cfg = config.get("network") or {}
-    timeout = float(net_cfg.get("default_timeout_seconds", 15.0))
+    timeout = float(timeout_override or net_cfg.get("default_timeout_seconds", 15.0))
     max_text = int(net_cfg.get("max_text_bytes", 4 * 1024 * 1024))
     max_pdf = int(net_cfg.get("max_pdf_bytes", 10 * 1024 * 1024))
     max_pages = int(net_cfg.get("max_pdf_pages", 40))
@@ -113,9 +114,20 @@ def fetch_python_l1(
     }
 
 
-def fetch_jina_l2(url: str, *, config: dict[str, Any], http_call: Callable[..., dict[str, Any]]) -> dict[str, Any]:
-    timeout = float((config.get("network") or {}).get("default_timeout_seconds", 15.0))
-    res = http_call(f"https://r.jina.ai/{url}", method="GET", timeout=timeout)
+def fetch_jina_l2(
+    url: str,
+    *,
+    config: dict[str, Any],
+    http_call: Callable[..., dict[str, Any]],
+    creds: dict[str, str] | None = None,
+    timeout_override: float | None = None,
+) -> dict[str, Any]:
+    timeout = float(timeout_override or (config.get("network") or {}).get("default_timeout_seconds", 15.0))
+    headers: dict[str, str] = {}
+    api_key = str((creds or {}).get("JINA_API_KEY") or "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    res = http_call(f"https://r.jina.ai/{url}", method="GET", headers=headers or None, timeout=timeout)
     if not res.get("ok"):
         return {
             "ok": False,
@@ -144,11 +156,12 @@ def fetch_keenable(
     config: dict[str, Any],
     http_call: Callable[..., dict[str, Any]],
     force_refresh: bool = False,
+    timeout_override: float | None = None,
 ) -> dict[str, Any]:
     key = creds.get("KEENABLE_API_KEY", "").strip()
     if not key:
         return {"ok": False, "skipped": "missing_key", "status": 0, "raw_html": "", "is_markdown": True, "error": "KEENABLE_API_KEY missing"}
-    timeout = float((config.get("network") or {}).get("fetch_l4_timeout_seconds", 30.0))
+    timeout = float(timeout_override or (config.get("network") or {}).get("fetch_l4_timeout_seconds", 20.0))
     payload: dict[str, Any] = {
         "urls": [url],
         "content": {"max_chars": 50000},
@@ -179,7 +192,7 @@ def fetch_keenable(
     results = data.get("results") or []
     page = results[0] if results and isinstance(results[0], dict) else {}
     if not page:
-        return {"ok": False, "status": 200, "raw_html": "", "is_markdown": True, "credits": 0.0, "rmb": 0.0, "error": "empty results"}
+        return {"ok": False, "status": 200, "raw_html": "", "is_markdown": True, "credits": 0.0, "rmb": 0.0, "error": "empty content"}
     err_obj = page.get("error")
     if page.get("status") != "ok" or isinstance(err_obj, dict):
         err_code = str((err_obj or {}).get("code") or page.get("status") or "fetch_failed") if isinstance(err_obj, dict) else str(err_obj or "fetch_failed")
@@ -231,7 +244,7 @@ class BrightDataSessionClient:
                 "params": {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {},
-                    "clientInfo": {"name": "agent-web-gateway", "version": "2.0"},
+                    "clientInfo": {"name": "agent-web-gateway", "version": "1.0.0"},
                 },
             },
             timeout=min(timeout, 15.0),
@@ -242,12 +255,20 @@ class BrightDataSessionClient:
         self.session_id = str((init_res.get("headers") or {}).get("mcp-session-id") or "")
         return True, 200, ""
 
-    def fetch(self, url: str, *, creds: dict[str, str], config: dict[str, Any], http_call: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    def fetch(
+        self,
+        url: str,
+        *,
+        creds: dict[str, str],
+        config: dict[str, Any],
+        http_call: Callable[..., dict[str, Any]],
+        timeout_override: float | None = None,
+    ) -> dict[str, Any]:
         token = creds.get("BRIGHTDATA_API_TOKEN", "").strip()
         if not token:
             return {"ok": False, "skipped": "missing_key", "status": 0, "raw_html": "", "is_markdown": True, "error": "BRIGHTDATA_API_TOKEN missing"}
         mcp_url = f"https://mcp.brightdata.com/mcp?token={token}"
-        timeout = float((config.get("network") or {}).get("fetch_l4_timeout_seconds", 30.0))
+        timeout = float(timeout_override or (config.get("network") or {}).get("fetch_l4_timeout_seconds", 30.0))
 
         for attempt in range(2):
             if not self.session_id:
@@ -275,7 +296,6 @@ class BrightDataSessionClient:
             if not call_res.get("ok"):
                 st = int(call_res.get("status") or 0)
                 err = str(call_res.get("error") or "brightdata fetch error")
-                # Self-heal expired/invalid MCP session once
                 if attempt == 0 and (st in (400, 404) or "session" in err.lower()):
                     self.session_id = ""
                     continue
@@ -307,12 +327,19 @@ class BrightDataSessionClient:
         return {"ok": False, "status": 0, "raw_html": "", "is_markdown": True, "error": "brightdata session retry exhausted"}
 
 
-def fetch_deepseek(url: str, *, creds: dict[str, str], config: dict[str, Any], http_call: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+def fetch_deepseek(
+    url: str,
+    *,
+    creds: dict[str, str],
+    config: dict[str, Any],
+    http_call: Callable[..., dict[str, Any]],
+    timeout_override: float | None = None,
+) -> dict[str, Any]:
     key = creds.get("DEEPSEEK_API_KEY", "").strip()
     if not key:
         return {"ok": False, "skipped": "missing_key", "status": 0, "raw_html": "", "is_markdown": True, "error": "DEEPSEEK_API_KEY missing"}
     cost = float((config.get("budgets") or {}).get("deepseek_fetch_cost_rmb", 0.005))
-    timeout = float((config.get("network") or {}).get("default_timeout_seconds", 15.0))
+    timeout = float(timeout_override or (config.get("network") or {}).get("default_timeout_seconds", 15.0))
     res = http_call(
         "https://api.deepseek.com/v1/tools/fetch",
         method="POST",
@@ -340,11 +367,18 @@ def fetch_deepseek(url: str, *, creds: dict[str, str], config: dict[str, Any], h
     }
 
 
-def fetch_firecrawl_scrape_v2(url: str, *, creds: dict[str, str], config: dict[str, Any], http_call: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+def fetch_firecrawl_scrape_v2(
+    url: str,
+    *,
+    creds: dict[str, str],
+    config: dict[str, Any],
+    http_call: Callable[..., dict[str, Any]],
+    timeout_override: float | None = None,
+) -> dict[str, Any]:
     key = creds.get("FIRECRAWL_API_KEY", "").strip()
     if not key:
         return {"ok": False, "skipped": "missing_key", "status": 0, "raw_html": "", "is_markdown": True, "error": "FIRECRAWL_API_KEY missing"}
-    timeout = float((config.get("network") or {}).get("fetch_l4_timeout_seconds", 30.0))
+    timeout = float(timeout_override or (config.get("network") or {}).get("fetch_l4_timeout_seconds", 30.0))
     cost = float((config.get("budgets") or {}).get("firecrawl_scrape_cost_credits", 1.0))
     res = http_call(
         "https://api.firecrawl.dev/v2/scrape",
@@ -365,11 +399,18 @@ def fetch_firecrawl_scrape_v2(url: str, *, creds: dict[str, str], config: dict[s
     return {"ok": bool(md.strip()), "status": 200, "raw_html": md, "title": title, "is_markdown": True, "credits": cost if md.strip() else 0.0, "rmb": 0.0, "error": "" if md.strip() else "empty markdown"}
 
 
-def fetch_firecrawl_branding_v2(url: str, *, creds: dict[str, str], config: dict[str, Any], http_call: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+def fetch_firecrawl_branding_v2(
+    url: str,
+    *,
+    creds: dict[str, str],
+    config: dict[str, Any],
+    http_call: Callable[..., dict[str, Any]],
+    timeout_override: float | None = None,
+) -> dict[str, Any]:
     key = creds.get("FIRECRAWL_API_KEY", "").strip()
     if not key:
         return {"ok": False, "skipped": "missing_key", "status": 0, "branding": {}, "raw_html": "", "error": "FIRECRAWL_API_KEY missing"}
-    timeout = float((config.get("network") or {}).get("fetch_l4_timeout_seconds", 30.0))
+    timeout = float(timeout_override or (config.get("network") or {}).get("fetch_l4_timeout_seconds", 30.0))
     cost = float((config.get("budgets") or {}).get("firecrawl_scrape_cost_credits", 1.0))
     res = http_call(
         "https://api.firecrawl.dev/v2/scrape",
@@ -403,11 +444,19 @@ def fetch_firecrawl_branding_v2(url: str, *, creds: dict[str, str], config: dict
     }
 
 
-def map_local_zero_cost(url: str, *, search: str, limit: int, config: dict[str, Any], http_call: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+def map_local_zero_cost(
+    url: str,
+    *,
+    search: str,
+    limit: int,
+    config: dict[str, Any],
+    http_call: Callable[..., dict[str, Any]],
+    timeout_override: float | None = None,
+) -> dict[str, Any]:
     parsed = urllib.parse.urlparse(url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
     base_dom = extract_domain(url)
-    timeout = min(10.0, float((config.get("network") or {}).get("default_timeout_seconds", 15.0)))
+    timeout = min(10.0, float(timeout_override or (config.get("network") or {}).get("default_timeout_seconds", 15.0)))
     seen: set[str] = set()
     found: list[str] = []
     sources: list[str] = []
@@ -468,7 +517,7 @@ def map_local_zero_cost(url: str, *, search: str, limit: int, config: dict[str, 
             for loc in locs:
                 _add(loc)
 
-    page = fetch_python_l1(url, config=config, http_call=http_call)
+    page = fetch_python_l1(url, config=config, http_call=http_call, timeout_override=timeout)
     if page.get("ok") and page.get("raw_html") and not page.get("is_pdf"):
         raw_html = str(page["raw_html"])
         flags = detect_quality_flags(raw_html, raw_html, status=int(page.get("status", 200)), is_markdown=False)
@@ -491,11 +540,20 @@ def map_local_zero_cost(url: str, *, search: str, limit: int, config: dict[str, 
     }
 
 
-def map_firecrawl_v2(url: str, *, search: str, limit: int, creds: dict[str, str], config: dict[str, Any], http_call: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+def map_firecrawl_v2(
+    url: str,
+    *,
+    search: str,
+    limit: int,
+    creds: dict[str, str],
+    config: dict[str, Any],
+    http_call: Callable[..., dict[str, Any]],
+    timeout_override: float | None = None,
+) -> dict[str, Any]:
     key = creds.get("FIRECRAWL_API_KEY", "").strip()
     if not key:
         return {"ok": False, "skipped": "missing_key", "status": 0, "urls": [], "error": "FIRECRAWL_API_KEY missing"}
-    timeout = float((config.get("network") or {}).get("fetch_l4_timeout_seconds", 30.0))
+    timeout = float(timeout_override or (config.get("network") or {}).get("fetch_l4_timeout_seconds", 30.0))
     cost = float((config.get("budgets") or {}).get("firecrawl_map_cost_credits", 1.0))
     payload: dict[str, Any] = {"url": url, "limit": max(1, min(limit, 500))}
     if search.strip():
