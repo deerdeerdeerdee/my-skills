@@ -73,7 +73,8 @@ def main() -> int:
     p_fetch = sub.add_parser("fetch", help="Fetch and normalize one URL or 1-5 --urls (HTML or PDF)")
     p_fetch.add_argument("--url", default="")
     p_fetch.add_argument("--urls", nargs="+", default=None, help="Optional batch of 1-5 URLs")
-    p_fetch.add_argument("--mode", default="auto", choices=["auto", "markdown", "contacts", "directory", "branding"])
+    p_fetch.add_argument("--mode", default="auto", choices=["auto", "markdown", "contacts", "directory", "branding", "product"])
+    p_fetch.add_argument("--extract-media", action="store_true", help="Extract product/equipment images, JSON-LD specs/prices/reviews, and spec tables")
     p_fetch.add_argument("--profile", default="balanced", choices=["fast", "balanced", "deep"])
     p_fetch.add_argument("--max-wait", type=float, default=None)
     p_fetch.add_argument("--max-chars", type=int, default=12000)
@@ -245,6 +246,7 @@ def main() -> int:
             save_pdf=bool(args.save_pdf),
             profile=args.profile,
             max_wait_s=args.max_wait,
+            extract_media=bool(args.extract_media),
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1

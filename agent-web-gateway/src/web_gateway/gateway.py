@@ -52,6 +52,7 @@ from .extractors import (
     extract_contacts,
     extract_directory_items,
     extract_domain,
+    extract_page_media_and_product_intel,
     normalize_html_to_markdown,
     normalize_url,
     slice_markdown,
@@ -367,6 +368,7 @@ class WebGateway:
         pdf_dir: Path,
         force_refresh: bool,
         timeout_s: float,
+        want_media: bool = False,
     ) -> dict[str, Any]:
         spec = self.registry.get(provider)
         adapter_name = spec.adapter if spec is not None else provider
@@ -390,7 +392,14 @@ class WebGateway:
                 timeout_override=timeout_s,
             )
         if adapter_name == "jina_l2":
-            return fetch_jina_l2(norm_url, config=self.config, http_call=self._http_call, creds=self.creds, timeout_override=timeout_s)
+            return fetch_jina_l2(
+                norm_url,
+                config=self.config,
+                http_call=self._http_call,
+                creds=self.creds,
+                timeout_override=timeout_s,
+                want_media=want_media,
+            )
         if adapter_name == "keenable_fetch":
             return fetch_keenable(
                 norm_url,
@@ -417,6 +426,7 @@ class WebGateway:
                 config=self.config,
                 http_call=self._http_call,
                 timeout_override=timeout_s,
+                want_html=want_media,
             )
         return {"ok": False, "skipped": "unknown_provider", "status": 0, "raw_html": "", "is_markdown": True, "error": f"Unknown fetch adapter: {adapter_name}"}
 
@@ -756,6 +766,7 @@ class WebGateway:
         save_pdf: bool = False,
         profile: str = "balanced",
         max_wait_s: float | None = None,
+        extract_media: bool = False,
     ) -> dict[str, Any]:
         if urls:
             cleaned_urls: list[str] = []
@@ -782,6 +793,7 @@ class WebGateway:
                     save_pdf=save_pdf,
                     profile=profile,
                     max_wait_s=max_wait_s,
+                    extract_media=extract_media,
                 )
         return self._web_fetch_single(
             url,
@@ -792,6 +804,7 @@ class WebGateway:
             save_pdf=save_pdf,
             profile=profile,
             max_wait_s=max_wait_s,
+            extract_media=extract_media,
         )
 
     def _web_fetch_batch(
@@ -805,6 +818,7 @@ class WebGateway:
         save_pdf: bool,
         profile: str,
         max_wait_s: float | None,
+        extract_media: bool = False,
     ) -> dict[str, Any]:
         """Concurrently fetch 2-5 URLs while serializing requests to the same domain for politeness."""
         by_domain: dict[str, list[tuple[int, str]]] = {}
@@ -825,6 +839,7 @@ class WebGateway:
                     save_pdf=save_pdf,
                     profile=profile,
                     max_wait_s=max_wait_s,
+                    extract_media=extract_media,
                 )
 
         with ThreadPoolExecutor(max_workers=min(5, len(by_domain))) as pool:
@@ -858,18 +873,23 @@ class WebGateway:
         save_pdf: bool = False,
         profile: str = "balanced",
         max_wait_s: float | None = None,
+        extract_media: bool = False,
     ) -> dict[str, Any]:
         norm_url = normalize_url(url)
         if not norm_url:
             return {"ok": False, "provider_used": "", "cache_hit": False, "markdown": "", "error": "invalid url"}
 
-        safe_mode = mode if mode in ("auto", "markdown", "contacts", "directory", "branding") else "auto"
+        safe_mode = mode if mode in ("auto", "markdown", "contacts", "directory", "branding", "product") else "auto"
+        want_media = bool(extract_media or safe_mode == "product")
         safe_prof, prof_cfg = resolve_profile(self.config, profile)
         deadline = DeadlineBudget(float(max_wait_s or prof_cfg.get("fetch_max_wait_s", 35.0)))
         layer_cap = float(prof_cfg.get("fetch_layer_cap_s", 20.0))
         max_cache_chars = int((self.config.get("network") or {}).get("max_cache_chars", 250000))
 
-        cache_key = self.storage.make_cache_key("fetch", {"url": norm_url, "mode": safe_mode})
+        cache_parts: dict[str, Any] = {"url": norm_url, "mode": safe_mode}
+        if want_media and safe_mode != "product":
+            cache_parts["extract_media"] = True
+        cache_key = self.storage.make_cache_key("fetch", cache_parts)
         dom = extract_domain(norm_url)
         dns_neg_key = self.storage.make_cache_key("neg_dns", {"domain": dom}) if dom else ""
         url_neg_key = self.storage.make_cache_key("neg_url", {"url": norm_url})
@@ -906,6 +926,12 @@ class WebGateway:
                     resp_cached["pdf_meta"] = cached["pdf_meta"]
                 if safe_mode == "branding":
                     resp_cached["branding"] = cached.get("branding", {})
+                if want_media:
+                    resp_cached["media_coverage"] = cached.get("media_coverage", "empty")
+                    resp_cached["needs_visual_escalation"] = bool(cached.get("needs_visual_escalation", False))
+                    resp_cached["media"] = cached.get("media", [])
+                    resp_cached["structured_products"] = cached.get("structured_products", [])
+                    resp_cached["spec_tables"] = cached.get("spec_tables", [])
                 return resp_cached
 
             # Fast negative-cache exit for known dead domains / 404 / CF-blocked shells
@@ -978,6 +1004,7 @@ class WebGateway:
                 pdf_dir=pdf_dir,
                 force_refresh=force_refresh,
                 timeout_s=layer_to,
+                want_media=want_media,
             )
 
             if raw_out.get("skipped") or raw_out.get("blocked"):
@@ -1105,15 +1132,27 @@ class WebGateway:
                 return resp_pdf
 
             raw_body = str(raw_out.get("raw_html") or "")
+            extra_raw_html = str(raw_out.get("extra_raw_html") or "")
             is_md = bool(raw_out.get("is_markdown", False))
             parsed_title, full_md = normalize_html_to_markdown(raw_body, base_url=norm_url, is_markdown=is_md)
             title = str(raw_out.get("title") or parsed_title)
             flags = detect_quality_flags(raw_body, full_md, status=int(raw_out.get("status", 200)), is_markdown=is_md)
-            contacts = extract_contacts(raw_body, base_url=norm_url, clean_md=full_md) if safe_mode in ("auto", "contacts") else {}
+            contacts = extract_contacts(extra_raw_html or raw_body, base_url=norm_url, clean_md=full_md) if safe_mode in ("auto", "contacts", "product") else {}
             items = extract_directory_items(raw_body, base_url=norm_url, clean_md=full_md) if safe_mode == "directory" else []
+            product_intel = (
+                extract_page_media_and_product_intel(
+                    extra_raw_html if extra_raw_html else raw_body,
+                    base_url=norm_url,
+                    clean_md=full_md,
+                    is_markdown=(False if extra_raw_html else is_md),
+                    provider=provider,
+                )
+                if want_media
+                else {}
+            )
 
             blocking_flags = {"is_spa_shell", "is_cf_challenge", "is_blocked", "empty_body", "http_403", "http_429", "http_5xx", "garbled_binary"}
-            has_usable_payload = (len(full_md.strip()) >= 150) or bool(contacts.get("emails")) or bool(items)
+            has_usable_payload = (len(full_md.strip()) >= 150) or bool(contacts.get("emails")) or bool(items) or bool(product_intel.get("structured_products"))
             if any(f in blocking_flags for f in flags) or not has_usable_payload:
                 last_flags = flags or ["thin_content"]
                 self._record_usage(provider, fail=True)
@@ -1132,9 +1171,11 @@ class WebGateway:
                 "items": items,
                 "quality_flags": flags,
             }
+            if want_media:
+                cached_payload.update(product_intel)
             self.storage.cache_put(cache_key, "fetch", norm_url, provider, cached_payload, ttl_days, max_cache_chars=max_cache_chars)
             chunk, truncated, next_offset = slice_markdown(full_md, max_chars=max_chars, offset=offset)
-            return {
+            resp_live: dict[str, Any] = {
                 "ok": True,
                 "security_notice": UNTRUSTED_WEB_NOTICE,
                 "provider_used": provider,
@@ -1155,6 +1196,9 @@ class WebGateway:
                 "attempts": attempts + [{"provider": provider, "ok": True, "chars": len(full_md)}],
                 "meta": {"profile": safe_prof, "elapsed_ms": round(deadline.elapsed_s() * 1000, 1)},
             }
+            if want_media:
+                resp_live.update(product_intel)
+            return resp_live
 
         # Write short negative cache for persistent CF/blocked shells so repeated batch sweeps don't re-hammer
         if any(f in ("is_cf_challenge", "http_403", "is_blocked") for f in last_flags):

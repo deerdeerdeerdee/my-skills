@@ -121,12 +121,15 @@ def fetch_jina_l2(
     http_call: Callable[..., dict[str, Any]],
     creds: dict[str, str] | None = None,
     timeout_override: float | None = None,
+    want_media: bool = False,
 ) -> dict[str, Any]:
     timeout = float(timeout_override or (config.get("network") or {}).get("default_timeout_seconds", 15.0))
     headers: dict[str, str] = {}
     api_key = str((creds or {}).get("JINA_API_KEY") or "").strip()
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    if want_media:
+        headers["X-With-Images-Summary"] = "true"
     res = http_call(f"https://r.jina.ai/{url}", method="GET", headers=headers or None, timeout=timeout)
     if not res.get("ok"):
         return {
@@ -374,17 +377,19 @@ def fetch_firecrawl_scrape_v2(
     config: dict[str, Any],
     http_call: Callable[..., dict[str, Any]],
     timeout_override: float | None = None,
+    want_html: bool = False,
 ) -> dict[str, Any]:
     key = creds.get("FIRECRAWL_API_KEY", "").strip()
     if not key:
         return {"ok": False, "skipped": "missing_key", "status": 0, "raw_html": "", "is_markdown": True, "error": "FIRECRAWL_API_KEY missing"}
     timeout = float(timeout_override or (config.get("network") or {}).get("fetch_l4_timeout_seconds", 30.0))
     cost = float((config.get("budgets") or {}).get("firecrawl_scrape_cost_credits", 1.0))
+    formats = ["markdown", "rawHtml"] if want_html else ["markdown"]
     res = http_call(
         "https://api.firecrawl.dev/v2/scrape",
         method="POST",
         headers={"Authorization": f"Bearer {key}"},
-        json_body={"url": url, "formats": ["markdown"]},
+        json_body={"url": url, "formats": formats},
         timeout=timeout,
         follow_redirects=False,
     )
@@ -395,8 +400,19 @@ def fetch_firecrawl_scrape_v2(
         return {"ok": False, "status": int(res.get("status") or 0), "raw_html": "", "is_markdown": True, "error": jerr}
     inner = data.get("data") if isinstance(data.get("data"), dict) else data
     md = str((inner or {}).get("markdown") or "")
+    extra_raw_html = str((inner or {}).get("rawHtml") or "")
     title = str(((inner or {}).get("metadata") or {}).get("title") or "")
-    return {"ok": bool(md.strip()), "status": 200, "raw_html": md, "title": title, "is_markdown": True, "credits": cost if md.strip() else 0.0, "rmb": 0.0, "error": "" if md.strip() else "empty markdown"}
+    return {
+        "ok": bool(md.strip()),
+        "status": 200,
+        "raw_html": md,
+        "extra_raw_html": extra_raw_html,
+        "title": title,
+        "is_markdown": True,
+        "credits": cost if md.strip() else 0.0,
+        "rmb": 0.0,
+        "error": "" if md.strip() else "empty markdown",
+    }
 
 
 def fetch_firecrawl_branding_v2(

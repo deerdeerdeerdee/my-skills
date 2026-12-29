@@ -54,6 +54,27 @@ def make_diff_sheet(ref_path: Path, gen_path: Path, out_path: Path, *, tile: int
     return res
 
 
+def make_buyer_fit_sheet(buyer_ref_path: Path, candidate_path: Path, out_path: Path, *, tile: int = 560) -> dict[str, Any]:
+    """Assemble a labeled side-by-side comparison sheet comparing buyer's equipment/product vs our candidate attachment."""
+    buyer = Image.open(buyer_ref_path).convert("RGB")
+    cand = Image.open(candidate_path).convert("RGB")
+
+    def center_zoom(im: Image.Image) -> Image.Image:
+        w, h = im.size
+        cw, ch = max(1, w // 2), max(1, h // 2)
+        return im.crop(((w - cw) // 2, (h - ch) // 2, (w + cw) // 2, (h + ch) // 2))
+
+    tiles = [
+        _label_tile(buyer, "LEFT: BUYER EQUIPMENT / TARGET REF", (tile, tile), accent=(130, 220, 255)),
+        _label_tile(cand, "RIGHT: OUR CANDIDATE ATTACHMENT", (tile, tile), accent=(255, 224, 120)),
+        _label_tile(center_zoom(buyer), "BUYER TARGET 2x ZOOM", (tile, tile), accent=(130, 220, 255)),
+        _label_tile(center_zoom(cand), "CANDIDATE 2x ZOOM", (tile, tile), accent=(255, 224, 120)),
+    ]
+    res = _assemble_grid(tiles, cols=2, tile_size=(tile, tile), out_path=out_path)
+    res["fit_sheet_path"] = res["sheet_path"]
+    return res
+
+
 def make_tournament_sheet(candidates: list[tuple[str, Path]], out_path: Path, *, ref_path: Path | None = None, tile: int = 520) -> dict[str, Any]:
     """Build side-by-side comparison board for Flagship multi-candidate PK selection."""
     tiles: list[Image.Image] = []

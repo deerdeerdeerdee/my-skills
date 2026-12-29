@@ -15,6 +15,32 @@ from media_forge_pkg.providers.base import windows_creationflags
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 
+def _classify_rapidocr_cjk(result: Any) -> tuple[list[str], list[dict[str, Any]]]:
+    """Split RapidOCR CJK hits into blocking watermark hits vs low-confidence isolated 1-char noise."""
+    blocking: list[str] = []
+    low_conf: list[dict[str, Any]] = []
+    for item in (result or []):
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        text = str(item[1] or "").strip()
+        cjk_chars = re.findall(r"[\u4e00-\u9fff]", text)
+        if not cjk_chars:
+            continue
+        score = 1.0
+        if len(item) >= 3:
+            try:
+                score = float(item[2])
+            except (TypeError, ValueError):
+                score = 1.0
+        # Real Chinese watermarks/promos have >=2 CJK chars (moderate+ conf) or a crisp single stamp (>=0.85).
+        # Single low-confidence CJK glyphs (<0.85) on workshop metal/window textures are classic false positives.
+        if (len(cjk_chars) >= 2 and score >= 0.55) or (len(cjk_chars) == 1 and score >= 0.85):
+            blocking.append(text)
+        else:
+            low_conf.append({"text": text, "score": round(score, 3)})
+    return blocking[:20], low_conf[:20]
+
+
 def detect_cjk_residue(image_path: Path) -> dict[str, Any]:
     """Zero-LLM CJK watermark/promo-text check via rapidocr_onnxruntime or tesseract if installed."""
     try:
@@ -22,9 +48,13 @@ def detect_cjk_residue(image_path: Path) -> dict[str, Any]:
 
         engine = RapidOCR()
         result, _ = engine(str(image_path))
-        texts = [str(item[1]) for item in (result or []) if len(item) >= 2]
-        cjk_hits = [t for t in texts if re.search(r"[\u4e00-\u9fff]", t)]
-        return {"engine": "rapidocr", "checked": True, "cjk_hits": cjk_hits[:20]}
+        cjk_hits, cjk_low_conf = _classify_rapidocr_cjk(result)
+        return {
+            "engine": "rapidocr",
+            "checked": True,
+            "cjk_hits": cjk_hits,
+            "cjk_low_conf_hits": cjk_low_conf,
+        }
     except Exception:
         pass
 
@@ -36,9 +66,9 @@ def detect_cjk_residue(image_path: Path) -> dict[str, Any]:
             stdin=subprocess.DEVNULL, creationflags=windows_creationflags(),
         )
         if res.returncode == 0:
-            cjk_hits = re.findall(r"[\u4e00-\u9fff]+", res.stdout or "")
-            return {"engine": "tesseract", "checked": True, "cjk_hits": cjk_hits[:20]}
-    return {"engine": None, "checked": False, "cjk_hits": [], "note": "no_local_ocr_engine_installed"}
+            cjk_hits = re.findall(r"[\u4e00-\u9fff]{2,}", res.stdout or "")
+            return {"engine": "tesseract", "checked": True, "cjk_hits": cjk_hits[:20], "cjk_low_conf_hits": []}
+    return {"engine": None, "checked": False, "cjk_hits": [], "cjk_low_conf_hits": [], "note": "no_local_ocr_engine_installed"}
 
 
 def _measure_white_bg_subject_fill(rgb: Image.Image) -> float:
@@ -172,6 +202,8 @@ def qa_image_l1(
         metrics["cjk_ocr"] = ocr
         if ocr.get("checked") and ocr.get("cjk_hits"):
             issues.append(f"cjk_watermark_residue:{ocr['cjk_hits'][:5]}")
+        elif ocr.get("checked") and ocr.get("cjk_low_conf_hits"):
+            warnings.append(f"cjk_ocr_low_conf_advisory:{[h.get('text') for h in ocr['cjk_low_conf_hits'][:5]]}")
         elif not ocr.get("checked"):
             warnings.append("cjk_ocr_skipped_install_media_forge_ocr_extra")
 

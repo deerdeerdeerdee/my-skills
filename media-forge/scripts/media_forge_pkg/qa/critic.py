@@ -27,6 +27,45 @@ RUBRICS: dict[str, dict[str, Any]] = {
         },
         "instruction": "Evaluate as a skeptical B2B industrial buyer. Check exact hole/part counts, zero counterfeit/3M/WUTA logos or garbled text, realistic daylight material finish, clean catalog framing, and authentic Chinese supply context.",
     },
+    "catalog-white-bg": {
+        "pass_threshold": 85,
+        "dims": {
+            "geometry_fidelity": 30,
+            "brand_clean_no_garble": 25,
+            "material_lighting_realism": 20,
+            "composition_restraint": 15,
+            "origin_authenticity": 10,
+        },
+        "instruction": "Evaluate as a clean B2B studio/white-background catalog shot. Require crisp isolated geometry, pure bright background without clutter, zero watermarks or garbled text, accurate metal/polymer finish, and professional B2B product presentation.",
+    },
+    "workshop-real": {
+        "pass_threshold": 85,
+        "dims": {
+            "geometry_fidelity": 30,
+            "brand_clean_no_garble": 25,
+            "material_lighting_realism": 20,
+            "workshop_authenticity": 15,
+            "inspection_clarity": 10,
+        },
+        "instruction": "Evaluate as an authentic Chinese factory workshop or QC bench reference photo for a B2B buyer. Do NOT penalize authentic factory racks, workbenches, calipers, cartons, or workshop lighting as clutter; reward real industrial texture, clear visibility of the key component/shaft/finish, and zero watermarks, promo banners, or garbled text.",
+    },
+    "buyer-visual-fit": {
+        "pass_threshold": 85,
+        "dims": {
+            "visual_appearance_match": 30,
+            "geometry_structure_fit": 30,
+            "use_case_plausibility": 20,
+            "cleanliness_and_b2b_trust": 20,
+        },
+        "instruction": (
+            "Evaluate side-by-side visual and structural fitment for B2B sourcing: LEFT tiles show the BUYER'S actual equipment/product; "
+            "RIGHT tiles show OUR CANDIDATE reference photo to send to that buyer. "
+            "Strictly REJECT (score < 70) if the color/density/class visibly clashes (e.g., sending a white sparse brush for a black high-density brush machine, or wrong form factor/material), "
+            "or if the candidate has watermarks, third-party competitor logos, or amateur collage flaws. "
+            "Note: authentic factory workshop/bench photos showing real parts are acceptable B2B proof—do NOT reject a visually matching component solely because it sits on a real factory bench or rack without studio backdrop. "
+            "APPROVE (>= 85) when a skeptical buyer engineer would recognize the candidate as a plausible, clean OEM-grade match for their equipment."
+        ),
+    },
     "industrial-demo": {
         "pass_threshold": 85,
         "dims": {

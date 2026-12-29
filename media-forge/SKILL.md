@@ -33,7 +33,7 @@ description: >-
 | `mf run <shots.yaml>` | Declarative DAG batch (`@hero` refs, concurrency, Flagship 2-candidate PK, `--t0-handoff`, Batch Contact Sheet) |
 | `mf resume [batch_id]` | Pull pending remote async video jobs (zero duplicate billing) and resume interrupted DAG batches |
 | `mf prep` / `mf ingest <file>` | **T0 host-native quota synergy** (e.g. Antigravity `image-generator`): compile Style-Kit prompt, then ingest through full QA/pack/sink |
-| `mf qa <path>` | Image/video L1 deterministic gates + L2 diff/contact sheet + `--critic` automated cross-model vision audit |
+| `mf qa <path>` | Image/video L1 deterministic gates + L2 diff/contact/buyer-fit sheet + `--critic` / `--match-buyer-ref <buyer_img>` (`buyer-visual-fit` / `workshop-real` / `catalog-white-bg`) |
 | `mf compose` / `mf render-html` | Multi-clip FFmpeg composer (crossfade, badge trim, static CC0 BGM) + generic HTML-to-PNG screenshot primitive |
 | `mf channels sync\|status\|probe` / `mf relay add\|audit\|pending\|promote\|disable` | Agent-first onboarding (secret/auto-scaffold/dialect+protocol auto-probe/Review Card), Magpie sync & kill-switch |
 | `mf evolve report\|recharge\|scorecard` / `mf dashboard --open` / `mf style` / `mf gc` | ECPA scorecard, zero-daemon HTML visual snapshot, recharge advisor, Style Kit & GC |
@@ -57,7 +57,7 @@ Combine 5 orthogonal axes directly—or start from a `--recipe` shortcut (`site.
 
 ## 5. Closed-Loop QA & Autonomous Recovery Redlines
 
-- **L1 (0-Token)**: Images check resolution, size, white-bg corners + subject fill ratio, real Alpha transparency (`--transparent`), and CJK OCR (`[ocr]` extra). Videos use 8×8 Block-Max motion (safe for fixed-bench demos), conservative text-badge checks, and Web-MP4 (`yuv420p` + `faststart` + silent strip) gates.
-- **L3 (Direct Gateway Blind Critic)**: `--critic` calls local Magpie HTTP Vision API with `reviewer_family != author_family` and strict non-empty per-dimension JSON validation (`>=85` APPROVE).
+- **L1 (0-Token)**: Images check resolution, size, white-bg corners + subject fill ratio, real Alpha transparency (`--transparent`), and confidence-filtered CJK OCR (`[ocr]` extra — low-confidence isolated 1-char workshop texture noise downgrades to advisory instead of false-blocking). Videos use 8×8 Block-Max motion (safe for fixed-bench demos), conservative text-badge checks, and Web-MP4 (`yuv420p` + `faststart` + silent strip) gates.
+- **L3 (Direct Gateway Blind Critic & Buyer Visual Fit Gate)**: `--critic` calls local Magpie HTTP Vision API with `reviewer_family != author_family` and strict non-empty per-dimension JSON validation (`>=85` APPROVE). Choose `--rubric catalog-white-bg` for studio shots, `--rubric workshop-real` for authentic factory bench photos, or pass `--match-buyer-ref <buyer_equipment_img>` (`buyer-visual-fit`) to visually reject color/density/structure mismatches before sending any photo to a B2B buyer.
 - **Root-Cause Recovery (`--auto-fix 2`)**: `PROMPT_OR_COMPOSITION` → patch prompt; `MODEL_WEAKNESS` → auto-switch to a different model family; `AI_PHYSICS_BOUNDARY` (wobbling ruler markings, complex mechanical gauges, fake certs) → **immediate stop-loss**, emit deterministic `cad-forge`/`render-html` hint or a 3-step phone shoot card instead of burning credits.
 - **Owner-led risk notes**: Never stall production over negotiable watermarks/licensing; record provenance + `--risk-notes` for owner sign-off.

@@ -11,17 +11,18 @@ from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
+from media_forge_pkg.cli import build_parser
 from media_forge_pkg.config import ForgeConfig
 from media_forge_pkg.db import GlobalLedger
 from media_forge_pkg.ops.compose import compose_video
 from media_forge_pkg.ops.pack import pack_image
 from media_forge_pkg.ops.real_prep import prep_real_image
 from media_forge_pkg.ops.render_html import render_html_to_png
-from media_forge_pkg.qa.critic import pick_reviewer_models, run_blind_critic, run_tournament_pick, validate_critic_verdict
-from media_forge_pkg.qa.l1_image import qa_image_l1
+from media_forge_pkg.qa.critic import RUBRICS, pick_reviewer_models, run_blind_critic, run_tournament_pick, validate_critic_verdict
+from media_forge_pkg.qa.l1_image import _classify_rapidocr_cjk, qa_image_l1
 from media_forge_pkg.qa.l1_video import _block_max_motion, _detect_corner_text_badge
 from media_forge_pkg.qa.recovery import plan_recovery
-from media_forge_pkg.qa.sheets import make_batch_review_sheet, make_diff_sheet, make_tournament_sheet
+from media_forge_pkg.qa.sheets import make_batch_review_sheet, make_buyer_fit_sheet, make_diff_sheet, make_tournament_sheet
 
 
 def _make_subject_img(path: Path, size: tuple[int, int] = (800, 800), *, transparent: bool = False, subject_box: tuple[int, int, int, int] | None = None) -> Path:
@@ -168,3 +169,53 @@ def test_sheets_tournament_compose_and_render_html_dry_run(tmp_path: Path) -> No
 
     packed = pack_image(a, tmp_path / "p.webp", preset="ig-3x4")
     assert (packed["width"], packed["height"]) == (1080, 1440)
+
+
+def test_v32_rapidocr_noise_filter_buyer_fit_rubric_and_real_prep_help(tmp_path: Path) -> None:
+    # 1. RapidOCR low-confidence single-char workshop window noise must not block; multi-char/high-conf watermark must block
+    blocking, low_conf = _classify_rapidocr_cjk([
+        ([[0, 0], [10, 0], [10, 10], [0, 10]], "联", 0.58),
+        ([[0, 0], [40, 0], [40, 12], [0, 12]], "源头工厂", 0.78),
+        ([[0, 0], [12, 0], [12, 12], [0, 12]], "厂", 0.92),
+        ([[0, 0], [30, 0], [30, 10], [0, 10]], "ABC-123", 0.99),
+    ])
+    assert blocking == ["源头工厂", "厂"]
+    assert len(low_conf) == 1 and low_conf[0]["text"] == "联"
+
+    # 2. real-prep --help must format cleanly without argparse % crash
+    parser = build_parser()
+    sub_actions = [a for a in parser._actions if getattr(a, "choices", None) and "real-prep" in a.choices]
+    assert sub_actions
+    rp_help = sub_actions[0].choices["real-prep"].format_help()
+    assert "px or %" in rp_help
+
+    # 3. buyer-visual-fit + workshop-real + catalog-white-bg rubrics and buyer fit sheet
+    for rname in ("catalog-white-bg", "workshop-real", "buyer-visual-fit"):
+        assert rname in RUBRICS
+    buyer = _make_subject_img(tmp_path / "buyer.png")
+    cand = _make_subject_img(tmp_path / "cand.png")
+    fit = make_buyer_fit_sheet(buyer, cand, tmp_path / "fit.png", tile=200)
+    assert Path(fit["fit_sheet_path"]).exists()
+
+    cfg = ForgeConfig(home_dir=tmp_path / "home", raw={"critic": {"models": ["group/deepseek-v4.1-flash"]}}, secrets={})
+    reject_json = json.dumps({
+        "total_score": 42,
+        "verdict": "REJECT",
+        "scores": {
+            "visual_appearance_match": 6,
+            "geometry_structure_fit": 14,
+            "use_case_plausibility": 10,
+            "cleanliness_and_b2b_trust": 12,
+        },
+        "root_cause": "WEAK_ANCHOR",
+        "blocking_issues": ["White sparse brush visibly clashes with buyer black high-density helical roller"],
+        "prompt_patch": "Source black high-density helical roller matching buyer machine",
+        "recommended_action": "re_anchor",
+    })
+    verdict = run_blind_critic(
+        cfg, None, visual_sheet=Path(fit["fit_sheet_path"]), rubric_id="buyer-visual-fit",
+        critic_fn=lambda m, p, imgs: reject_json,
+    )
+    assert verdict["verdict"] == "REJECT"
+    assert verdict["total_score"] == 42
+    assert verdict["rubric"] == "buyer-visual-fit"

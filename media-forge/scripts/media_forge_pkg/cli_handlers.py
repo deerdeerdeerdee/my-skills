@@ -34,7 +34,7 @@ from media_forge_pkg.providers.router import compute_health_alerts, select_candi
 from media_forge_pkg.qa.critic import run_blind_critic
 from media_forge_pkg.qa.l1_image import IMAGE_EXTS, qa_image_l1
 from media_forge_pkg.qa.l1_video import qa_video_l1
-from media_forge_pkg.qa.sheets import make_diff_sheet, make_video_contact_sheet
+from media_forge_pkg.qa.sheets import make_buyer_fit_sheet, make_diff_sheet, make_video_contact_sheet
 from media_forge_pkg.traits import BUILTIN_RECIPES
 
 
@@ -110,19 +110,29 @@ def cmd_qa(args: argparse.Namespace) -> int:
     target = Path(args.target).resolve()
     is_img = target.suffix.lower() in IMAGE_EXTS
     ref = Path(args.ref).resolve() if args.ref else None
+    buyer_ref = Path(args.match_buyer_ref).resolve() if getattr(args, "match_buyer_ref", None) else None
     if is_img:
         l1 = qa_image_l1(target, white_bg=args.white_bg, transparent=args.transparent, check_no_cjk=args.check_no_cjk, ref_path=ref)
-        sheet = make_diff_sheet(ref, target, target.with_name(f"qa_{target.stem}.png"))["sheet_path"] if ref else str(target)
+        if buyer_ref:
+            if not buyer_ref.exists():
+                raise FileNotFoundError(f"Buyer reference image not found: {buyer_ref}")
+            sheet = make_buyer_fit_sheet(buyer_ref, target, target.with_name(f"qa_fit_{target.stem}.png"))["sheet_path"]
+        elif ref:
+            sheet = make_diff_sheet(ref, target, target.with_name(f"qa_{target.stem}.png"))["sheet_path"]
+        else:
+            sheet = str(target)
     else:
         l1 = qa_video_l1(target, motion_audio=args.motion_audio or "silent_bench", require_web_compat=args.web_compat, check_corner_badge=args.check_badge)
         sheet = make_video_contact_sheet(target, target.with_name(f"qa_{target.stem}.png"), ref_frame_path=ref)["sheet_path"]
     verdict = None
-    if args.critic:
+    should_run_critic = bool(args.critic or buyer_ref)
+    if should_run_critic:
+        default_rubric = "buyer-visual-fit" if (is_img and buyer_ref) else ("product-photo" if is_img else "industrial-demo")
         verdict = run_blind_critic(
-            cfg, gl, visual_sheet=Path(sheet), rubric_id=args.rubric or ("product-photo" if is_img else "industrial-demo"),
-            author_model=args.author_model or "", l1_report=l1,
+            cfg, gl, visual_sheet=Path(sheet), rubric_id=args.rubric or default_rubric,
+            author_model=args.author_model or "", context_summary=getattr(args, "context", "") or "", l1_report=l1,
         )
-    emit_json({"l1_qa": l1, "l2_sheet": sheet, "l3_verdict": verdict})
+    emit_json({"l1_qa": l1, "l2_sheet": sheet, "l3_verdict": verdict, "buyer_ref": str(buyer_ref) if buyer_ref else None})
     return 0 if (l1["passed"] and (verdict is None or verdict["verdict"] == "APPROVE")) else 1
 
 

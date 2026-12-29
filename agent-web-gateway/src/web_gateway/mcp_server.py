@@ -91,7 +91,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Optional batch of 1-5 URLs fetched concurrently (same-domain serialized for politeness).",
                 },
-                "mode": {"type": "string", "enum": ["auto", "markdown", "contacts", "directory", "branding"], "default": "auto"},
+                "mode": {"type": "string", "enum": ["auto", "markdown", "contacts", "directory", "branding", "product"], "default": "auto"},
+                "extract_media": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true (or mode='product'), extract product/equipment images, JSON-LD specs/prices/reviews, and Markdown spec tables alongside text.",
+                },
                 "profile": {
                     "type": "string",
                     "enum": ["fast", "balanced", "deep"],
@@ -226,6 +231,7 @@ def handle_mcp_request(gateway: WebGateway, msg: dict[str, Any]) -> dict[str, An
                     save_pdf=bool(args.get("save_pdf", False)),
                     profile=str(args.get("profile") or "balanced"),
                     max_wait_s=float(raw_wait) if raw_wait is not None else None,
+                    extract_media=bool(args.get("extract_media", False)),
                 )
             elif tool_name == "gw_map":
                 out = gateway.web_map(
