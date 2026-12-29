@@ -378,7 +378,7 @@ def sync_host_hooks(
             except (OSError, json.JSONDecodeError):
                 existing = {}
         existing.update(render_agy_hooks_json())
-        agy_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        agy_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
         written.append(to_posix(agy_path))
 
     if write_claude:
@@ -393,7 +393,7 @@ def sync_host_hooks(
             except (OSError, json.JSONDecodeError):
                 cl_existing = {}
         cl_existing["hooks"] = render_claude_settings_hooks()
-        cl_path.write_text(json.dumps(cl_existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        cl_path.write_text(json.dumps(cl_existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
         written.append(to_posix(cl_path))
 
     return {"ok": True, "written": written}
