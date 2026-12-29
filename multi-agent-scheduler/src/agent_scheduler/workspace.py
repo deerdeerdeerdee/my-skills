@@ -47,6 +47,7 @@ def prepare_workspace(
     mode: str = "repo",
     input_data: Any = None,
     explicit_output_path: str | Path | None = None,
+    explicit_cwd: str | Path | None = None,
 ) -> RunWorkspace:
     root = Path(repo_root).expanduser().resolve()
     safe_run_id = re.sub(r"[^A-Za-z0-9._-]+", "_", run_id).strip("_") or "run"
@@ -67,7 +68,7 @@ def prepare_workspace(
 
     worktree_branch = ""
     if mode == "isolated":
-        cwd = run_dir / "work"
+        cwd = Path(explicit_cwd).expanduser().resolve() if explicit_cwd else (run_dir / "work")
         cwd.mkdir(parents=True, exist_ok=True)
     elif mode == "worktree":
         cwd = run_dir / "worktree"
@@ -76,7 +77,7 @@ def prepare_workspace(
         if res.returncode != 0:
             raise RuntimeError(f"Failed to create git worktree at {cwd}: {(res.stderr or res.stdout).strip()}")
     else:
-        cwd = root
+        cwd = Path(explicit_cwd).expanduser().resolve() if explicit_cwd else root
 
     return RunWorkspace(
         mode=mode,

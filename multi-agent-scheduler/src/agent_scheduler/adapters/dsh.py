@@ -123,6 +123,8 @@ class DshAdapter:
             return None
         step = int(ev["step"]) if isinstance(ev.get("step"), int) else 0
         etype = str(ev.get("type") or "").lower()
+        if etype in ("init", "start", "started", "session_start", "session.started"):
+            return StreamEvent(kind="handshake", step=step)
         if etype in ("tool_call", "tool_use"):
             tname = str(ev.get("tool") or ev.get("name") or "tool")
             return StreamEvent(kind="tool_call", step=step, tool=tname, args_hash=short_args_hash(ev.get("input") or ev.get("arguments") or ""))

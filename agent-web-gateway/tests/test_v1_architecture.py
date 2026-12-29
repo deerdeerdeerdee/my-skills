@@ -268,7 +268,7 @@ channels:
                 encoding="utf-8",
             )
             (sdir / ".env").write_text("MY_CUSTOM_WOOL_KEY=wool-secret-999\n", encoding="utf-8")
-            gw_c = wg.WebGateway(state_dir=sdir, http_fn=mock_http, now_fn=clock.now)
+            gw_c = wg.WebGateway(state_dir=sdir, http_fn=mock_http, now_fn=clock.now, include_home=False, env={})
             rc = gw_c.web_search("zero code wool test", intent="general", bypass_cache=True)
             self.assertTrue(rc["ok"])
             self.assertEqual(rc["provider_used"], "my_custom_wool")

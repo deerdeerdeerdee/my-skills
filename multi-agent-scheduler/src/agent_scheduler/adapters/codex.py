@@ -101,6 +101,8 @@ class CodexAdapter:
         if not isinstance(ev, dict):
             return None
         etype = str(ev.get("type") or "").lower()
+        if etype in ("thread.started", "turn.started", "session.started", "init"):
+            return StreamEvent(kind="handshake")
         item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
         itype = str(item.get("type") or "").lower()
         if etype in ("item.started", "item.completed") and itype in ("command_execution", "mcp_tool_call", "function_call"):

@@ -4,7 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 import urllib.parse
 
 from .adapters.fetch import (
@@ -105,6 +105,8 @@ class WebGateway:
         tcp_probe_fn: Callable[[str, int, float], tuple[bool, float, str]] | None = None,
         now_fn: Callable[[], dt.datetime] | None = None,
         caller_host: str | None = None,
+        include_home: bool = True,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self.state_dir = get_state_dir(state_dir)
         self.db_path = Path(db_path) if db_path else (self.state_dir / "web_gateway.db")
@@ -117,7 +119,12 @@ class WebGateway:
         self.creds = (
             creds
             if creds is not None
-            else load_credentials(state_dir=self.state_dir, extra_keys=self.registry.auth_env_keys())
+            else load_credentials(
+                state_dir=self.state_dir,
+                extra_keys=self.registry.auth_env_keys(),
+                include_home=include_home,
+                env=env,
+            )
         )
         self._secrets = [v for k, v in self.creds.items() if k != "FIRECRAWL_CREDITS_REMAINING" and v]
         self._http_fn = http_fn or http_request

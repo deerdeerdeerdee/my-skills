@@ -93,6 +93,8 @@ class AgyAdapter:
         if not isinstance(ev, dict):
             return None
         ename = str(ev.get("event") or ev.get("type") or "").lower()
+        if ename in ("init", "session_init", "started"):
+            return StreamEvent(kind="handshake")
         if ename in ("tool_call", "tool_use"):
             tname = str(ev.get("name") or ev.get("tool") or "tool")
             return StreamEvent(kind="tool_call", tool=tname, args_hash=short_args_hash(ev.get("arguments") or ev.get("input") or ""))

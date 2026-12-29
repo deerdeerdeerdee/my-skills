@@ -242,6 +242,145 @@ class MonitorV2AndLeaseTests(unittest.TestCase):
             self.assertEqual(req.max_steps_without_output, 2)
             self.assertAlmostEqual(req.max_cost_usd, 0.5)
 
+    def test_v311_healthy_unique_tool_steps_handshake_grace_abort_failover_and_pipeline_liveness(self) -> None:
+        from agent_scheduler.adapters.agy import AgyAdapter
+        from agent_scheduler.adapters.claude import ClaudeAdapter
+        from agent_scheduler.adapters.codex import CodexAdapter
+        from agent_scheduler.adapters.dsh import DshAdapter
+        from agent_scheduler.executor import exec_tier
+        from agent_scheduler.pipeline import run_workflow_spec
+
+        now = [1000.0]
+
+        # 1. Healthy multi-step batch: 40 unique tool_call + ok tool_result pairs with max_steps_without_output=25 must NOT trigger zero_yield_drift
+        mon_batch = StreamMonitor(idle_timeout_seconds=120.0, max_steps_without_output=25, clock=lambda: now[0])
+        for i in range(40):
+            now[0] += 5.0
+            mon_batch.feed(StreamEvent(kind="tool_call", step=i + 1, tool="run_code", args_hash=short_args_hash({"lead": i})))
+            mon_batch.feed(StreamEvent(kind="tool_result", step=i + 1, is_error=False))
+            self.assertEqual(mon_batch.check_abort(), ("", ""))
+
+        # 2. Handshake events (codex thread.started / claude system:init / agy init / dsh start) preserve first_event_grace_seconds
+        cx_ev = CodexAdapter().parse_stream_line('{"type":"thread.started","thread_id":"t1"}')
+        cl_ev = ClaudeAdapter().parse_stream_line('{"type":"system","subtype":"init"}')
+        ag_ev = AgyAdapter().parse_stream_line('{"event":"init","conversation_id":"c1"}')
+        ds_ev = DshAdapter().parse_stream_line('{"type":"init","step":0}')
+        for ev in (cx_ev, cl_ev, ag_ev, ds_ev):
+            self.assertIsNotNone(ev)
+            self.assertEqual(ev.kind, "handshake")
+
+        mon_hs = StreamMonitor(idle_timeout_seconds=120.0, first_event_grace_seconds=210.0, clock=lambda: now[0])
+        now[0] += 0.5
+        mon_hs.feed(cx_ev)
+        mon_hs.touch("stderr")
+        now[0] += 150.0  # 150s > 120s idle, but < 210s first_event_grace_seconds -> MUST survive!
+        self.assertEqual(mon_hs.check_abort(), ("", ""))
+        now[0] += 65.0   # 215s >= 210s -> now stalls
+        self.assertEqual(mon_hs.check_abort()[0], "stalled")
+
+        # 3. abort_failover_check stops blind retry on candidate #2 after side effects occurred
+        with tempfile.TemporaryDirectory() as td:
+            home, repo = Path(td) / "home", Path(td) / "repo"
+            repo.mkdir()
+            m = default_machine_config()
+            m["repos"]["demo"] = {"path": str(repo), "enabled": True}
+            save_machine_config(m, home)
+            r = default_repo_config("demo", "Demo")
+            r["tiers"] = {
+                "steady": {
+                    "name": "Steady",
+                    "prompt_hint": "",
+                    "steps": [
+                        {"agent": "codex", "model": "m1", "effort": "medium", "enabled": True},
+                        {"agent": "dsh", "model": "m2", "effort": "medium", "enabled": True},
+                    ],
+                }
+            }
+            save_repo_config(repo, r)
+
+            seen_agents: list[str] = []
+            captured_reqs: list[RunRequest] = []
+            side_effect_written = [False]
+
+            class _SideEffectAdapter:
+                def __init__(self, name: str, ok_mode: bool = False) -> None:
+                    self.name = name
+                    self.ok_mode = ok_mode
+
+                def resolve_binary(self, override: str = "") -> str:
+                    return f"/bin/{self.name}"
+
+                def probe(self, binary_override: str = "") -> dict[str, Any]:
+                    return {"agent": self.name, "available": True, "binary": f"/bin/{self.name}"}
+
+                def list_models(self, binary_override: str = "") -> list[ModelOption]:
+                    return [ModelOption(id="m1", label="M1", efforts=("medium",))]
+
+                def list_mcps(self, binary_override: str = "") -> list[str]:
+                    return []
+
+                def run(self, req: RunRequest, binary_override: str = "") -> RunResult:
+                    seen_agents.append(self.name)
+                    captured_reqs.append(req)
+                    if callable(req.on_heartbeat_tick):
+                        req.on_heartbeat_tick(60.0)
+                    if self.ok_mode:
+                        return RunResult(True, '{"status":"OK"}', f"s-{self.name}", 0, 0.1)
+                    side_effect_written[0] = True
+                    return RunResult(False, "", f"s-{self.name}", 1, 0.2, "zero_yield_drift", "drift after send")
+
+            ads_fail = {k: _SideEffectAdapter(k, ok_mode=False) for k in ("codex", "dsh", "claude", "agy")}
+            res_abort = exec_tier(
+                repo_root=repo,
+                tier_name="steady",
+                prompt_text="send batch",
+                home_dir=home,
+                adapters=ads_fail,
+                concurrency_wait_seconds=0.0,
+                abort_failover_check=lambda: "outbound_side_effect_detected" if side_effect_written[0] else "",
+            )
+            self.assertFalse(res_abort["ok"])
+            self.assertEqual(seen_agents, ["codex"])  # dsh MUST NOT run after side effect!
+            self.assertIn("failover_aborted", res_abort["summary"])
+
+            # 4. pipeline.py propagates liveness, watch_paths, max_cost_usd & renew_locks into parallel shards
+            captured_reqs.clear()
+            ads_ok = {k: _SideEffectAdapter(k, ok_mode=True) for k in ("codex", "dsh", "claude", "agy")}
+            spec = {
+                "id": "par-live",
+                "tier": "steady",
+                "locks": ["demo-lock"],
+                "liveness": {
+                    "first_event_grace_sec": 180,
+                    "heartbeat_timeout_sec": 150,
+                    "soft_lease_sec": 420,
+                    "lease_extend_sec": 240,
+                    "hard_ceiling_sec": 1200,
+                    "max_steps_without_output": 85,
+                    "max_cost_usd": 1.25,
+                },
+                "steps": [
+                    {
+                        "id": "fanout",
+                        "kind": "parallel",
+                        "tier": "steady",
+                        "max_workers": 2,
+                        "shards": [{"id": "s1", "input": {"k": 1}}, {"id": "s2", "input": {"k": 2}}],
+                        "prompt": "Process shard",
+                    }
+                ],
+            }
+            wf_res = run_workflow_spec(repo_root=repo, spec=spec, home_dir=home, adapters=ads_ok, concurrency_wait_seconds=0.0)
+            self.assertTrue(wf_res["ok"])
+            self.assertEqual(len(captured_reqs), 2)
+            for req in captured_reqs:
+                self.assertEqual(req.first_event_grace_seconds, 180)
+                self.assertEqual(req.idle_timeout_seconds, 150)
+                self.assertEqual(req.soft_lease_seconds, 420)
+                self.assertEqual(req.max_steps_without_output, 85)
+                self.assertAlmostEqual(req.max_cost_usd, 1.25)
+                self.assertTrue(len(req.watch_paths) >= 1)
+
 
 if __name__ == "__main__":
     unittest.main()

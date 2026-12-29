@@ -13,7 +13,7 @@ from typing import Any, Callable, Iterable
 
 @dataclass(frozen=True)
 class StreamEvent:
-    kind: str  # "heartbeat" | "tool_call" | "tool_result" | "error" | "final"
+    kind: str  # "handshake" | "heartbeat" | "tool_call" | "tool_result" | "error" | "final"
     step: int = 0
     tool: str = ""
     args_hash: str = ""
@@ -83,6 +83,7 @@ class StreamMonitor:
         self._on_progress, self._clock, self._lock = on_progress, clock or time.monotonic, threading.Lock()
         self._started = self._last_activity = self._last_progress_at = self._clock()
         self._received_any_event, self._progress_count, self._steps_without_output, self._est_cost_usd = False, 0, 0, 0.0
+        self._last_call_unique = False
         self.last_step, self.last_tool, self._last_sig, self._prev_err_sig = 0, "", "", ""
         self._call_window: deque[str] = deque(maxlen=max(4, int(window_size)))
         self._err_window: deque[bool] = deque(maxlen=self._err_rate_win)
@@ -113,8 +114,9 @@ class StreamMonitor:
     def touch(self, source: str = "stdout") -> None:
         with self._lock:
             now = self._clock()
-            self._last_activity, self._received_any_event = now, True
+            self._last_activity = now
             if source == "disk":
+                self._received_any_event = True
                 self._last_progress_at, self._steps_without_output = now, 0
                 self._progress_count += 1
 
@@ -133,9 +135,12 @@ class StreamMonitor:
         notify: tuple[int, str] | None = None
         with self._lock:
             now = self._clock()
-            self._last_activity, self._received_any_event = now, True
+            self._last_activity = now
             if ev is None or self.stop_reason:
                 return
+            if ev.kind == "handshake":
+                return
+            self._received_any_event = True
             if ev.cost_usd > 0:
                 self._est_cost_usd += float(ev.cost_usd)
                 if self._max_cost_usd > 0.0 and self._est_cost_usd >= self._max_cost_usd:
@@ -148,23 +153,27 @@ class StreamMonitor:
                 tname = (ev.tool or "tool").strip()
                 self.last_tool, notify = tname, (self.last_step, tname)
                 self._steps_without_output += 1
-                if self._rep_lim and ev.args_hash:
+                if ev.args_hash:
                     sig = f"{tname}:{ev.args_hash}"
                     self._last_sig = sig
                     self._call_window.append(sig)
                     win_cnt = sum(1 for s in self._call_window if s == sig)
+                    self._last_call_unique = win_cnt == 1
                     if win_cnt == 1:
                         self._last_progress_at = now
                         self._progress_count += 1
-                    if win_cnt >= self._rep_lim:
+                    if self._rep_lim and win_cnt >= self._rep_lim:
                         self.stop_reason = "loop_detected"
                         self.stop_detail = f"loop detected: repeated '{tname}' with identical args {win_cnt}x in last {len(self._call_window)} calls (step {self.last_step})"
                         return
+                else:
+                    self._last_call_unique = False
                 if self._max_no_out > 0 and self._steps_without_output > self._max_no_out:
                     self.stop_reason, self.stop_detail = "zero_yield_drift", f"zero_yield_drift: {self._steps_without_output} tool steps with zero output growth (last={tname})"
             elif ev.kind == "tool_result":
                 self._err_window.append(bool(ev.is_error))
                 if ev.is_error:
+                    self._last_call_unique = False
                     self._total_err_streak += 1
                     cur_sig = self._last_sig or self.last_tool or "tool"
                     self._same_err_streak = (self._same_err_streak + 1) if cur_sig == self._prev_err_sig else 1
@@ -182,6 +191,9 @@ class StreamMonitor:
                     self._same_err_streak = self._total_err_streak = 0
                     self._prev_err_sig, self._last_progress_at = "", now
                     self._progress_count += 1
+                    if self._last_call_unique:
+                        self._steps_without_output = 0
+                    self._last_call_unique = False
             elif ev.kind == "final":
                 self._same_err_streak = self._total_err_streak = 0
                 self._call_window.clear()

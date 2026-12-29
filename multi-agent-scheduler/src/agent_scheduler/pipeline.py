@@ -66,6 +66,14 @@ def _snapshot_step(ws: RunWorkspace, step_id: str, step_outputs: dict[str, Path]
     return None
 
 
+def _step_liveness_opts(src: dict[str, Any], default_lv: dict[str, Any] | None, default_wp: list[Path], default_mc: float, out_path: Path) -> tuple[dict[str, Any] | None, list[Path], float]:
+    lv = src.get("liveness") if isinstance(src.get("liveness"), dict) else default_lv
+    raw_wp = src.get("watch_paths") if src.get("watch_paths") is not None else default_wp
+    wp = [out_path, *[Path(p) for p in raw_wp if str(p).strip()]]
+    mc = float(src.get("max_cost_usd") if src.get("max_cost_usd") is not None else default_mc)
+    return lv, wp, mc
+
+
 def _resolve_inputs(step: dict[str, Any], step_outputs: dict[str, Path]) -> dict[str, str]:
     out: dict[str, str] = {}
     for dep in step.get("inputs") or []:
@@ -132,6 +140,9 @@ def _execute_task_spec(
     preload_skills = list(task_obj.get("preload_skills") or [])
     task_ctx_files = list(task_obj.get("context_files") or [])
     task_req_mcps = list(task_obj.get("required_mcps") or [])
+    task_liveness = task_obj.get("liveness") if isinstance(task_obj.get("liveness"), dict) else None
+    task_watch_paths = [Path(p) for p in (task_obj.get("watch_paths") or []) if str(p).strip()]
+    task_max_cost_usd = float(task_obj.get("max_cost_usd") or 0.0)
 
     run_id = f"run-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
     ws = prepare_workspace(repo_root=root, run_id=run_id, mode=ws_mode, input_data=task_obj.get("input"), explicit_output_path=task_obj.get("output_path"))
@@ -183,6 +194,9 @@ def _execute_task_spec(
             step_recover = bool(step.get("allow_timeout_recovery", task_recover))
             step_ctx_files = list(step.get("context_files") or task_ctx_files)
             step_req_mcps = list(step.get("required_mcps") if step.get("required_mcps") is not None else task_req_mcps)
+            step_liveness = step.get("liveness") if isinstance(step.get("liveness"), dict) else task_liveness
+            step_watch_paths = [Path(p) for p in (step.get("watch_paths") if step.get("watch_paths") is not None else task_watch_paths) if str(p).strip()]
+            step_max_cost_usd = float(step.get("max_cost_usd") if step.get("max_cost_usd") is not None else task_max_cost_usd)
             step_in_map = _resolve_inputs(step, step_outputs)
 
             if sid in prior_steps:
@@ -250,12 +264,13 @@ def _execute_task_spec(
                             output_contract=last_agent_step.get("output_contract"), step_inputs=_resolve_inputs(last_agent_step, step_outputs),
                             dynamic_vars=ctx_vars, dynamic_context_md=ctx_md, retry_errors=errs, now_utc=now_utc, timezone_name=tz_name,
                         )
+                        retry_lv, retry_wp, retry_mc = _step_liveness_opts(last_agent_step, task_liveness, task_watch_paths, task_max_cost_usd, ws.output_path)
                         re_res = execute_tier_step(
-                            store=store, machine_cfg=m_cfg, repo_cfg=r_cfg, run_id=run_id,
-                            step_id=str(last_agent_step.get("id") or "agent"), tier_name=retry_tier, prompt_text=retry_prompt, ws=ws,
-                            timeout_seconds=timeout_s, retry_index=r_idx, output_contract=last_agent_step.get("output_contract"),
-                            required_mcps=list(last_agent_step.get("required_mcps") or task_req_mcps),
-                            adapters=adapter_map, concurrency_wait_seconds=concurrency_wait_seconds, now_utc=now_utc,
+                            store=store, machine_cfg=m_cfg, repo_cfg=r_cfg, run_id=run_id, step_id=str(last_agent_step.get("id") or "agent"),
+                            tier_name=retry_tier, prompt_text=retry_prompt, ws=ws, timeout_seconds=timeout_s, retry_index=r_idx,
+                            output_contract=last_agent_step.get("output_contract"), required_mcps=list(last_agent_step.get("required_mcps") or task_req_mcps),
+                            adapters=adapter_map, concurrency_wait_seconds=concurrency_wait_seconds,
+                            liveness=retry_lv, watch_paths=retry_wp, max_cost_usd=retry_mc, renew_locks=acquired_locks, now_utc=now_utc,
                         )
                         if not re_res["ok"]:
                             continue
@@ -291,7 +306,9 @@ def _execute_task_spec(
                     store=store, machine_cfg=m_cfg, repo_cfg=r_cfg, run_id=run_id, step_id=sid, tier_name=step_tier,
                     prompt_text=assembled, ws=ws, timeout_seconds=step_to, forbid_agents=forbid, required_mcps=step_req_mcps,
                     output_contract=step.get("output_contract"), adapters=adapter_map, concurrency_wait_seconds=concurrency_wait_seconds,
-                    kind=kind, allow_timeout_recovery=step_recover, idle_timeout_seconds=step_idle_s, now_utc=now_utc,
+                    kind=kind, allow_timeout_recovery=step_recover, idle_timeout_seconds=step_idle_s,
+                    liveness=step_liveness, watch_paths=[ws.output_path, *step_watch_paths], max_cost_usd=step_max_cost_usd,
+                    renew_locks=acquired_locks, now_utc=now_utc,
                 )
                 if not a_res["ok"]:
                     return _finalize_failure(store, r_cfg, root, ws, run_id, repo_id, task_id, str(a_res.get("error") or "agent step failed"), step_summaries, t0, now_utc, final_status=str(a_res.get("status") or "failed"))
@@ -340,11 +357,11 @@ def _execute_task_spec(
                             except Exception:
                                 pass
 
-                    sh_tier = str(sh.get("tier") or step_tier)
-                    sh_to = int(sh.get("timeout_seconds") or step.get("timeout_seconds") or timeout_s)
+                    sh_tier, sh_to = str(sh.get("tier") or step_tier), int(sh.get("timeout_seconds") or step.get("timeout_seconds") or timeout_s)
                     sh_idle = int(sh["idle_timeout_seconds"]) if isinstance(sh.get("idle_timeout_seconds"), int) else step_idle_s
                     sh_skills = list(sh.get("preload_skills") if sh.get("preload_skills") is not None else (step.get("preload_skills") or preload_skills))
                     sh_mcps = list(sh.get("required_mcps") if sh.get("required_mcps") is not None else step_req_mcps)
+                    sh_liveness, sh_watch, sh_max_cost = _step_liveness_opts(sh, step_liveness, step_watch_paths, step_max_cost_usd, sh_ws.output_path)
                     tier_hint = str(((r_cfg.get("tiers") or {}).get(sh_tier) or {}).get("prompt_hint") or "")
                     p_txt = build_prompt(
                         base_prompt=base_p, ws=sh_ws, tier_prompt_hint=tier_hint, preload_skills=sh_skills,
@@ -363,7 +380,8 @@ def _execute_task_spec(
                             output_contract=step.get("output_contract"), adapters=adapter_map,
                             concurrency_wait_seconds=concurrency_wait_seconds, kind="parallel",
                             allow_timeout_recovery=step_recover, idle_timeout_seconds=sh_idle,
-                            progress_callback=lambda _: _emit_par_prog(), now_utc=now_utc,
+                            liveness=sh_liveness, watch_paths=sh_watch, max_cost_usd=sh_max_cost,
+                            renew_locks=acquired_locks, progress_callback=lambda _: _emit_par_prog(), now_utc=now_utc,
                         )
                     finally:
                         with prog_lock:
@@ -394,6 +412,8 @@ def _execute_task_spec(
                     ctx_md=ctx_md, timeout_s=timeout_s, step_idle_s=step_idle_s, step_recover=step_recover, tz_name=tz_name,
                     base_env=base_env, prior_steps=prior_steps, adapter_map=adapter_map,
                     concurrency_wait_seconds=concurrency_wait_seconds, now_utc=now_utc, try_parse_json=_try_parse_json,
+                    step_liveness=step_liveness, step_watch_paths=step_watch_paths, step_max_cost_usd=step_max_cost_usd,
+                    renew_locks=acquired_locks,
                 )
                 if not rel_res["ok"]:
                     return _finalize_failure(store, r_cfg, root, ws, run_id, repo_id, task_id, str(rel_res["error"]), step_summaries, t0, now_utc)

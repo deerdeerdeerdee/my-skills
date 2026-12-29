@@ -163,12 +163,7 @@ def scaffold_workflow(pattern: str, *, workflow_id: str = "") -> dict[str, Any]:
 
 
 def validate_workflow_spec(
-    spec: dict[str, Any],
-    *,
-    repo_root: Path,
-    machine_cfg: dict[str, Any],
-    repo_cfg: dict[str, Any],
-    adapters: dict[str, AgentAdapter] | None = None,
+    spec: dict[str, Any], *, repo_root: Path, machine_cfg: dict[str, Any], repo_cfg: dict[str, Any], adapters: dict[str, AgentAdapter] | None = None,
 ) -> dict[str, Any]:
     """0-Token pre-flight static validator for workflow specs (--dry-run and pre-run gate)."""
     errors: list[str] = []
@@ -314,33 +309,14 @@ def validate_workflow_spec(
 
 
 def run_relay_step(
-    *,
-    step: dict[str, Any],
-    sid: str,
-    base_prompt: str,
-    store: SchedulerStore,
-    m_cfg: dict[str, Any],
-    r_cfg: dict[str, Any],
-    ws: RunWorkspace,
-    run_id: str,
-    default_tier: str,
-    escalate_tier: str,
-    preload_skills: list[str],
-    step_ctx_files: list[str],
-    step_req_mcps: list[str],
-    step_in_map: dict[str, str],
-    ctx_vars: dict[str, Any],
-    ctx_md: str,
-    timeout_s: int,
-    step_idle_s: int | None,
-    step_recover: bool,
-    tz_name: str,
-    base_env: dict[str, str],
-    prior_steps: dict[str, dict[str, Any]],
-    adapter_map: dict[str, AgentAdapter],
-    concurrency_wait_seconds: float | None,
-    now_utc: Any,
-    try_parse_json: Any,
+    *, step: dict[str, Any], sid: str, base_prompt: str, store: SchedulerStore, m_cfg: dict[str, Any], r_cfg: dict[str, Any],
+    ws: RunWorkspace, run_id: str, default_tier: str, escalate_tier: str, preload_skills: list[str],
+    step_ctx_files: list[str], step_req_mcps: list[str], step_in_map: dict[str, str], ctx_vars: dict[str, Any],
+    ctx_md: str, timeout_s: int, step_idle_s: int | None, step_recover: bool, tz_name: str,
+    base_env: dict[str, str], prior_steps: dict[str, dict[str, Any]], adapter_map: dict[str, AgentAdapter],
+    concurrency_wait_seconds: float | None, now_utc: Any, try_parse_json: Any,
+    step_liveness: dict[str, Any] | None = None, step_watch_paths: list[Path] | None = None,
+    step_max_cost_usd: float = 0.0, renew_locks: list[str] | None = None,
 ) -> dict[str, Any]:
     """Execute a serial relay step with 5-field handoff gate, retry/escalation, and early DONE_ALL exit."""
     step_tier = str(step.get("tier") or default_tier)
@@ -397,12 +373,16 @@ def run_relay_step(
                 dynamic_vars={**ctx_vars, "baton_id": b_id, "baton_index": b_idx, "baton_total": len(raw_batons)},
                 dynamic_context_md=ctx_md, retry_errors=gate_errs, timeout_seconds=b_to, now_utc=now_utc, timezone_name=tz_name,
             )
+            b_liveness = baton.get("liveness") if isinstance(baton.get("liveness"), dict) else step_liveness
+            b_watch = [b_ws.output_path, *[Path(p) for p in (baton.get("watch_paths") if baton.get("watch_paths") is not None else (step_watch_paths or [])) if str(p).strip()]]
+            b_max_cost = float(baton.get("max_cost_usd") if baton.get("max_cost_usd") is not None else step_max_cost_usd)
             baton_res = execute_tier_step(
                 store=store, machine_cfg=m_cfg, repo_cfg=r_cfg, run_id=run_id, step_id=b_key,
                 tier_name=try_tier, prompt_text=b_prompt, ws=b_ws, timeout_seconds=b_to, retry_index=r_idx,
                 required_mcps=b_mcps, output_contract=step.get("output_contract"), adapters=adapter_map,
                 concurrency_wait_seconds=concurrency_wait_seconds, kind="relay", allow_timeout_recovery=step_recover,
                 idle_timeout_seconds=b_idle,
+                liveness=b_liveness, watch_paths=b_watch, max_cost_usd=b_max_cost, renew_locks=renew_locks,
                 progress_callback=lambda lbl, bi=b_idx, bt=len(raw_batons): store.update_run_progress(run_id, f"接力 {sid}：第 {bi}/{bt} 棒 · {lbl}"),
                 now_utc=now_utc,
             )

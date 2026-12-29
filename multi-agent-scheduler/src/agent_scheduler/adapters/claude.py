@@ -115,6 +115,8 @@ class ClaudeAdapter:
         if not isinstance(ev, dict):
             return None
         etype = str(ev.get("type") or "").lower()
+        if etype == "system" and str(ev.get("subtype") or "").lower() in ("init", "hook_started", "hook_response", ""):
+            return StreamEvent(kind="handshake")
         if etype == "assistant":
             blocks = ((ev.get("message") or {}).get("content") or []) if isinstance(ev.get("message"), dict) else []
             for blk in blocks:
