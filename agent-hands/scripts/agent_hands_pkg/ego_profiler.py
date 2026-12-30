@@ -237,8 +237,13 @@ def probe_driver_capability_matrix() -> dict[str, Any]:
             "named_session_isolation": True,
             "explicit_session_teardown": "via --session + process-tree JobObject + temp-tab close",
             "triple_verify_capable": True,
-            "unattended_graduation_status": "H1_unit_verified_H3_live_pilot_pending",
-            "notes": "Non-Space-0 work spaces; never closes Space 0 or pre-existing user tabs.",
+            "unattended_graduation_status": "H3_live_whatsapp_graduated_other_channels_prefill_only",
+            "notes": (
+                "Non-Space-0 work spaces; never closes Space 0 or pre-existing user tabs. "
+                "H3 live-verified on web.whatsapp.com (last-wid-md identity, #main header anchor, "
+                "composer SHA-256, narrow-viewport Enter fallback, 2026 tail-out/aria-label bubble confirmation, "
+                "JobObject stop-hand fencing, and out-of-band ephemeral tab reap)."
+            ),
         }
     )
 

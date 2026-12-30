@@ -815,3 +815,51 @@ def evaluate_pre_tool_use_guard(
             }
 
     return {"decision": "allow", "reason": "observe_or_prefill_permitted"}
+
+
+def mark_queue_item_pending_reconcile(
+    item: dict[str, Any],
+    *,
+    action_id: str,
+    idempotency_key: str,
+    reason: str = "v2_inflight_or_unknown_reconcile_guard",
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Transition a business queue item into `pending_reconcile` with v1 rollback double-send immunity.
+
+    Unmodified v1 queue evaluators treat items as executable whenever (`approved_by` and `approved_at`)
+    are present OR `status == 'approved'`. Therefore entering `pending_reconcile` MUST both set
+    `status = 'pending_reconcile'` AND archive/strip `approved_by`/`approved_at` so an emergency
+    rollback to v1 cannot re-dispatch an in-flight or `unknown` action.
+    """
+    out = dict(item)
+    ts = to_iso_utc(now_utc)
+    if out.get("approved_by") and not out.get("v2_prev_approved_by"):
+        out["v2_prev_approved_by"] = out.get("approved_by")
+    if out.get("approved_at") and not out.get("v2_prev_approved_at"):
+        out["v2_prev_approved_at"] = out.get("approved_at")
+    out.pop("approved_by", None)
+    out.pop("approved_at", None)
+    out["status"] = "pending_reconcile"
+    out["v2_action_id"] = str(action_id)
+    out["v2_idempotency_key"] = str(idempotency_key)
+    out["v2_pending_reconcile_at_utc"] = ts
+    out["v2_pending_reconcile_reason"] = str(reason)
+    return out
+
+
+def restore_queue_item_after_human_not_performed(
+    item: dict[str, Any],
+    *,
+    operator: str = "boss",
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Re-enable a `pending_reconcile` queue item ONLY after explicit human `force_mark_not_performed`."""
+    out = dict(item)
+    ts = to_iso_utc(now_utc)
+    out["status"] = "approved"
+    out["approved_by"] = out.pop("v2_prev_approved_by", None) or operator
+    out["approved_at"] = out.pop("v2_prev_approved_at", None) or ts
+    out["v2_human_reapproved_by"] = operator
+    out["v2_human_reapproved_at_utc"] = ts
+    return out

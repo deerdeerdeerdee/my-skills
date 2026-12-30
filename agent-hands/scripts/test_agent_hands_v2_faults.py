@@ -1389,5 +1389,160 @@ class TestShadowNotificationBus(unittest.TestCase):
             self.assertEqual(payload["consumer_id"], "mcp-test")
 
 
+class TestH3WhatsAppAdapterMouseTakeoverAndV1RollbackGuard(unittest.TestCase):
+    """Unit coverage for H3 live-pilot additions: mouse takeover guard, WhatsApp triple-verify, and v1 rollback immunity."""
+
+    def test_explicit_assist_mouse_takeover_halts_dispatch(self) -> None:
+        from agent_hands_pkg.win_health import ExplicitAssistTakeoverGuard
+
+        pos = [(500, 400)]
+        tick = [10000]
+        guard = ExplicitAssistTakeoverGuard(
+            target_hwnd=12345,
+            tolerance_px=12,
+            cursor_fn=lambda: pos[0],
+            last_input_fn=lambda: tick[0],
+            foreground_fn=lambda: 12345,
+        )
+        # Stationary -> allowed
+        self.assertFalse(guard.check_takeover()["takeover_detected"])
+        # Small jitter within tolerance -> still allowed
+        pos[0] = (505, 404)
+        self.assertFalse(guard.check_takeover()["takeover_detected"])
+        # Genuine mouse move >= 12px -> immediate halt
+        pos[0] = (540, 430)
+        tick[0] = 10150
+        chk = guard.check_takeover()
+        self.assertTrue(chk["takeover_detected"])
+        self.assertEqual(chk["error_code"], "human_mouse_takeover_detected")
+        self.assertTrue(guard.halted)
+        # Once halted, stays halted
+        pos[0] = (500, 400)
+        self.assertTrue(guard.check_takeover()["takeover_detected"])
+
+    def test_whatsapp_triple_verify_identity_recipient_and_draft_hash(self) -> None:
+        from agent_hands_pkg.commit_gate import compute_text_sha256
+        from agent_hands_pkg.whatsapp_ego_adapter import (
+            WhatsAppEgoAdapter,
+            identity_matches_hint,
+            normalize_wa_identity,
+            recipient_matches_anchor,
+        )
+
+        self.assertEqual(normalize_wa_identity('"8613032859610:4@c.us"'), "8613032859610")
+        self.assertTrue(identity_matches_hint("8613032859610", "+86 130 3285 9610"))
+        self.assertFalse(identity_matches_hint("8613032859610", "+1 555 000 9999"))
+        self.assertTrue(
+            recipient_matches_anchor(
+                "@jackpengjj1 (自己) 给自己发消息",
+                ["@jackpengjj1", "(自己)"],
+                "输入要向“@jackpengjj1”发送的消息",
+                "@jackpengjj1",
+            )
+        )
+        self.assertTrue(
+            recipient_matches_anchor(
+                "@jackpengjj1 (自己) 给自己发消息",
+                ["@jackpengjj1", "(自己)"],
+                "",
+                "self:@jackpengjj1",
+            )
+        )
+
+        approved = "FOB Shenzhen USD 62/set for 30 sets."
+        sha = compute_text_sha256(approved)
+        base_dom = {
+            "logged_in": True,
+            "qr_visible": False,
+            "last_wid_md": '"8613032859610:4@c.us"',
+            "header_text": "@jackpengjj1 (自己) 给自己发消息",
+            "header_spans": ["@jackpengjj1", "(自己)"],
+            "composer_aria": "输入要向“@jackpengjj1”发送的消息",
+            "composer_text": approved,
+        }
+        ok_res = WhatsAppEgoAdapter.build_triple_verify_result(
+            base_dom,
+            expected_identity_hint="8613032859610",
+            target_ref="@jackpengjj1",
+            expected_content_sha256=sha,
+        )
+        self.assertTrue(ok_res["ok"])
+
+        # Wrong account
+        wrong_id = WhatsAppEgoAdapter.build_triple_verify_result(
+            base_dom,
+            expected_identity_hint="15550009999",
+            target_ref="@jackpengjj1",
+            expected_content_sha256=sha,
+        )
+        self.assertFalse(wrong_id["ok"])
+        self.assertFalse(wrong_id["logged_in_identity_ok"])
+
+        # QR / not logged in
+        qr_res = WhatsAppEgoAdapter.build_triple_verify_result(
+            {**base_dom, "logged_in": False, "qr_visible": True},
+            expected_identity_hint="8613032859610",
+            target_ref="@jackpengjj1",
+            expected_content_sha256=sha,
+        )
+        self.assertFalse(qr_res["ok"])
+        self.assertEqual(qr_res["error_code"], "not_logged_in_or_qr_required")
+
+        # Recipient switched
+        switched = WhatsAppEgoAdapter.build_triple_verify_result(
+            {**base_dom, "header_text": "Other Buyer Co", "header_spans": ["Other Buyer Co"], "composer_aria": ""},
+            expected_identity_hint="8613032859610",
+            target_ref="@jackpengjj1",
+            expected_content_sha256=sha,
+        )
+        self.assertFalse(switched["ok"])
+        self.assertFalse(switched["recipient_anchor_ok"])
+
+        # Draft tampered by 1 character
+        tampered = WhatsAppEgoAdapter.build_triple_verify_result(
+            {**base_dom, "composer_text": "FOB Shenzhen USD 26/set for 30 sets."},
+            expected_identity_hint="8613032859610",
+            target_ref="@jackpengjj1",
+            expected_content_sha256=sha,
+        )
+        self.assertFalse(tampered["ok"])
+        self.assertFalse(tampered["draft_content_hash_ok"])
+
+    def test_pending_reconcile_strips_v1_approval_and_restores_cleanly(self) -> None:
+        from agent_hands_pkg.commit_gate import (
+            mark_queue_item_pending_reconcile,
+            restore_queue_item_after_human_not_performed,
+        )
+
+        orig = {
+            "lead_id": "R-999",
+            "channel": "whatsapp",
+            "status": "approved",
+            "approved_by": "boss",
+            "approved_at": "2026-12-30T10:00:00Z",
+        }
+        hardened = mark_queue_item_pending_reconcile(
+            orig,
+            action_id="act_123",
+            idempotency_key="ft:R-999:wa:d0:1",
+        )
+        self.assertEqual(hardened["status"], "pending_reconcile")
+        self.assertNotIn("approved_by", hardened)
+        self.assertNotIn("approved_at", hardened)
+        self.assertEqual(hardened["v2_prev_approved_by"], "boss")
+        self.assertEqual(hardened["v2_action_id"], "act_123")
+
+        # Simulate unmodified v1 approval predicate: MUST evaluate False!
+        v1_approved_ok = bool(hardened.get("approved_by") and hardened.get("approved_at")) or (
+            str(hardened.get("status") or "").strip().lower() == "approved"
+        )
+        self.assertFalse(v1_approved_ok)
+
+        restored = restore_queue_item_after_human_not_performed(hardened, operator="boss")
+        self.assertEqual(restored["status"], "approved")
+        self.assertEqual(restored["approved_by"], "boss")
+        self.assertEqual(restored["approved_at"], "2026-12-30T10:00:00Z")
+
+
 if __name__ == "__main__":
     unittest.main()

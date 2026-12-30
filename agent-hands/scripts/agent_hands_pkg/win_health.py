@@ -565,3 +565,129 @@ def post_close_and_verify_window(
         "hwnd": h,
         "class_name": cls_name,
     }
+
+
+def get_cursor_pos() -> tuple[int, int] | None:
+    """Return current screen cursor coordinates (x, y) via Win32 GetCursorPos."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    pt = wintypes.POINT()
+    if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+        return (int(pt.x), int(pt.y))
+    return None
+
+
+def get_last_input_tick_ms() -> int | None:
+    """Return Win32 GetLastInputInfo dwTime tick (ms) for real user mouse/keyboard input."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+    lii = LASTINPUTINFO()
+    lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+    if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+        return int(lii.dwTime)
+    return None
+
+
+def get_foreground_hwnd() -> int:
+    if sys.platform != "win32":
+        return 0
+    import ctypes
+
+    return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+
+
+class ExplicitAssistTakeoverGuard:
+    """Detect real human mouse/keyboard takeover during explicit_assist and halt dispatch immediately."""
+
+    def __init__(
+        self,
+        *,
+        target_hwnd: int = 0,
+        tolerance_px: int = 12,
+        cursor_fn: Callable[[], tuple[int, int] | None] | None = None,
+        last_input_fn: Callable[[], int | None] | None = None,
+        foreground_fn: Callable[[], int] | None = None,
+    ) -> None:
+        self.target_hwnd = int(target_hwnd or 0)
+        self.tolerance_px = max(1, int(tolerance_px))
+        self.cursor_fn = cursor_fn or get_cursor_pos
+        self.last_input_fn = last_input_fn or get_last_input_tick_ms
+        self.foreground_fn = foreground_fn or get_foreground_hwnd
+        self.baseline_cursor: tuple[int, int] | None = None
+        self.baseline_input_tick: int | None = None
+        self.halted: bool = False
+        self.halt_reason: str = ""
+        self.capture_baseline()
+
+    def capture_baseline(self) -> dict[str, Any]:
+        """Record baseline cursor position and OS input tick before an agent dispatch step."""
+        self.baseline_cursor = self.cursor_fn()
+        self.baseline_input_tick = self.last_input_fn()
+        return {
+            "baseline_cursor": list(self.baseline_cursor) if self.baseline_cursor else None,
+            "baseline_input_tick": self.baseline_input_tick,
+        }
+
+    def check_takeover(self) -> dict[str, Any]:
+        """Check whether the user moved the mouse or pressed a key since the baseline."""
+        if self.halted:
+            return {
+                "takeover_detected": True,
+                "error_code": "human_mouse_takeover_detected",
+                "reason": self.halt_reason or "already_halted",
+            }
+        cur_pos = self.cursor_fn()
+        cur_tick = self.last_input_fn()
+        fg = int(self.foreground_fn() or 0)
+
+        delta_px = 0
+        cursor_moved = False
+        if self.baseline_cursor is not None and cur_pos is not None:
+            dx = abs(int(cur_pos[0]) - int(self.baseline_cursor[0]))
+            dy = abs(int(cur_pos[1]) - int(self.baseline_cursor[1]))
+            delta_px = max(dx, dy)
+            if delta_px >= self.tolerance_px:
+                cursor_moved = True
+
+        input_advanced = False
+        if self.baseline_input_tick is not None and cur_tick is not None:
+            if int(cur_tick) != int(self.baseline_input_tick):
+                input_advanced = True
+
+        if cursor_moved or input_advanced:
+            self.halted = True
+            reason_parts: list[str] = []
+            if cursor_moved:
+                reason_parts.append(f"cursor_moved_{delta_px}px")
+            if input_advanced:
+                reason_parts.append(f"last_input_tick_advanced:{self.baseline_input_tick}->{cur_tick}")
+            self.halt_reason = "+".join(reason_parts)
+            return {
+                "takeover_detected": True,
+                "error_code": "human_mouse_takeover_detected",
+                "reason": self.halt_reason,
+                "baseline_cursor": list(self.baseline_cursor) if self.baseline_cursor else None,
+                "current_cursor": list(cur_pos) if cur_pos else None,
+                "delta_px": delta_px,
+                "baseline_input_tick": self.baseline_input_tick,
+                "current_input_tick": cur_tick,
+                "foreground_hwnd": fg,
+                "target_hwnd": self.target_hwnd,
+            }
+
+        return {
+            "takeover_detected": False,
+            "delta_px": delta_px,
+            "current_cursor": list(cur_pos) if cur_pos else None,
+            "current_input_tick": cur_tick,
+            "foreground_hwnd": fg,
+        }
