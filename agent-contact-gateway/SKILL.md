@@ -9,9 +9,10 @@ description: >-
   spend caps. Use when finding decision-makers by company domain, enriching work
   emails, checking live Apollo/Hunter/Monid quotas, pulling free Reddit/TikTok/YouTube/X
   community pain points, or mounting contact-gateway MCP across hosts. Do NOT use
-  for general web search or HTML/PDF scraping (use agent-web-gateway), logged-in
-  browser writes or IM (use ego-browser), or full video frame/OCR learning (use
-  video2agent-cli).
+  for general web search or HTML/PDF scraping (use agent-web-gateway),
+  multi-perspective research synthesis reports (use deep-research), logged-in
+  browser writes or IM (route via agent-hands to ego-browser), or full video
+  frame/OCR learning (use video2agent-cli).
 license: MIT
 ---
 

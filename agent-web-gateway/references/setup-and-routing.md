@@ -17,7 +17,7 @@ All machine-wide configuration, secrets, and state live strictly in `$WEB_GATEWA
 | `gw_search` (`general`) | `keenable` -> `langsearch` -> `tavily` -> `serper` -> `jina_search` -> `firecrawl_search` -> `deepseek` | Post-search URL & `site:`/`filetype:` fidelity gate; limit-decoupled 7d cache |
 | `gw_search` (`google_serp`) | `keenable` -> `serper` -> `langsearch` -> `tavily` -> `firecrawl_search` -> `deepseek` | True `market` (`gl`/`country`) forwarded to Serper/Firecrawl and reported honestly in `meta.market_applied` |
 | `gw_search` (`company_verify`) | `keenable` -> `serper` -> `langsearch` -> `deepseek` -> `tavily` | Entity & official domain lookup |
-| `gw_search` (`zh_supply`) | `deepseek` -> `bocha` -> `keenable` -> `langsearch` -> `tavily` | Chinese supply, 1688, and official CN verification |
+| `gw_search` (`zh_supply`) | `deepseek` -> `bocha` -> `keenable` -> `langsearch` -> `tavily` | Chinese supply, domestic wholesale portals, and official CN verification |
 | `gw_search` (`lookalike`) | `exa_similar` -> `keenable` -> `tavily` -> `deepseek` | Semantic company similarity (Exa `one_time` auto-drains on exhaustion) |
 | `gw_search` (`it_docs` / `science` / `news`) | `keenable` -> `langsearch` -> (`serper`/`jina_search`) -> `tavily` -> `deepseek` | True `recency` (`day`/`week`/`month`/`year`) passthrough |
 | `gw_fetch` (`balanced`, default) | `python_l1` -> `jina_l2` -> `keenable_fetch` -> `brightdata_fetch` -> `firecrawl_scrape` | `35s` wall-clock ceiling; `deepseek_fetch` excluded from default overseas cascade; negative cache for dead hosts/404/CF |
@@ -42,7 +42,7 @@ All channels below are pre-wired in `channels.defaults.yaml` and silently skippe
 | `brightdata_fetch` | `BRIGHTDATA_API_TOKEN` | `monthly_utc` · `5,000/mo` | Heavy anti-bot/JS rendering fallback |
 | `bocha` | `BOCHA_API_KEY` | `one_time` · trial package | Optional Chinese (`zh_supply`) search backup alongside DeepSeek |
 | `exa` / `exa_similar` | `EXA_API_KEY` | `one_time` · starter grant | Semantic lookalike (auto-drains permanently when empty) |
-| `deepseek` | `DEEPSEEK_API_KEY` | `metered_monthly_cap` · `¥0.005/call` (`¥20/mo`) | Primary `zh_supply` (1688) & `detail="research"` summaries |
+| `deepseek` | `DEEPSEEK_API_KEY` | `metered_monthly_cap` · `¥0.005/call` (`¥20/mo`) | Primary `zh_supply` (CN wholesale/supply) & `detail="research"` summaries |
 
 ## 4. Zero-Code Custom Channel Onboarding Example (`~/.web-gateway/channels.yaml`)
 

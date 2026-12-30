@@ -1,20 +1,20 @@
 ---
 name: agent-web-gateway
 description: >-
-  Set up, operate, diagnose, or extend the unified global web-gateway CLI and
-  concurrent 5-tool stdio MCP server (gw_search, gw_fetch, gw_map,
-  gw_maps_search, gw_quota_status) across projects, machines, and agent hosts
-  (Antigravity, Claude Code, Codex, DeepSeek Harness) for capability-routed
-  multi-provider search, HTML/PDF-to-Markdown & branding extraction, site-map
-  discovery, declarative zero-code free-tier channel onboarding, fidelity
-  verification, delta-safe budgets, and compressed SQLite WAL caching. Use when
-  installing or upgrading web-gateway, mounting MCP configs across hosts,
-  adding or retiring free search/fetch channels via channels.yaml, calibrating
-  quotas, purging corrupt caches, or troubleshooting proxy/Fake-IP fetch
-  failures. Do NOT use for full multi-perspective research synthesis reports
-  (use deep-research), logged-in interactive browser workflows (use ego-browser
-  or agent-browser), video transcription/OCR (use video2agent-cli), or
-  scheduled background cron jobs (use multi-agent-scheduler).
+  Unified global web-gateway CLI and concurrent 5-tool stdio MCP (`gw_search`,
+  `gw_fetch`, `gw_map`, `gw_maps_search`, `gw_quota_status`) across Antigravity,
+  Claude Code, Codex, and DeepSeek Harness for multi-provider search,
+  HTML/PDF-to-Markdown & branding extraction, site-map discovery, zero-code
+  free-tier channels, fidelity checks, delta-safe budgets, and SQLite WAL
+  caching. Use when running static web search, HTML/PDF scraping,
+  site-map/branding extraction, installing/upgrading web-gateway, mounting MCP
+  configs, managing `channels.yaml`, calibrating quotas, purging caches, or
+  debugging proxy/Fake-IP fetch failures. Do NOT use for multi-perspective
+  synthesis reports (use `deep-research`), B2B contact/email enrichment (use
+  `agent-contact-gateway`), interactive browser/DOM or logged-in flows (route
+  via `agent-hands` to `agent-browser` or `ego-browser`), video
+  transcription/OCR (use `video2agent-cli`), or cron jobs (use
+  `multi-agent-scheduler`).
 license: Apache-2.0
 ---
 

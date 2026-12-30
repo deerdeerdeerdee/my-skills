@@ -10,9 +10,10 @@ description: >-
   verifying `.STEP` geometry, generating zero-client-ID factory blueprints
   (`.STEP`/`.DXF`/A4 PDF), or creating buyer-facing 3D PBR interactive web
   previews (`noindex` self-hosted HTML) and 2D/3D review PDFs paired with AI
-  photoreal concept visuals (`media-forge`). Do NOT use when the user explicitly
-  requests operating a licensed commercial desktop CAD suite (SolidWorks, NX,
-  Creo, CATIA, Fusion) or pure 2D image/video work with no CAD geometry.
+  photoreal concept visuals (`media-forge`). Do NOT use when operating a
+  licensed commercial desktop CAD GUI suite (SolidWorks, NX, Creo, CATIA,
+  Fusion — route via `agent-hands` to `cua-driver`) or for pure 2D image/video
+  generation and editing with no CAD geometry (use `media-forge`).
 ---
 
 # CAD Forge (`cad-forge` / `cadf`) — Cross-Agent Dual-Audience 2D/3D Studio

@@ -1,18 +1,20 @@
 ---
 name: agent-hands
 description: >-
-  Route browser, desktop GUI, and human-gate actions across 6 vendor-agnostic
+  Top-level router for browser, desktop GUI, and human-gate actions across 6
   capability slots (`cap:web-public-batch`, `cap:web-trusted-warm`,
   `cap:web-account-im`, `cap:desktop-background-observe`,
-  `cap:desktop-active-assist`, `cap:human-gate-ondemand`)
-  using machine-local `~/.agent-hands/config.json`, Chrome profile allowlists,
-  zero-dependency soft probing, and detached warm-window launch. Use when
-  choosing a browser/profile/driver, launching an on-demand verification window,
-  diagnosing missing browser/MCP setup on a new machine, or adapting a repo to
-  capability-based routing. Do NOT use for static web search/scraping (use
-  `agent-web-gateway`), B2B email enrichment (use `agent-contact-gateway`),
-  video transcription (use `video2agent-cli`), or cron scheduling (use
-  `multi-agent-scheduler`).
+  `cap:desktop-active-assist`, `cap:human-gate-ondemand`) via
+  `~/.agent-hands/config.json`, Chrome profile allowlists, soft probing, and
+  detached warm windows. Browser split: `chrome-devtools-plugin` for
+  frontend/network/LCP/cookie/a11y debugging; `agent-browser` for `localhost` QA
+  and stateless public-web automation (`cap:web-public-batch`); `ego-browser`
+  only for user-logged-in sessions/personal context (`cap:web-account-im`). Use
+  when choosing a browser/profile/driver, launching a warm window, diagnosing
+  host setup, or adopting capability routing. Do NOT use for static web
+  search/scraping (use `agent-web-gateway`), B2B email enrichment (use
+  `agent-contact-gateway`), video OCR/transcription (use `video2agent-cli`), or
+  cron jobs (use `multi-agent-scheduler`).
 ---
 
 # Agent Hands — Browser & Desktop Capability Router
@@ -23,9 +25,9 @@ description: >-
 
 | Capability | Purpose | Interactive Mode | Headless / Scheduled Mode | Guardrail |
 | --- | --- | --- | --- | --- |
-| `cap:web-public-batch` | Public JS directories, Maps sweeps, simple web forms, site QA | `agent-browser` + real system Chrome (`--executable-path`) | Same (stateless, no profile) | Avoid Chrome-for-Testing on Turnstile/hCaptcha; never claim account locks |
+| `cap:web-public-batch` | `localhost` web-app QA, public JS directories, Maps sweeps, unauthenticated web forms | `agent-browser` + real system Chrome (`--executable-path`) | Same (stateless, no profile) | Avoid Chrome-for-Testing on Turnstile/hCaptcha; never claim account locks |
 | `cap:web-trusted-warm` | Turnstile/hCaptcha-heavy sites, strict anti-bot portals, bottom-Z-order logged-in `Default` Chrome window | `agent-hands open-warm` (allowlisted Chrome profile) + host Computer-Use MCP bound by exact `(pid, window_id)` | Opt-in (`allow_headless_readonly_fallback: true`): launch allowlisted Chrome window pushed to `HWND_BOTTOM` (`open-warm --background`), operate strictly in background-only UIA mode (`allow_foreground: false`), close ONLY `new_window_ids` | Never touch forbidden profiles; never steal foreground focus in headless runs; auto-close temp window on completion or real CAPTCHA |
-| `cap:web-account-im` | Persistent logged-in accounts & IM (1688, WA, LinkedIn/IG/FB, mail) | Configured provider (`ego-lite` or dedicated `chrome-profile`, fallback `cap:web-trusted-warm`) | Same (serialized, agents may freely open/restore tabs and close only own temp tabs) | Hold `resource:account-im`; never mix public forms or sweep CAPTCHAs here; when provider is `ego-lite` and live JS/Node API syntax is needed, run `ego-browser skill` directly |
+| `cap:web-account-im` | Persistent logged-in accounts & IM (B2B portals, IM, social accounts, webmail) | Configured provider (`ego-lite` or dedicated `chrome-profile`, fallback `cap:web-trusted-warm`) | Same (serialized, agents may freely open/restore tabs and close only own temp tabs) | Hold `resource:account-im`; never mix public forms or sweep CAPTCHAs here; when provider is `ego-lite` and live JS/Node API syntax is needed, run `ego-browser skill` directly |
 | `cap:desktop-background-observe` | Non-focus-stealing background Computer Use (UIA tree reads, background Chrome windows, visible desktop IM windows) | Host-mounted Computer-Use MCP bound by exact `(pid, window_id)` (`background_only: true`, `allow_foreground: false`) | **Allowed (`background_only: true`, `allow_foreground: false`)** | Never switch to foreground input or steal the user's mouse; if a control refuses background delivery, stop cleanly or fall back to browser |
 | `cap:desktop-active-assist` | User explicitly asks to operate their active foreground window or native desktop app | Host-mounted Computer-Use / Desktop GUI MCP bound strictly by unique `(pid, window_id)` | **Denied (`allowed: false`)** | Never guess profiles/windows; headless jobs may never grab foreground focus |
 | `cap:human-gate-ondemand` | Genuine login, QR scan, 2FA, or interactive CAPTCHA | On-demand detached warm Chrome window (`<= max_tabs`), never auto-closes on idle | `queue-only` (`keep_tabs_on_block: false`) | Never leave overnight zombie verification tabs in shared spaces |

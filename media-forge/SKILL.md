@@ -9,8 +9,10 @@ description: >-
   Use whenever generating, editing, de-watermarking, cropping real factory shots,
   building OEM logo mockups, RFQ visual one-pagers, site hero kits, QC comparisons,
   auditing, or batch-producing product visuals, demos, social cards, or clips across
-  any repository. Do NOT use for video transcription/OCR learning (`video2agent-cli`),
-  static web scraping (`agent-web-gateway`), or pure text/code tasks.
+  any repository. Do NOT use for parametric 2D/3D CAD modeling or `.STEP`/`.DXF`
+  blueprints (use `cad-forge`), video transcription/OCR learning (use
+  `video2agent-cli`), static web scraping (use `agent-web-gateway`), or pure
+  text/code tasks.
 ---
 
 # Media Forge v2.0 (`mf`) — Cross-Agent Visual Production Engine
@@ -44,7 +46,7 @@ description: >-
 
 Combine 5 orthogonal axes directly—or start from a `--recipe` shortcut (`site.product_kit`, `site.bench_demo`, `rfq.one_pager`, `outreach.raw_proof`, `social.card_carousel`, `social.short_video`, `oem.private_label`, `dev.hero`) and override any axis:
 1. **`--fidelity`**: `real_only` | `real_clean` | `grounded_edit` | `concept` | `deterministic`
-2. **`--style`**: any Style Kit ID (e.g. `pengbridge-daylight`, `clean-white-catalog`, `raw-workshop`) or free-form description
+2. **`--style`**: any Style Kit ID (e.g. `studio-daylight`, `clean-white-catalog`, `raw-workshop`) or free-form description
 3. **`--motion-audio`**: `none` | `silent_bench` | `raw_handheld` | `dynamic_social` | `narrated`
 4. **`--tier`**: `standard` (1 shot) | `flagship` (**2-candidate cross-model PK** on key hero/first-frame images)
 5. **`--pack` / `--poster`**: `webp-1500kb`, `webp-250kb`, `ig-3x4`, `hero-16x9`, `web-mp4-silent`, `web-mp4-social`

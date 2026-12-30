@@ -10,8 +10,9 @@ description: >-
   console that writes YAML directly. Use when registering a repo for scheduled
   or one-shot tasks, dispatching background agent work from an interactive
   session, checking 4-agent model/MCP/skill alignment, or inspecting run results.
-  Do NOT use for single-turn inline answers, direct browser automation, or
-  managing upstream API gateways.
+  Do NOT use for single-turn inline answers, direct browser/desktop routing
+  (use `agent-hands`), repo capability receipt/hook governance (use
+  `agent-governor`), or managing upstream AI model gateways (use `magpie-ops`).
 ---
 
 # Multi-Agent Scheduler

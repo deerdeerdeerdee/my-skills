@@ -19,10 +19,10 @@ Every recipe simply pre-fills the 5 orthogonal traits (`fidelity`, `style`, `mot
 ## 2. Two-Tier Style Kits
 
 - **Global styles**: `~/.media-forge/styles/<id>/style.yaml` (fallback seeds: `clean-white-catalog`, `raw-workshop`, `saas-dark-glass`).
-- **Project styles**: `<repo>/.media-forge/styles/<id>/style.yaml` (overrides global, e.g., `pengbridge-daylight` aligned to `DESIGN.md`).
+- **Project styles**: `<repo>/.media-forge/styles/<id>/style.yaml` (overrides global, e.g., `studio-daylight` aligned to `DESIGN.md`).
 - **Golden reference curation** (hard cap 5 per Style Kit to prevent drift):
   ```bash
-  mf style add-golden pengbridge-daylight <approved_hero.webp>
+  mf style add-golden studio-daylight <approved_hero.webp>
   mf style list
   ```
 
@@ -38,6 +38,6 @@ Use `mf run shots.yaml` whenever producing >= 2 linked visuals for a SKU or rele
 
 When authentic factory photos or workshop inspection videos exist, always prefer deterministic prep over AI hallucination:
 ```bash
-mf real-prep raw/1688-offer.jpg -o .soho-state/media/runs/2026-12-27/s09/clean.webp --crop "12%,0,8%,0" --origin real_factory_1688 --track S09-V2-01
-mf real-prep raw/workshop.mp4 -o .soho-state/media/runs/2026-12-27/s09/qc.mp4 --start 4.0 --end 11.5 --silent --poster --track S09-V2-01
+mf real-prep raw/factory-offer.jpg -o .media-forge/runs/2026-12-27/sku01/clean.webp --crop "12%,0,8%,0" --origin real_factory_photo --track SKU-01
+mf real-prep raw/workshop.mp4 -o .media-forge/runs/2026-12-27/sku01/qc.mp4 --start 4.0 --end 11.5 --silent --poster --track SKU-01
 ```
