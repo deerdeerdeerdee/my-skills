@@ -10,16 +10,11 @@ import sys
 from typing import Any
 
 from .compiler import compile_index, load_or_compile_index
-from .config import (
-    DEFAULT_EXPOSE_KINDS,
-    GovernorConfig,
-    VALID_ENFORCEMENTS,
-    to_posix,
-    validate_manifest_dict,
-)
+from .config import DEFAULT_EXPOSE_KINDS, GovernorConfig, VALID_ENFORCEMENTS, to_posix, validate_manifest_dict
+from .host_adapters import inspect_dsh_profiles
 from .router import find_capabilities, route_turn_intent
 
-_ABS_USER_PATH_RE = re.compile(r"(?:[A-Za-z]:\\Users\\|/Users/|/home/)[^\s\"']+")
+_ABS_USER_PATH_RE = re.compile(r"(?:[A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)|/Users/|/home/)[^\s\"']+")
 _ADD_PARSER_RE = re.compile(r"""add_parser\(\s*['"]([a-zA-Z0-9_-]+)['"]""")
 _CLI_SCRIPT_RE = re.compile(r"""(?:^|\s)((?:scripts/)?[A-Za-z0-9_./-]+\.(?:py|mjs|js))(?:\s+([a-z][a-z0-9_-]*))?""")
 
@@ -57,39 +52,20 @@ def _check_canonical_cmd_subcommand(repo_root: Path, script_rel: str, canonical_
     return None
 
 
-def run_routing_eval(
-    cfg: GovernorConfig,
-    index: dict[str, Any],
-    eval_path: Path,
-) -> dict[str, Any]:
+def run_routing_eval(cfg: GovernorConfig, index: dict[str, Any], eval_path: Path) -> dict[str, Any]:
     """Run deterministic offline routing evals (JSONL cases)."""
-    cases: list[dict[str, Any]] = []
-    for ln in eval_path.read_text(encoding="utf-8-sig").splitlines():
-        s = ln.strip()
-        if s and not s.startswith("#"):
-            cases.append(json.loads(s))
-
-    passed = 0
+    cases = [json.loads(s) for ln in eval_path.read_text(encoding="utf-8-sig").splitlines() if (s := ln.strip()) and not s.startswith("#")]
+    passed = positive_total = positive_hits = negative_total = negative_fp = 0
     failed_cases: list[dict[str, Any]] = []
-    positive_total = 0
-    positive_hits = 0
-    negative_total = 0
-    negative_fp = 0
-
     for c in cases:
-        cid = str(c.get("id") or "case")
-        query = str(c.get("query") or "")
-        expect_match = bool(c.get("expect_match", True))
-        expect_any = [str(x) for x in (c.get("expect_any") or [])]
-
+        cid, query = str(c.get("id") or "case"), str(c.get("query") or "")
+        expect_match, expect_any = bool(c.get("expect_match", True)), [str(x) for x in (c.get("expect_any") or [])]
+        rres = route_turn_intent(cfg, index, query)
         if expect_match:
             positive_total += 1
-            eval_mode = str(c.get("eval_mode") or "turn_intent").strip().lower()
-            rres = route_turn_intent(cfg, index, query)
             item_ids = set(rres.get("item_ids") or [])
-            short_from_items = {x.split(":", 1)[1] for x in item_ids if ":" in x}
-            found_ids = set(rres.get("route_ids") or []) | item_ids | short_from_items
-            if eval_mode == "find":
+            found_ids = set(rres.get("route_ids") or []) | item_ids | {x.split(":", 1)[1] for x in item_ids if ":" in x}
+            if str(c.get("eval_mode") or "turn_intent").strip().lower() == "find":
                 fres = find_capabilities(index, query, cfg=cfg, top_k=int(c.get("top_k") or 5), min_score=1.0)
                 found_ids |= {m["id"] for m in fres.get("matches") or []} | {m["short_id"] for m in fres.get("matches") or []}
                 ok = bool(fres.get("matches")) and (not expect_any or any(e in found_ids for e in expect_any))
@@ -102,23 +78,15 @@ def run_routing_eval(
                 failed_cases.append({"id": cid, "query": query, "expect_any": expect_any, "got": sorted(found_ids)[:8]})
         else:
             negative_total += 1
-            rres = route_turn_intent(cfg, index, query)
-            ok = not bool(rres.get("matched"))
-            if ok:
+            if not bool(rres.get("matched")):
                 passed += 1
             else:
                 negative_fp += 1
                 failed_cases.append({"id": cid, "query": query, "unexpected_match": rres.get("route_ids") or rres.get("item_ids")})
-
-    hit_rate = round(positive_hits / positive_total, 4) if positive_total else 1.0
-    fp_rate = round(negative_fp / negative_total, 4) if negative_total else 0.0
     return {
-        "ok": len(failed_cases) == 0,
-        "total": len(cases),
-        "passed": passed,
-        "failed": len(failed_cases),
-        "positive_hit_rate": hit_rate,
-        "negative_fp_rate": fp_rate,
+        "ok": len(failed_cases) == 0, "total": len(cases), "passed": passed, "failed": len(failed_cases),
+        "positive_hit_rate": round(positive_hits / positive_total, 4) if positive_total else 1.0,
+        "negative_fp_rate": round(negative_fp / negative_total, 4) if negative_total else 0.0,
         "failures": failed_cases[:15],
     }
 
@@ -180,16 +148,17 @@ def audit_repo(
                 if cmd_err:
                     errors.append(f"{rel}: {cmd_err}")
 
-    # 2. Check `.agents/hooks.json` portability (no machine-local user paths)
-    agy_hooks = cfg.repo_root / ".agents" / "hooks.json"
-    if agy_hooks.is_file():
-        raw_text = agy_hooks.read_text(encoding="utf-8-sig", errors="replace")
-        try:
-            json.loads(raw_text)
-        except json.JSONDecodeError as exc:
-            errors.append(f".agents/hooks.json invalid JSON: {exc}")
-        if _ABS_USER_PATH_RE.search(raw_text):
-            errors.append(".agents/hooks.json contains machine-specific absolute user path")
+    # 2. Check repo hook files portability (no machine-local user paths)
+    for rel_hook in (".agents/hooks.json", ".codex/hooks.json"):
+        hp = cfg.repo_root / rel_hook
+        if hp.is_file():
+            raw_text = hp.read_text(encoding="utf-8-sig", errors="replace")
+            try:
+                json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                errors.append(f"{rel_hook} invalid JSON: {exc}")
+            if _ABS_USER_PATH_RE.search(raw_text):
+                errors.append(f"{rel_hook} contains machine-specific absolute user path")
 
     # 3. Compile index & validate domain_routes boost_ids against index
     index = compile_index(
@@ -257,16 +226,31 @@ def audit_repo(
     }
 
 
+def _is_valid_portable_hook_json(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
+        parsed = json.loads(raw_text)
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(parsed, dict) and not bool(_ABS_USER_PATH_RE.search(raw_text))
+
+
 def doctor_repo(
     cfg: GovernorConfig,
     *,
     home_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Check 4-host CLIs, hook sync status, skills parity, external tools, and receipt DB."""
+    """Check 4-host CLIs, hook sync status (agy/claude/codex/dsh), skills parity, external tools, and receipt DB."""
     agents = {ag: bool(_resolve_binary(ag)) for ag in ("agy", "claude", "codex", "dsh")}
     agov_bin = _resolve_binary("agov") or _resolve_binary("agent-governor")
-    agy_hooks_ok = (cfg.repo_root / ".agents" / "hooks.json").is_file()
-    claude_hooks_ok = (cfg.repo_root / ".claude" / "settings.json").is_file()
+    agy_hooks_ok = _is_valid_portable_hook_json(cfg.repo_root / ".agents" / "hooks.json")
+    claude_hooks_ok = _is_valid_portable_hook_json(cfg.repo_root / ".claude" / "settings.json")
+    codex_hooks_ok = _is_valid_portable_hook_json(cfg.repo_root / ".codex" / "hooks.json")
+    dsh_info = inspect_dsh_profiles(home_dir=home_dir)
+    dsh_hooks_ok = bool(dsh_info["ok"])
+    missing_dsh_profiles = [p for p, st in dsh_info["profiles"].items() if not st.get("ok")]
 
     # Skills parity check (.agents/skills vs .claude/skills)
     ag_sk_dir = cfg.repo_root / ".agents" / "skills"
@@ -286,15 +270,23 @@ def doctor_repo(
     if not agov_bin:
         issues.append("`agov` binary not found on PATH (install via `uv tool install`)")
     if not agy_hooks_ok:
-        issues.append("Missing `.agents/hooks.json` (run `agov sync --repo .`)")
+        issues.append("Missing or invalid `.agents/hooks.json` (run `agov sync --repo .`)")
     if not claude_hooks_ok:
-        issues.append("Missing `.claude/settings.json` (run `agov sync --repo .`)")
+        issues.append("Missing or invalid `.claude/settings.json` (run `agov sync --repo .`)")
+    if not codex_hooks_ok:
+        issues.append("Missing or invalid `.codex/hooks.json` (run `agov sync --repo .`)")
+    if not dsh_hooks_ok:
+        issues.append(
+            f"DSH plugin `{dsh_info['plugin_name']}` not ready in profiles {missing_dsh_profiles} (run `agov sync-dsh --json`)"
+        )
     if missing_claude_skills:
         issues.append(f".claude/skills missing project skill mirrors: {missing_claude_skills}")
 
     return {
         "ok": len(issues) == 0, "project_id": cfg.project_id, "repo_root": to_posix(cfg.repo_root),
-        "agov_binary": agov_bin or "", "agents_cli": agents, "hooks": {"agy": agy_hooks_ok, "claude": claude_hooks_ok},
+        "agov_binary": agov_bin or "", "agents_cli": agents,
+        "hooks": {"agy": agy_hooks_ok, "claude": claude_hooks_ok, "codex": codex_hooks_ok, "dsh": dsh_hooks_ok},
+        "dsh_profiles": dsh_info["profiles"],
         "skills_parity": {"project_count": len(ag_skills), "missing_in_claude": missing_claude_skills},
         "external_tools": ext_status, "index_counts": index.get("counts", {}),
         "receipt_db_exists": cfg.receipt_db.is_file(), "issues": issues,

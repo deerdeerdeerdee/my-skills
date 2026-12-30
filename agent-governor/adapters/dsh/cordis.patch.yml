@@ -1,0 +1,4 @@
+# Cordis bundle patch declaration for dsh-agov-guard
+- insert:
+    - id: "dsh-agov-guard"
+      name: "dsh-agov-guard"

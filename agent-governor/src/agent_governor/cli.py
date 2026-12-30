@@ -11,6 +11,7 @@ from .audit import audit_repo, doctor_repo
 from .compiler import compile_index, load_or_compile_index
 from .config import MANIFEST_REL, load_config, resolve_repo_root, scaffold_governor_yaml, to_posix
 from .hooks import handle_hook, mark_agov_find_called, sync_host_hooks
+from .host_adapters import DSH_DEFAULT_PROFILES, sync_dsh_plugin
 from .receipts import compute_content_hash, gc_receipts, hash_directory_tree, hash_file, issue_receipt, list_receipts, verify_receipt
 from .router import check_tool_bypass, find_capabilities, route_path_trigger, route_task_prefetch, route_turn_intent
 from .telemetry import build_telemetry_report, record_miss, record_usage
@@ -38,18 +39,19 @@ def _cmd_init(args: argparse.Namespace) -> int:
         manifest.write_text(scaffold_governor_yaml(args.id or repo_root.name, args.name or ""), encoding="utf-8")
         created_manifest = True
     gi = repo_root / ".gitignore"
-    entry = ".agent-governor/state/"
+    entries = (".agent-governor/state/", ".codex/")
     gi_updated = False
     if gi.is_file():
         txt = gi.read_text(encoding="utf-8-sig", errors="replace")
-        if entry not in txt:
-            gi.write_text(txt.rstrip() + "\n" + entry + "\n", encoding="utf-8")
+        missing = [e for e in entries if e not in txt]
+        if missing:
+            gi.write_text(txt.rstrip() + "\n" + "\n".join(missing) + "\n", encoding="utf-8", newline="\n")
             gi_updated = True
     else:
-        gi.write_text(entry + "\n", encoding="utf-8")
+        gi.write_text("\n".join(entries) + "\n", encoding="utf-8", newline="\n")
         gi_updated = True
     cfg = load_config(repo_root)
-    sync_res = sync_host_hooks(cfg, write_agy=True, write_claude=True)
+    sync_res = sync_host_hooks(cfg, write_agy=True, write_claude=True, write_codex=True)
     idx = compile_index(cfg, include_global_skills=not args.no_global_skills)
     _emit({"ok": True, "repo_root": to_posix(repo_root), "manifest_path": to_posix(manifest), "created_manifest": created_manifest, "gitignore_updated": gi_updated, "hooks_written": sync_res["written"], "index_counts": idx["counts"]})
     return 0
@@ -57,14 +59,23 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_sync(args: argparse.Namespace) -> int:
     cfg = load_config(args.repo, state_dir_override=args.state_dir)
-    sync_res = sync_host_hooks(cfg, write_agy=not args.skip_agy, write_claude=not args.skip_claude)
+    sync_res = sync_host_hooks(cfg, write_agy=not args.skip_agy, write_claude=not args.skip_claude, write_codex=not args.skip_codex)
     idx = compile_index(cfg, include_global_skills=not args.no_global_skills)
     _emit({"ok": True, "project_id": cfg.project_id, "hooks_written": sync_res["written"], "index_counts": idx["counts"], "fingerprint": idx["fingerprint"][:16]})
     return 0
 
 
+def _cmd_sync_dsh(args: argparse.Namespace) -> int:
+    profs = tuple(p.strip() for p in (args.profiles or "").split(",") if p.strip()) or DSH_DEFAULT_PROFILES
+    home_override = Path(args.home_dir).expanduser().resolve() if args.home_dir else None
+    res = sync_dsh_plugin(profiles=profs, plugin_dir=args.plugin_dir or None, home_dir=home_override, dry_run=bool(args.dry_run))
+    _emit(res)
+    return 0 if res.get("ok") else 1
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    rep = doctor_repo(load_config(args.repo, state_dir_override=args.state_dir))
+    home_override = Path(args.home_dir).expanduser().resolve() if args.home_dir else None
+    rep = doctor_repo(load_config(args.repo, state_dir_override=args.state_dir), home_dir=home_override)
     _emit(rep)
     return 0 if rep["ok"] else 1
 
@@ -148,7 +159,9 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     if args.host == "agy" and args.event == "PreInvocation" and int(payload.get("invocationNum", 0) or 0) != 0:
         print("{}")
         return 0
-    repo_hint = args.repo or payload.get("cwd") or (payload.get("workspacePaths") or [""])[0] or None
+    ws_roots = payload.get("workspacePaths") or payload.get("workspace_roots") or []
+    first_root = ws_roots[0] if isinstance(ws_roots, list) and ws_roots else ""
+    repo_hint = args.repo or payload.get("workspace_cwd") or payload.get("cwd") or first_root or None
     try:
         cfg = load_config(repo_hint, state_dir_override=args.state_dir)
     except Exception:
@@ -161,11 +174,7 @@ def _cmd_hook(args: argparse.Namespace) -> int:
 
 def _cmd_audit(args: argparse.Namespace) -> int:
     cfg = load_config(args.repo, state_dir_override=args.state_dir)
-    rep = audit_repo(
-        cfg,
-        check_routing_eval=not args.skip_routing_eval,
-        include_global_skills=bool(args.include_global_skills),
-    )
+    rep = audit_repo(cfg, check_routing_eval=not args.skip_routing_eval, include_global_skills=bool(args.include_global_skills))
     _emit(rep, as_json=True)
     return 0 if rep["ok"] else 1
 
@@ -173,25 +182,12 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 def _cmd_telemetry(args: argparse.Namespace) -> int:
     cfg = load_config(args.repo, state_dir_override=args.state_dir)
     if args.tel_cmd == "record-usage":
-        res = record_usage(cfg, capability_id=args.capability_id, caller_mode=args.caller_mode, host=args.host, ok=not args.failed)
-        _emit(res, as_json=True)
+        _emit(record_usage(cfg, capability_id=args.capability_id, caller_mode=args.caller_mode, host=args.host, ok=not args.failed), as_json=True)
         return 0
     if args.tel_cmd == "record-miss":
-        res = record_miss(
-            cfg,
-            miss_type=args.miss_type,
-            rule_id=args.rule_id,
-            mode=args.mode,
-            host=args.host,
-            caller_mode=args.caller_mode,
-            subject=args.subject,
-            reason=args.reason,
-        )
-        _emit(res, as_json=True)
+        _emit(record_miss(cfg, miss_type=args.miss_type, rule_id=args.rule_id, mode=args.mode, host=args.host, caller_mode=args.caller_mode, subject=args.subject, reason=args.reason), as_json=True)
         return 0
-    idx = load_or_compile_index(cfg, include_global_skills=False)
-    rep = build_telemetry_report(cfg, idx, days=args.days)
-    _emit(rep, as_json=True)
+    _emit(build_telemetry_report(cfg, load_or_compile_index(cfg, include_global_skills=False), days=args.days), as_json=True)
     return 0
 
 
@@ -212,15 +208,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--no-global-skills", action="store_true")
     p_init.set_defaults(func=_cmd_init)
 
-    p_sync = sub.add_parser("sync", help="Recompile index and render host hooks")
+    p_sync = sub.add_parser("sync", help="Recompile index and render repo-scoped host hooks (agy, claude, codex)")
     _add_common(p_sync)
     p_sync.add_argument("--skip-agy", action="store_true")
     p_sync.add_argument("--skip-claude", action="store_true")
+    p_sync.add_argument("--skip-codex", action="store_true")
     p_sync.add_argument("--no-global-skills", action="store_true")
     p_sync.set_defaults(func=_cmd_sync)
 
+    p_sdsh = sub.add_parser("sync-dsh", help="Install/sync the DSH Cordis governance plugin across DSH profiles via official CLI")
+    p_sdsh.add_argument("--profiles", default=",".join(DSH_DEFAULT_PROFILES), help="Comma-separated DSH profile names")
+    p_sdsh.add_argument("--plugin-dir", default="", help="Optional path to adapters/dsh plugin directory")
+    p_sdsh.add_argument("--home-dir", default="", help="Optional home directory override (for isolated testing)")
+    p_sdsh.add_argument("--dry-run", action="store_true", help="Print planned commands without modifying DSH profiles")
+    p_sdsh.add_argument("--json", action="store_true", help="Emit structured JSON (default)")
+    p_sdsh.set_defaults(func=_cmd_sync_dsh)
+
     p_doc = sub.add_parser("doctor", help="Audit 4-host CLIs, hooks, skills parity, and index health")
     _add_common(p_doc)
+    p_doc.add_argument("--home-dir", default="", help="Optional home directory override (for isolated testing)")
     p_doc.set_defaults(func=_cmd_doctor)
 
     p_comp = sub.add_parser("compile", help="Force recompile capability graph index")
@@ -290,8 +296,8 @@ def build_parser() -> argparse.ArgumentParser:
     rc_gc.set_defaults(func=_cmd_receipt)
 
     p_hk = sub.add_parser("hook", help="Host hook protocol entrypoint (reads stdin JSON)")
-    p_hk.add_argument("host", choices=("agy", "claude"))
-    p_hk.add_argument("event", choices=("SessionStart", "PreInvocation", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"))
+    p_hk.add_argument("host", choices=("agy", "claude", "codex", "dsh"))
+    p_hk.add_argument("event", choices=("SessionStart", "PreInvocation", "UserPromptSubmit", "PreStep", "PreToolUse", "PostToolUse", "Stop"))
     p_hk.add_argument("--repo", default="")
     p_hk.add_argument("--state-dir", default="")
     p_hk.set_defaults(func=_cmd_hook)

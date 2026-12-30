@@ -7,7 +7,15 @@ from .audit import audit_repo, doctor_repo
 from .compiler import compile_index, load_or_compile_index
 from .config import GovernorConfig, load_config, resolve_repo_root, scaffold_governor_yaml
 from .guards import check_diy_guard, check_tool_bypass
-from .hooks import handle_hook, mark_agov_find_called, render_agy_hooks_json, render_claude_settings_hooks, sync_host_hooks
+from .hooks import (
+    handle_hook,
+    mark_agov_find_called,
+    render_agy_hooks_json,
+    render_claude_settings_hooks,
+    render_codex_hooks_json,
+    sync_host_hooks,
+)
+from .host_adapters import inspect_dsh_profiles, resolve_dsh_plugin_dir, sync_dsh_plugin
 from .reachability import analyze_static_reachability
 from .receipts import (
     compute_content_hash,
@@ -38,6 +46,7 @@ __all__ = [
     "handle_hook",
     "hash_directory_tree",
     "hash_file",
+    "inspect_dsh_profiles",
     "issue_receipt",
     "list_receipts",
     "load_config",
@@ -47,11 +56,14 @@ __all__ = [
     "record_usage",
     "render_agy_hooks_json",
     "render_claude_settings_hooks",
+    "render_codex_hooks_json",
+    "resolve_dsh_plugin_dir",
     "resolve_repo_root",
     "route_path_trigger",
     "route_task_prefetch",
     "route_turn_intent",
     "scaffold_governor_yaml",
+    "sync_dsh_plugin",
     "sync_host_hooks",
     "verify_receipt",
 ]

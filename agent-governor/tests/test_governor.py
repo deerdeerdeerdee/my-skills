@@ -534,9 +534,9 @@ class TestAgentGovernor(unittest.TestCase):
             )
             self.assertEqual(stop2, {})
 
-            # 5) Claude hook sync & PreToolUse deny format
+            # 5) Multi-host hook sync (agy + claude + codex) & PreToolUse deny format
             sync_res = sync_host_hooks(cfg, write_agy=True, write_claude=True)
-            self.assertEqual(len(sync_res["written"]), 2)
+            self.assertEqual(len(sync_res["written"]), 3)
             cl_deny = handle_hook(
                 cfg,
                 host="claude",
@@ -576,6 +576,7 @@ class TestAgentGovernor(unittest.TestCase):
             self.assertTrue((fresh / ".agent-governor" / "governor.yaml").is_file())
             self.assertTrue((fresh / ".agents" / "hooks.json").is_file())
             self.assertTrue((fresh / ".claude" / "settings.json").is_file())
+            self.assertTrue((fresh / ".codex" / "hooks.json").is_file())
 
     def test_worktree_shares_main_repo_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:

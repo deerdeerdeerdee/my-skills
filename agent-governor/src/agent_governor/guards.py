@@ -9,7 +9,9 @@ from typing import Any, Callable
 
 from .config import GovernorConfig, to_posix
 
-SHELL_TOOLS = frozenset({"run_command", "bash", "exec_command", "shell", "terminal", "powershell", "cmd"})
+SHELL_TOOLS = frozenset(
+    {"run_command", "bash", "bash_persistent", "exec_command", "shell", "shell_command", "terminal", "powershell", "pwsh", "pwsh_persistent", "cmd"}
+)
 FILE_WRITE_TOOLS = frozenset(
     {
         "write_file",
@@ -21,6 +23,7 @@ FILE_WRITE_TOOLS = frozenset(
         "multi_replace_file_content",
         "apply_patch",
         "create_file",
+        "str_replace_editor",
     }
 )
 FILE_READ_TOOLS = frozenset({"read_file", "view_file", "read", "view_file_outline", "view_code_item"})
@@ -170,6 +173,8 @@ def extract_file_writes(
 
     if not isinstance(tool_args, dict):
         return []
+    if tlow == "str_replace_editor" and str(tool_args.get("command") or "").strip().lower() == "view":
+        return []
     raw_p = str(
         tool_args.get("Path")
         or tool_args.get("path")
@@ -181,7 +186,7 @@ def extract_file_writes(
     ).strip()
     rel_p = normalize_repo_rel_path(cfg, raw_p)
     chunks: list[str] = []
-    for k in ("Content", "content", "Replacement", "replacement", "ReplacementContent", "new_string", "new_str", "new_text", "text", "code"):
+    for k in ("Content", "content", "file_text", "Replacement", "replacement", "ReplacementContent", "new_string", "new_str", "new_text", "text", "code"):
         val = tool_args.get(k)
         if isinstance(val, str) and val:
             chunks.append(val)

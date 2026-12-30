@@ -1,4 +1,4 @@
-"""Thin host lifecycle hook adapters for Antigravity (agy) and Claude Code (claude)."""
+"""Thin host lifecycle hook adapters for agy, claude, codex, and dsh."""
 from __future__ import annotations
 
 import json
@@ -14,25 +14,15 @@ from typing import Any
 from .compiler import load_or_compile_index
 from .config import GovernorConfig, to_posix
 from .guards import (
-    FILE_READ_TOOLS,
-    FILE_WRITE_TOOLS,
-    SHELL_TOOLS,
-    check_diy_guard,
-    check_tool_bypass,
-    extract_file_writes,
-    glob_matches,
-    is_agov_find_command,
-    normalize_repo_rel_path,
+    FILE_READ_TOOLS, FILE_WRITE_TOOLS, SHELL_TOOLS, check_diy_guard, check_tool_bypass,
+    extract_file_writes, glob_matches, is_agov_find_command, normalize_repo_rel_path,
 )
 from .hook_state import (
-    git_dirty_paths as _git_dirty_paths,
-    hook_state_path as _hook_state_path,
-    is_agov_find_satisfied as _is_agov_find_satisfied,
-    load_hook_state as _load_hook_state,
-    mark_agov_find_called,
-    run_tree_safe as _run_tree_safe,
-    save_hook_state as _save_hook_state,
+    git_dirty_paths as _git_dirty_paths, hook_state_path as _hook_state_path,
+    is_agov_find_satisfied as _is_agov_find_satisfied, load_hook_state as _load_hook_state,
+    mark_agov_find_called, run_tree_safe as _run_tree_safe, save_hook_state as _save_hook_state,
 )
+from .host_adapters import render_agy_hooks_json, render_claude_settings_hooks, render_codex_hooks_json, sync_host_hooks
 from .router import _truncate_utf8, find_capabilities, route_path_trigger, route_turn_intent
 from .telemetry import record_miss, record_usage
 
@@ -85,27 +75,44 @@ def _run_session_start_brief(cfg: GovernorConfig) -> str:
     return _truncate_utf8("\n".join(lines), max_bytes)
 
 
-def _extract_tool_info(host: str, payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+def _extract_tool_info(host: str, payload: dict[str, Any]) -> tuple[str, dict[str, Any] | str]:
     if host == "agy":
         tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         return str(tc.get("name") or ""), (tc.get("args") if isinstance(tc.get("args"), dict) else {})
-    return str(payload.get("tool_name") or ""), (
-        payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-    )
+    tname = str(payload.get("tool_name") or payload.get("name") or "")
+    raw_in = payload.get("tool_input") if "tool_input" in payload else payload.get("arguments")
+    if isinstance(raw_in, dict):
+        return tname, raw_in
+    if isinstance(raw_in, str):
+        s = raw_in.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return tname, parsed
+            except json.JSONDecodeError:
+                pass
+        return tname, raw_in
+    return tname, {}
 
 
-def _extract_modified_path(cfg: GovernorConfig, tool_name: str, tool_args: dict[str, Any]) -> str:
+def _extract_modified_path(cfg: GovernorConfig, tool_name: str, tool_args: dict[str, Any] | str) -> str:
     writes = extract_file_writes(cfg, tool_name, tool_args)
     if writes and writes[0][0]:
         return writes[0][0]
     return ""
 
 
-def _extract_path_and_op(cfg: GovernorConfig, tool_name: str, tool_args: dict[str, Any]) -> tuple[str, str]:
+def _extract_path_and_op(cfg: GovernorConfig, tool_name: str, tool_args: dict[str, Any] | str) -> tuple[str, str]:
     tlow = tool_name.lower()
+    if tlow == "str_replace_editor" and isinstance(tool_args, dict):
+        raw = str(tool_args.get("path") or tool_args.get("Path") or "").strip()
+        if str(tool_args.get("command") or "").strip().lower() == "view":
+            return normalize_repo_rel_path(cfg, raw), "read"
+        return normalize_repo_rel_path(cfg, raw), "write"
     if tlow in FILE_WRITE_TOOLS:
         return _extract_modified_path(cfg, tool_name, tool_args), "write"
-    if tlow in FILE_READ_TOOLS:
+    if tlow in FILE_READ_TOOLS and isinstance(tool_args, dict):
         raw = str(
             tool_args.get("Path")
             or tool_args.get("path")
@@ -117,22 +124,28 @@ def _extract_path_and_op(cfg: GovernorConfig, tool_name: str, tool_args: dict[st
     return "", ""
 
 
-def _extract_command_line(tool_name: str, tool_args: dict[str, Any]) -> str:
+def _extract_command_line(tool_name: str, tool_args: dict[str, Any] | str) -> str:
     if tool_name.lower() not in SHELL_TOOLS:
         return ""
+    if isinstance(tool_args, str):
+        return tool_args.strip()
     return str(tool_args.get("CommandLine") or tool_args.get("command") or tool_args.get("cmd") or "").strip()
 
 
-def _detect_capability_id_from_tool(tool_name: str, tool_args: dict[str, Any]) -> str:
+def _detect_capability_id_from_tool(tool_name: str, tool_args: dict[str, Any] | str) -> str:
     tlow = tool_name.lower()
+    args_d = tool_args if isinstance(tool_args, dict) else {}
     if tlow == "call_mcp_tool":
-        srv = str(tool_args.get("ServerName") or tool_args.get("server_name") or "").strip()
-        tn = str(tool_args.get("ToolName") or tool_args.get("tool_name") or "").strip()
+        srv = str(args_d.get("ServerName") or args_d.get("server_name") or "").strip()
+        tn = str(args_d.get("ToolName") or args_d.get("tool_name") or "").strip()
         return f"mcp:{srv}:{tn}" if (srv and tn) else "mcp:call_mcp_tool"
-    if tlow.startswith("mcp_"):
+    if tlow.startswith(("mcp_", "mcp__")):
         return f"mcp:{tool_name}"
-    if tlow in {"read_file", "view_file", "read"}:
-        raw_p = to_posix(str(tool_args.get("Path") or tool_args.get("path") or tool_args.get("file_path") or "").strip())
+    is_view_read = tlow in {"read_file", "view_file", "read"} or (
+        tlow == "str_replace_editor" and str(args_d.get("command") or "").strip().lower() == "view"
+    )
+    if is_view_read:
+        raw_p = to_posix(str(args_d.get("Path") or args_d.get("path") or args_d.get("file_path") or "").strip())
         if raw_p.endswith("/SKILL.md") or raw_p == "SKILL.md":
             parts = [x for x in raw_p.split("/") if x]
             if len(parts) >= 2:
@@ -187,16 +200,8 @@ def _evaluate_stop_checks(cfg: GovernorConfig, entry: dict[str, Any]) -> str:
 
 
 def _maybe_inject_path_trigger(
-    cfg: GovernorConfig,
-    *,
-    host: str,
-    event: str,
-    state_path: Path,
-    conv_id: str,
-    tool_name: str,
-    tool_args: dict[str, Any],
-    include_global_skills: bool | None = None,
-    home_dir: Path | None = None,
+    cfg: GovernorConfig, *, host: str, event: str, state_path: Path, conv_id: str, tool_name: str,
+    tool_args: dict[str, Any] | str, include_global_skills: bool | None = None, home_dir: Path | None = None,
 ) -> dict[str, Any]:
     if not cfg.routing.get("path_triggers"):
         return {}
@@ -204,13 +209,10 @@ def _maybe_inject_path_trigger(
     if not rel_p:
         return {}
     all_st, entry = _load_hook_state(state_path, conv_id)
-    turn = int(entry.get("turn") or 0)
-    dedup_win = max(1, int(cfg.routing.get("dedup_window_turns") or 8))
+    turn, dedup_win = int(entry.get("turn") or 0), max(1, int(cfg.routing.get("dedup_window_turns") or 8))
     injected_map = entry.get("injected") if isinstance(entry.get("injected"), dict) else {}
     recently_injected = {k for k, t in injected_map.items() if isinstance(t, int) and (turn - t) < dedup_win}
-
-    index = load_or_compile_index(cfg, include_global_skills=include_global_skills, home_dir=home_dir)
-    pt = route_path_trigger(cfg, index, rel_p, operation=op, already_injected=recently_injected)
+    pt = route_path_trigger(cfg, load_or_compile_index(cfg, include_global_skills=include_global_skills, home_dir=home_dir), rel_p, operation=op, already_injected=recently_injected)
     txt = str(pt.get("inject_text") or "")
     if not txt:
         return {}
@@ -220,20 +222,25 @@ def _maybe_inject_path_trigger(
     _save_hook_state(state_path, all_st)
     if host == "agy":
         return {"injectSteps": [{"systemMessage": {"systemMessage": txt}}]}
+    if host == "dsh":
+        return {"kind": "allow", "additionalContext": txt} if event == "PreToolUse" else {"additionalContext": txt}
     out_obj: dict[str, Any] = {"hookEventName": event, "additionalContext": txt}
     if event == "PreToolUse":
         out_obj["permissionDecision"] = "allow"
     return {"hookSpecificOutput": out_obj}
 
 
+def _format_pre_tool_block(host: str, decision: str, reason: str) -> dict[str, Any]:
+    if host == "agy":
+        return {"decision": decision, "reason": reason}
+    if host == "dsh":
+        return {"kind": "deny" if decision == "deny" else "ask", "reason": reason}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny" if decision == "deny" else "ask", "permissionDecisionReason": reason}}
+
+
 def handle_hook(
-    cfg: GovernorConfig,
-    *,
-    host: str,
-    event: str,
-    payload: dict[str, Any],
-    include_global_skills: bool | None = None,
-    home_dir: Path | None = None,
+    cfg: GovernorConfig, *, host: str, event: str, payload: dict[str, Any],
+    include_global_skills: bool | None = None, home_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute a host lifecycle hook and return strict host-protocol JSON."""
     h = host.strip().lower()
@@ -247,9 +254,11 @@ def handle_hook(
             return {}
         if h == "agy":
             return {"injectSteps": [{"systemMessage": {"systemMessage": brief_text}}]}
+        if h == "dsh":
+            return {"additionalContext": brief_text}
         return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": brief_text}}
 
-    if ev in {"PreInvocation", "UserPromptSubmit"}:
+    if ev in {"PreInvocation", "UserPromptSubmit", "PreStep"}:
         if h == "agy" and int(payload.get("invocationNum", 0) or 0) != 0:
             return {}
         user_text = str(payload.get("lastUserInput") or payload.get("prompt") or "").strip()
@@ -280,6 +289,8 @@ def handle_hook(
             _save_hook_state(state_path, all_st)
             if h == "agy":
                 return {"injectSteps": [{"systemMessage": {"systemMessage": routed["inject_text"]}}]}
+            if h == "dsh":
+                return {"additionalContext": routed["inject_text"]}
             return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": routed["inject_text"]}}
         _save_hook_state(state_path, all_st)
         return {}
@@ -295,10 +306,7 @@ def handle_hook(
             )
             dec = str(chk.get("decision") or "allow")
             if dec in {"deny", "ask", "force_ask"}:
-                if h == "agy":
-                    return {"decision": dec, "reason": str(chk.get("message") or "")}
-                cl_dec = "deny" if dec == "deny" else "ask"
-                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": cl_dec, "permissionDecisionReason": str(chk.get("message") or "")}}
+                return _format_pre_tool_block(h, dec, str(chk.get("message") or ""))
 
         if bool(cfg.diy_guard.get("enabled", False)) and tool_name.lower() in FILE_WRITE_TOOLS:
             _, entry = _load_hook_state(state_path, conv_id)
@@ -314,22 +322,26 @@ def handle_hook(
                     subject=str(diy.get("path") or tool_name), reason=str(diy.get("reason") or "")[:240],
                 )
                 if diy.get("decision") == "deny":
-                    if h == "agy":
-                        return {"decision": "deny", "reason": str(diy.get("reason") or "")}
-                    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": str(diy.get("reason") or "")}}
+                    return _format_pre_tool_block(h, "deny", str(diy.get("reason") or ""))
 
-        return _maybe_inject_path_trigger(
+        if payload.get("review_only"):
+            return {"kind": "allow"} if h == "dsh" else {}
+        pt_out = _maybe_inject_path_trigger(
             cfg, host=h, event="PreToolUse", state_path=state_path, conv_id=conv_id,
             tool_name=tool_name, tool_args=tool_args,
             include_global_skills=include_global_skills, home_dir=home_dir,
         )
+        if pt_out:
+            return pt_out
+        return {"kind": "allow"} if h == "dsh" else {}
 
     if ev == "PostToolUse":
         tool_name, tool_args = _extract_tool_info(h, payload)
-        err_val = payload.get("error")
+        resp_obj = payload.get("tool_response")
+        err_val = bool(payload.get("error") or payload.get("isError") or (isinstance(resp_obj, dict) and resp_obj.get("isError")))
         cap_id = _detect_capability_id_from_tool(tool_name, tool_args)
         if cap_id:
-            record_usage(cfg, capability_id=cap_id, caller_mode="interactive", host=h, ok=not bool(err_val))
+            record_usage(cfg, capability_id=cap_id, caller_mode="interactive", host=h, ok=not err_val)
         mod_p = _extract_modified_path(cfg, tool_name, tool_args)
         cmd_line = _extract_command_line(tool_name, tool_args)
         if mod_p or cmd_line:
@@ -372,54 +384,4 @@ def handle_hook(
     return {}
 
 
-def render_agy_hooks_json() -> dict[str, Any]:
-    """Return portable, path-free Antigravity `.agents/hooks.json` structure."""
-    return {
-        "agov-capability-guard": {
-            "SessionStart": [{"type": "command", "command": "agov hook agy SessionStart", "timeout": 5}],
-            "PreInvocation": [{"type": "command", "command": "agov hook agy PreInvocation", "timeout": 3}],
-            "PreToolUse": [{"matcher": "run_command|write_file|edit_file|replace_file_content|multi_replace_file_content|apply_patch|call_mcp_tool|mcp_.*", "hooks": [{"type": "command", "command": "agov hook agy PreToolUse", "timeout": 3}]}],
-            "PostToolUse": [{"matcher": "run_command|read_file|view_file|write_file|edit_file|replace_file_content|multi_replace_file_content|apply_patch|call_mcp_tool|mcp_.*", "hooks": [{"type": "command", "command": "agov hook agy PostToolUse", "timeout": 2}]}],
-            "Stop": [{"type": "command", "command": "agov hook agy Stop", "timeout": 5}],
-        }
-    }
-
-
-def render_claude_settings_hooks() -> dict[str, Any]:
-    """Return portable Claude Code `.claude/settings.json` `hooks` section."""
-    return {
-        "SessionStart": [{"hooks": [{"type": "command", "command": "agov hook claude SessionStart", "timeout": 5}]}],
-        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "agov hook claude UserPromptSubmit", "timeout": 3}]}],
-        "PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit|mcp__.*", "hooks": [{"type": "command", "command": "agov hook claude PreToolUse", "timeout": 3}]}],
-        "PostToolUse": [{"matcher": "Bash|Read|Write|Edit|MultiEdit|mcp__.*", "hooks": [{"type": "command", "command": "agov hook claude PostToolUse", "timeout": 2}]}],
-        "Stop": [{"hooks": [{"type": "command", "command": "agov hook claude Stop", "timeout": 5}]}],
-    }
-
-
-def _write_json_lf(path: Path, data: dict[str, Any]) -> str:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-    return to_posix(path)
-
-
-def sync_host_hooks(cfg: GovernorConfig, *, write_agy: bool = True, write_claude: bool = True) -> dict[str, Any]:
-    """Render portable host hook files cleanly while preserving unrelated settings keys."""
-    written: list[str] = []
-    for enabled, rel, merge_top in ((write_agy, ".agents/hooks.json", True), (write_claude, ".claude/settings.json", False)):
-        if not enabled:
-            continue
-        p = cfg.repo_root / rel
-        existing: dict[str, Any] = {}
-        if p.is_file():
-            try:
-                raw = json.loads(p.read_text(encoding="utf-8-sig"))
-                if isinstance(raw, dict):
-                    existing = raw
-            except (OSError, json.JSONDecodeError):
-                existing = {}
-        if merge_top:
-            existing.update(render_agy_hooks_json())
-        else:
-            existing["hooks"] = render_claude_settings_hooks()
-        written.append(_write_json_lf(p, existing))
-    return {"ok": True, "written": written}
+__all__ = ["handle_hook", "mark_agov_find_called", "render_agy_hooks_json", "render_claude_settings_hooks", "render_codex_hooks_json", "sync_host_hooks"]

@@ -4,8 +4,9 @@ description: >-
   Cross-repo, cross-host agent capability governance CLI (`agent-governor` /
   `agov`) providing zero-copy capability graph compilation, 0-Token intent
   routing and discovery (`agov find`), fail-closed SQLite Receipt Gates
-  (`agov receipt`), thin Antigravity/Claude Code lifecycle hook adapters
-  (`agov hook`, `agov sync`), anti-drift auditing (`agov audit`), and
+  (`agov receipt`), thin 4-host lifecycle hook and plugin adapters for
+  Antigravity, Claude Code, Codex, and DeepSeek Harness (`agov hook`,
+  `agov sync`, `agov sync-dsh`), anti-drift auditing (`agov audit`), and
   usage/miss telemetry (`agov telemetry`). Use when onboarding a repository to
   capability governance, finding an existing project script/skill/card before
   writing ad-hoc code, issuing or verifying Class A gate receipts, syncing host
@@ -24,10 +25,13 @@ A host-agnostic capability control plane separating **deterministic enforcement 
 # 1. Onboard any new repository (scaffolds .agent-governor/governor.yaml + portable .agents/hooks.json)
 agov init --repo . --id my-project --json
 
-# 2. Recompile index, render .claude/settings.json hooks, and check cross-host parity
+# 2. Recompile index, render repo-scoped .agents/.claude/.codex hooks, and check parity
 agov sync --repo . --json
 
-# 3. Audit 4-host CLIs, hooks, external tools, index health, and receipt DB
+# 2b. Mount the zero-dependency DSH Cordis plugin across headless/web/desktop via official CLI
+agov sync-dsh --json
+
+# 3. Audit 4-host CLIs, hooks (agy/claude/codex/dsh), external tools, index health, and receipt DB
 agov doctor --repo . --json
 
 # 4. Find existing scripts, skills, playbook cards, or external CLIs BEFORE writing ad-hoc code
@@ -58,7 +62,7 @@ agov telemetry report --repo . --days 30 --json
 2. **Never bypass Class A Receipt Gates**: If a downstream command blocks with `gate_blocked` and returns `next_command`, run the exact upstream verification command instead of inventing workarounds. CLI self-overrides are disabled by default; reserve `AGOV_EMERGENCY_OVERRIDE` strictly for explicit out-of-band human-authorized emergencies.
 3. **Keep metadata co-located (Zero Dual-Write)**: Maintain script governance fields (`enforcement`, `intent_tags`, `replaces_diy`, `canonical_cmd`, `preconditions`) directly in the repo's single script registry and skill/card YAML frontmatters; run `agov audit --repo . --json` after adding, renaming, or retiring any tool.
 4. **Shadow-Before-Enforce rollout**: When introducing a new Class A gate to an active repo, start with `mode: warn_only` in `.agent-governor/governor.yaml`, inspect `capability-misses.jsonl` for 3–7 days to close hidden legitimate paths, then switch to `mode: enforce`.
-5. **Cross-machine portability**: Commit `.agent-governor/governor.yaml` and path-free `.agents/hooks.json` in Git; keep compiled index caches, receipts, telemetry logs, and rendered `.claude/settings.json` out of Git and rebuild them on any new machine via `agov sync --repo . --json`.
+5. **Cross-machine portability & zero cross-project interference**: Commit `.agent-governor/governor.yaml` and path-free `.agents/hooks.json` in Git; keep compiled index caches, receipts, telemetry logs, and rendered `.claude/settings.json` / `.codex/hooks.json` out of Git and rebuild them on any machine via `agov sync --repo . --json`. Never pollute global `~/.codex/hooks.json`; for DSH, install `adapters/dsh` (`dsh-agov-guard`) via `agov sync-dsh --json` (which runs `dsh plugin --profile <name> add`) so ungoverned repositories short-circuit in memory (`< 0.01ms`, zero subprocesses).
 
 ## v2 Configuration Blocks (Backward-Compatible with `schema_version: 1`)
 

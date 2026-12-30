@@ -1,0 +1,30 @@
+{
+  "name": "dsh-agov-guard",
+  "version": "1.0.0",
+  "description": "Cross-repo agent capability governance Cordis plugin for DeepSeek Harness (zero third-party dependencies, sub-millisecond memory short-circuit outside governed repositories).",
+  "license": "MIT",
+  "type": "module",
+  "main": "./host/dist/index.js",
+  "exports": {
+    ".": "./host/dist/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "host/dist",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "dsh",
+    "cordis",
+    "agent-governor",
+    "capability-governance"
+  ]
+}
