@@ -6,8 +6,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import signal
 import subprocess
 import sys
+import time
 from typing import Any
 
 from .compiler import load_or_compile_index
@@ -16,13 +19,53 @@ from .router import _truncate_utf8, check_tool_bypass, route_turn_intent
 from .telemetry import record_miss, record_usage
 
 _SCRIPT_CALL_RE = re.compile(r"(?:scripts[/\\])([A-Za-z0-9_.-]+\.(?:py|mjs|js))", re.IGNORECASE)
+_KNOWN_EXT_CLIS = (
+    "agov", "agent-governor", "agent-scheduler", "asched", "agent-hands",
+    "mf", "media-forge", "cadf", "cad-forge", "video2agent", "v2a",
+    "web-gateway", "contact-gateway",
+)
 
 
-def _subprocess_no_window_kwargs() -> dict[str, Any]:
-    kw: dict[str, Any] = {"stdin": subprocess.DEVNULL}
+def _run_tree_safe(cmd: list[str] | str, *, cwd: Path, timeout_s: float, use_shell: bool = False) -> tuple[int, str]:
+    kw: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "shell": use_shell,
+    }
     if sys.platform == "win32":
-        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    return kw
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+        )
+    else:
+        kw["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kw)
+    try:
+        out, _ = proc.communicate(timeout=timeout_s)
+        return int(proc.returncode or 0), (out or "")
+    except subprocess.TimeoutExpired:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+        try:
+            proc.communicate(timeout=0.3)
+        except Exception:
+            pass
+        return 124, ""
 
 
 def _hook_state_path(cfg: GovernorConfig, payload: dict[str, Any]) -> Path:
@@ -76,26 +119,41 @@ def _save_hook_state(path: Path, data: dict[str, Any]) -> None:
 def _run_session_start_brief(cfg: GovernorConfig) -> str:
     cmd = str(cfg.routing.get("session_start_cmd") or "").strip()
     max_bytes = int(cfg.routing.get("max_session_start_bytes") or 1200)
-    timeout_s = max(0.2, float(cfg.routing.get("session_start_timeout_ms") or 1200) / 1000.0)
+    timeout_s = max(0.2, float(cfg.routing.get("session_start_timeout_ms") or 1500) / 1000.0)
+    cache_ttl_s = max(0, int(cfg.routing.get("session_start_cache_ttl_sec") or 1800))
+    cache_rel = str(cfg.routing.get("session_start_cache_file") or "").strip()
+    cache_file = (cfg.repo_root / cache_rel).resolve() if cache_rel else (cfg.cache_dir / "session-brief.txt")
+
     lines: list[str] = []
-    if cmd:
+    used_cache = False
+    if cache_ttl_s > 0 and cache_file.is_file():
         try:
-            proc = subprocess.run(
-                cmd,
-                shell=True,
-                cwd=str(cfg.repo_root),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
-                **_subprocess_no_window_kwargs(),
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                lines.append(proc.stdout.strip())
-        except (OSError, subprocess.SubprocessError):
+            if (time.time() - cache_file.stat().st_mtime) <= cache_ttl_s:
+                cached_txt = cache_file.read_text(encoding="utf-8-sig", errors="replace").strip()
+                if cached_txt:
+                    lines.append(cached_txt)
+                    used_cache = True
+        except OSError:
             pass
-    lines.append(f"[agov] 写临时脚本或不确定有无现成工具前，先查 `agov find \"<意图>\" --repo . --json`。")
+
+    if not used_cache and cmd:
+        try:
+            has_meta = any(tok in cmd for tok in ("|", "&&", "||", ";", ">", "<"))
+            exec_cmd: list[str] | str = cmd if has_meta else shlex.split(cmd, posix=(sys.platform != "win32"))
+            rc, out = _run_tree_safe(exec_cmd, cwd=cfg.repo_root, timeout_s=timeout_s, use_shell=has_meta)
+            if rc == 0 and out.strip():
+                clean_out = out.strip()
+                lines.append(clean_out)
+                try:
+                    cache_file.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = cache_file.with_suffix(".txt.tmp")
+                    tmp.write_text(clean_out + "\n", encoding="utf-8")
+                    os.replace(tmp, cache_file)
+                except OSError:
+                    pass
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    lines.append("[agov] 写临时脚本或不确定有无现成工具前，先查 `agov find \"<意图>\" --repo . --json`。")
     return _truncate_utf8("\n".join(lines), max_bytes)
 
 
@@ -137,17 +195,51 @@ def _extract_command_line(tool_name: str, tool_args: dict[str, Any]) -> str:
 
 def _detect_capability_id_from_tool(tool_name: str, tool_args: dict[str, Any]) -> str:
     tlow = tool_name.lower()
+    if tlow == "call_mcp_tool":
+        srv = str(tool_args.get("ServerName") or tool_args.get("server_name") or "").strip()
+        tn = str(tool_args.get("ToolName") or tool_args.get("tool_name") or "").strip()
+        return f"mcp:{srv}:{tn}" if (srv and tn) else "mcp:call_mcp_tool"
     if tlow.startswith("mcp_"):
         return f"mcp:{tool_name}"
+    if tlow in {"read_file", "view_file", "read"}:
+        raw_p = to_posix(str(tool_args.get("Path") or tool_args.get("path") or tool_args.get("file_path") or "").strip())
+        if raw_p.endswith("/SKILL.md") or raw_p == "SKILL.md":
+            parts = [x for x in raw_p.split("/") if x]
+            if len(parts) >= 2:
+                return f"skill:{parts[-2]}"
+        if ("/playbooks/cards/" in raw_p or raw_p.startswith("playbooks/cards/")) and raw_p.lower().endswith(".md"):
+            if Path(raw_p).name.lower() != "readme.md":
+                return f"playbook:{Path(raw_p).stem}"
+        return ""
     cmd = _extract_command_line(tool_name, tool_args)
     if cmd:
         m = _SCRIPT_CALL_RE.search(cmd)
         if m:
             return f"script:{Path(m.group(1)).stem}"
-        for ext in ("agov", "agent-governor", "agent-scheduler", "asched", "agent-hands", "mf", "media-forge", "cadf", "cad-forge", "video2agent", "v2a"):
+        for ext in _KNOWN_EXT_CLIS:
             if re.search(rf"(?<![a-z0-9_-]){re.escape(ext)}(?![a-z0-9_-])", cmd, flags=re.IGNORECASE):
                 return f"ext:{ext}"
     return ""
+
+
+def _git_dirty_paths(repo_root: Path) -> list[str]:
+    if not (repo_root / ".git").exists():
+        return []
+    try:
+        rc, out = _run_tree_safe(["git", "status", "--porcelain", "-uall"], cwd=repo_root, timeout_s=0.9)
+    except OSError:
+        return []
+    if rc != 0 or not out:
+        return []
+    paths: list[str] = []
+    for ln in out.splitlines():
+        if len(ln) > 3:
+            raw = ln[3:].strip().strip('"')
+            if " -> " in raw:
+                raw = raw.split(" -> ", 1)[1].strip().strip('"')
+            if raw:
+                paths.append(to_posix(raw))
+    return paths
 
 
 def _glob_matches(path_posix: str, pattern: str) -> bool:
@@ -172,6 +264,9 @@ def _evaluate_stop_checks(cfg: GovernorConfig, entry: dict[str, Any]) -> str:
     if int(entry.get("stop_continuations") or 0) >= max_cont:
         return ""
     mod_files = [str(f) for f in (entry.get("modified_files") or []) if str(f)]
+    if not mod_files:
+        base_dirty = set(entry.get("turn_start_dirty") or [])
+        mod_files = [p for p in _git_dirty_paths(cfg.repo_root) if p not in base_dirty]
     if not mod_files:
         return ""
     cmds_joined = "\n".join(str(c) for c in (entry.get("executed_cmds") or []))
@@ -228,6 +323,7 @@ def handle_hook(
         turn = int(entry.get("turn") or 0) + 1
         entry["turn"] = turn
         entry["modified_files"] = []
+        entry["turn_start_dirty"] = _git_dirty_paths(cfg.repo_root)
         entry["executed_cmds"] = []
         entry["stop_continuations"] = 0
         dedup_win = max(1, int(cfg.routing.get("dedup_window_turns") or 8))
@@ -253,25 +349,16 @@ def handle_hook(
         if not chk.get("matched"):
             return {}
         record_miss(
-            cfg,
-            miss_type="bypass_guard",
-            rule_id=str(chk.get("guard_id") or ""),
-            mode=str(chk.get("mode") or "warn_only"),
-            host=h,
-            caller_mode="interactive",
-            subject=tool_name,
-            reason=str(chk.get("message") or ""),
+            cfg, miss_type="bypass_guard", rule_id=str(chk.get("guard_id") or ""),
+            mode=str(chk.get("mode") or "warn_only"), host=h, caller_mode="interactive",
+            subject=tool_name, reason=str(chk.get("message") or ""),
         )
-        if chk.get("decision") == "deny":
+        dec = str(chk.get("decision") or "allow")
+        if dec in {"deny", "ask", "force_ask"}:
             if h == "agy":
-                return {"decision": "deny", "reason": str(chk.get("message") or "")}
-            return {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": str(chk.get("message") or ""),
-                }
-            }
+                return {"decision": dec, "reason": str(chk.get("message") or "")}
+            cl_dec = "deny" if dec == "deny" else "ask"
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": cl_dec, "permissionDecisionReason": str(chk.get("message") or "")}}
         return {}
 
     if ev == "PostToolUse":
@@ -320,18 +407,8 @@ def render_agy_hooks_json() -> dict[str, Any]:
         "agov-capability-guard": {
             "SessionStart": [{"type": "command", "command": "agov hook agy SessionStart", "timeout": 5}],
             "PreInvocation": [{"type": "command", "command": "agov hook agy PreInvocation", "timeout": 3}],
-            "PreToolUse": [
-                {
-                    "matcher": "run_command|write_file|edit_file|mcp_.*",
-                    "hooks": [{"type": "command", "command": "agov hook agy PreToolUse", "timeout": 3}],
-                }
-            ],
-            "PostToolUse": [
-                {
-                    "matcher": "run_command|write_file|edit_file|mcp_.*",
-                    "hooks": [{"type": "command", "command": "agov hook agy PostToolUse", "timeout": 2}],
-                }
-            ],
+            "PreToolUse": [{"matcher": "run_command|write_file|edit_file|call_mcp_tool|mcp_.*", "hooks": [{"type": "command", "command": "agov hook agy PreToolUse", "timeout": 3}]}],
+            "PostToolUse": [{"matcher": "run_command|read_file|view_file|call_mcp_tool|mcp_.*", "hooks": [{"type": "command", "command": "agov hook agy PostToolUse", "timeout": 2}]}],
             "Stop": [{"type": "command", "command": "agov hook agy Stop", "timeout": 5}],
         }
     }
@@ -342,58 +419,36 @@ def render_claude_settings_hooks() -> dict[str, Any]:
     return {
         "SessionStart": [{"hooks": [{"type": "command", "command": "agov hook claude SessionStart", "timeout": 5}]}],
         "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "agov hook claude UserPromptSubmit", "timeout": 3}]}],
-        "PreToolUse": [
-            {
-                "matcher": "Bash|Write|Edit|mcp__.*",
-                "hooks": [{"type": "command", "command": "agov hook claude PreToolUse", "timeout": 3}],
-            }
-        ],
-        "PostToolUse": [
-            {
-                "matcher": "Bash|Write|Edit|mcp__.*",
-                "hooks": [{"type": "command", "command": "agov hook claude PostToolUse", "timeout": 2}],
-            }
-        ],
+        "PreToolUse": [{"matcher": "Bash|Write|Edit|mcp__.*", "hooks": [{"type": "command", "command": "agov hook claude PreToolUse", "timeout": 3}]}],
+        "PostToolUse": [{"matcher": "Bash|Read|mcp__.*", "hooks": [{"type": "command", "command": "agov hook claude PostToolUse", "timeout": 2}]}],
         "Stop": [{"hooks": [{"type": "command", "command": "agov hook claude Stop", "timeout": 5}]}],
     }
 
 
-def sync_host_hooks(
-    cfg: GovernorConfig,
-    *,
-    write_agy: bool = True,
-    write_claude: bool = True,
-) -> dict[str, Any]:
+def _write_json_lf(path: Path, data: dict[str, Any]) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return to_posix(path)
+
+
+def sync_host_hooks(cfg: GovernorConfig, *, write_agy: bool = True, write_claude: bool = True) -> dict[str, Any]:
     """Render portable host hook files cleanly while preserving unrelated settings keys."""
     written: list[str] = []
-    if write_agy:
-        agy_path = cfg.repo_root / ".agents" / "hooks.json"
-        agy_path.parent.mkdir(parents=True, exist_ok=True)
+    for enabled, rel, merge_top in ((write_agy, ".agents/hooks.json", True), (write_claude, ".claude/settings.json", False)):
+        if not enabled:
+            continue
+        p = cfg.repo_root / rel
         existing: dict[str, Any] = {}
-        if agy_path.is_file():
+        if p.is_file():
             try:
-                raw = json.loads(agy_path.read_text(encoding="utf-8-sig"))
+                raw = json.loads(p.read_text(encoding="utf-8-sig"))
                 if isinstance(raw, dict):
                     existing = raw
             except (OSError, json.JSONDecodeError):
                 existing = {}
-        existing.update(render_agy_hooks_json())
-        agy_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-        written.append(to_posix(agy_path))
-
-    if write_claude:
-        cl_path = cfg.repo_root / ".claude" / "settings.json"
-        cl_path.parent.mkdir(parents=True, exist_ok=True)
-        cl_existing: dict[str, Any] = {}
-        if cl_path.is_file():
-            try:
-                raw = json.loads(cl_path.read_text(encoding="utf-8-sig"))
-                if isinstance(raw, dict):
-                    cl_existing = raw
-            except (OSError, json.JSONDecodeError):
-                cl_existing = {}
-        cl_existing["hooks"] = render_claude_settings_hooks()
-        cl_path.write_text(json.dumps(cl_existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-        written.append(to_posix(cl_path))
-
+        if merge_top:
+            existing.update(render_agy_hooks_json())
+        else:
+            existing["hooks"] = render_claude_settings_hooks()
+        written.append(_write_json_lf(p, existing))
     return {"ok": True, "written": written}

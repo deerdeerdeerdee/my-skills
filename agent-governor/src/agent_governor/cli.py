@@ -11,15 +11,7 @@ from .audit import audit_repo, doctor_repo
 from .compiler import compile_index, load_or_compile_index
 from .config import MANIFEST_REL, load_config, resolve_repo_root, scaffold_governor_yaml, to_posix
 from .hooks import handle_hook, sync_host_hooks
-from .receipts import (
-    compute_content_hash,
-    gc_receipts,
-    hash_directory_tree,
-    hash_file,
-    issue_receipt,
-    list_receipts,
-    verify_receipt,
-)
+from .receipts import compute_content_hash, gc_receipts, hash_directory_tree, hash_file, issue_receipt, list_receipts, verify_receipt
 from .router import check_tool_bypass, find_capabilities, route_task_prefetch, route_turn_intent
 from .telemetry import build_telemetry_report, record_miss, record_usage
 
@@ -34,10 +26,7 @@ def _configure_stdio() -> None:
 
 
 def _emit(data: Any, *, as_json: bool = True) -> None:
-    if as_json:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
-    else:
-        print(json.dumps(data, ensure_ascii=False))
+    print(json.dumps(data, ensure_ascii=False, indent=2 if as_json else None))
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -153,6 +142,9 @@ def _cmd_hook(args: argparse.Namespace) -> int:
         payload = {}
     if not isinstance(payload, dict):
         payload = {}
+    if args.host == "agy" and args.event == "PreInvocation" and int(payload.get("invocationNum", 0) or 0) != 0:
+        print("{}")
+        return 0
     repo_hint = args.repo or payload.get("cwd") or (payload.get("workspacePaths") or [""])[0] or None
     try:
         cfg = load_config(repo_hint, state_dir_override=args.state_dir)
@@ -246,34 +238,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_rt = sub.add_parser("route", help="Run deterministic context routing")
     _add_common(p_rt)
     p_rt.add_argument("--mode", required=True, choices=("session_start", "turn_intent", "task_prefetch", "check_bypass"))
-    p_rt.add_argument("--text", default="")
-    p_rt.add_argument("--task-id", default="")
-    p_rt.add_argument("--domain", default="")
-    p_rt.add_argument("--workflow-stage", default="")
-    p_rt.add_argument("--triggers", default="")
-    p_rt.add_argument("--track-id", default="")
-    p_rt.add_argument("--market", default="")
+    for flg in ("--text", "--task-id", "--domain", "--workflow-stage", "--triggers", "--track-id", "--market", "--tool-name", "--tool-args-json"):
+        p_rt.add_argument(flg, default="")
     p_rt.add_argument("--workspace-mode", default="repo")
     p_rt.add_argument("--max-bytes", type=int, default=1500)
-    p_rt.add_argument("--tool-name", default="")
-    p_rt.add_argument("--tool-args-json", default="")
     p_rt.add_argument("--no-global-skills", action="store_true")
     p_rt.set_defaults(func=_cmd_route)
 
     p_rc = sub.add_parser("receipt", help="Issue, verify, list, or GC fail-closed Class A receipts")
     rc_sub = p_rc.add_subparsers(dest="receipt_cmd", required=True)
 
+    def _add_hash_flags(sp: argparse.ArgumentParser) -> None:
+        for hflg in ("--content-hash", "--hash-file", "--hash-dir", "--hash-text", "--caller-mode"):
+            sp.add_argument(hflg, default="")
+
     rc_is = rc_sub.add_parser("issue")
     _add_common(rc_is)
     rc_is.add_argument("--kind", required=True)
     rc_is.add_argument("--subject", required=True)
-    rc_is.add_argument("--content-hash", default="")
-    rc_is.add_argument("--hash-file", default="")
-    rc_is.add_argument("--hash-dir", default="")
-    rc_is.add_argument("--hash-text", default="")
+    _add_hash_flags(rc_is)
     rc_is.add_argument("--verdict", default="pass")
     rc_is.add_argument("--issuer", default="")
-    rc_is.add_argument("--caller-mode", default="")
     rc_is.add_argument("--ttl-hours", type=float, default=72.0)
     rc_is.add_argument("--meta-json", default="")
     rc_is.set_defaults(func=_cmd_receipt)
@@ -282,14 +267,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(rc_vf)
     rc_vf.add_argument("--rule", required=True)
     rc_vf.add_argument("--subject", required=True)
-    rc_vf.add_argument("--content-hash", default="")
-    rc_vf.add_argument("--hash-file", default="")
-    rc_vf.add_argument("--hash-dir", default="")
-    rc_vf.add_argument("--hash-text", default="")
+    _add_hash_flags(rc_vf)
     rc_vf.add_argument("--context-json", default="")
     rc_vf.add_argument("--emergency-override", action="store_true")
     rc_vf.add_argument("--override-reason", default="")
-    rc_vf.add_argument("--caller-mode", default="")
     rc_vf.set_defaults(func=_cmd_receipt)
 
     rc_ls = rc_sub.add_parser("list")
@@ -349,6 +330,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     _configure_stdio()
+    eff_argv = sys.argv[1:] if argv is None else list(argv)
+    if eff_argv[:3] == ["hook", "agy", "PreInvocation"]:
+        class _FastNs:
+            host = "agy"
+            event = "PreInvocation"
+            repo = eff_argv[eff_argv.index("--repo") + 1] if "--repo" in eff_argv and eff_argv.index("--repo") + 1 < len(eff_argv) else ""
+            state_dir = eff_argv[eff_argv.index("--state-dir") + 1] if "--state-dir" in eff_argv and eff_argv.index("--state-dir") + 1 < len(eff_argv) else ""
+        return _cmd_hook(_FastNs())  # type: ignore[arg-type]
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

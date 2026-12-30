@@ -109,12 +109,15 @@ def _collect_source_files(
     sk = sources.get("skills")
     sk_cfg = sk if isinstance(sk, dict) else {}
     proj_dirs = _norm_str_list(sk_cfg.get("project_dirs")) or [".agents/skills"]
+    only_proj_names = {x.lower() for x in _norm_str_list(sk_cfg.get("only_project_names"))}
     for rel in proj_dirs:
         pdir = cfg.repo_root / rel
         if pdir.is_dir():
             for child in sorted(pdir.iterdir()):
                 smd = child / "SKILL.md"
                 if child.is_dir() and smd.is_file():
+                    if only_proj_names and child.name.lower() not in only_proj_names:
+                        continue
                     files["project_skills"].append(smd)
 
     use_global = bool(sk_cfg.get("include_global", True)) if include_global_skills is None else bool(include_global_skills)
@@ -212,25 +215,15 @@ def compile_index(
                     cmd = f"uv run {rel} --help"
                 elif rel.endswith(".mjs") or rel.endswith(".js"):
                     cmd = f"node {rel}"
-            items.append(
-                {
-                    "id": f"script:{sid}",
-                    "short_id": sid,
-                    "kind": "script",
-                    "script_kind": kind_raw,
-                    "domain": str(entry.get("domain") or "general").strip(),
-                    "enforcement": enf,
-                    "title": sid,
-                    "summary": summary,
-                    "intent_tags": _norm_str_list(entry.get("intent_tags")),
-                    "intent_patterns": _norm_str_list(entry.get("intent_patterns")),
-                    "replaces_diy": _norm_str_list(entry.get("replaces_diy")),
-                    "preconditions": _norm_str_list(entry.get("preconditions")),
-                    "canonical_cmd": cmd,
-                    "path": rel,
-                    "priority": int(entry.get("priority") or 50),
-                }
-            )
+            items.append({
+                "id": f"script:{sid}", "short_id": sid, "kind": "script", "script_kind": kind_raw,
+                "domain": str(entry.get("domain") or "general").strip(), "enforcement": enf,
+                "title": sid, "summary": summary, "intent_tags": _norm_str_list(entry.get("intent_tags")),
+                "intent_patterns": _norm_str_list(entry.get("intent_patterns")),
+                "replaces_diy": _norm_str_list(entry.get("replaces_diy")),
+                "preconditions": _norm_str_list(entry.get("preconditions")),
+                "canonical_cmd": cmd, "path": rel, "priority": int(entry.get("priority") or 50),
+            })
             counts["script"] += 1
 
     # 2. Skills (project first, then global deduplicated)
@@ -248,25 +241,18 @@ def compile_index(
             ov = skill_overrides.get(sname) if isinstance(skill_overrides.get(sname), dict) else {}
             desc = str(fm.get("description") or "").strip()
             rel_path = to_posix(smd.relative_to(cfg.repo_root)) if scope == "project" else to_posix(smd)
-            items.append(
-                {
-                    "id": f"skill:{sname}",
-                    "short_id": sname,
-                    "kind": "skill",
-                    "scope": scope,
-                    "domain": str(ov.get("domain") or ("project" if scope == "project" else "global")).strip(),
-                    "enforcement": str(ov.get("enforcement") or ("B_CONTEXT_PUSH" if scope == "project" else "C_ON_DEMAND")).strip(),
-                    "title": sname,
-                    "summary": desc[:320],
-                    "intent_tags": _norm_str_list(ov.get("intent_tags")) or _norm_str_list(fm.get("intent_tags")),
-                    "intent_patterns": _norm_str_list(ov.get("intent_patterns")),
-                    "replaces_diy": _norm_str_list(ov.get("replaces_diy")),
-                    "preconditions": _norm_str_list(ov.get("preconditions")),
-                    "canonical_cmd": f"Read skill `{sname}` ({rel_path})",
-                    "path": rel_path,
-                    "priority": int(ov.get("priority") or (65 if scope == "project" else 45)),
-                }
-            )
+            items.append({
+                "id": f"skill:{sname}", "short_id": sname, "kind": "skill", "scope": scope,
+                "domain": str(ov.get("domain") or ("project" if scope == "project" else "global")).strip(),
+                "enforcement": str(ov.get("enforcement") or ("B_CONTEXT_PUSH" if scope == "project" else "C_ON_DEMAND")).strip(),
+                "title": sname, "summary": desc[:320],
+                "intent_tags": _norm_str_list(ov.get("intent_tags")) or _norm_str_list(fm.get("intent_tags")),
+                "intent_patterns": _norm_str_list(ov.get("intent_patterns")),
+                "replaces_diy": _norm_str_list(ov.get("replaces_diy")),
+                "preconditions": _norm_str_list(ov.get("preconditions")),
+                "canonical_cmd": f"Read skill `{sname}` ({rel_path})", "path": rel_path,
+                "priority": int(ov.get("priority") or (65 if scope == "project" else 45)),
+            })
             counts["skill"] += 1
 
     # 3. Playbook Cards (stage-gated)
@@ -283,28 +269,17 @@ def compile_index(
         cid = str(fm.get("card_id") or md.stem).strip()
         rel_path = to_posix(md.relative_to(cfg.repo_root))
         domain = md.parent.name
-        items.append(
-            {
-                "id": f"playbook:{cid}",
-                "short_id": cid,
-                "kind": "playbook",
-                "domain": domain,
-                "business_stage": bstage,
-                "workflow_stage": _norm_str_list(fm.get("workflow_stage")),
-                "enforcement": "B_CONTEXT_PUSH",
-                "title": str(fm.get("title") or cid).strip(),
-                "summary": _extract_first_bullet_or_sentence(body),
-                "intent_tags": _norm_str_list(fm.get("triggers")) + _norm_str_list(fm.get("workflow_stage")),
-                "intent_patterns": [],
-                "tracks": _norm_str_list(fm.get("tracks")) or ["ALL"],
-                "markets": _norm_str_list(fm.get("markets")) or ["ALL"],
-                "replaces_diy": [],
-                "preconditions": [],
-                "canonical_cmd": f"Apply playbook `{cid}` ({rel_path})",
-                "path": rel_path,
-                "priority": int(fm.get("priority") or 60),
-            }
-        )
+        items.append({
+            "id": f"playbook:{cid}", "short_id": cid, "kind": "playbook", "domain": domain,
+            "business_stage": bstage, "workflow_stage": _norm_str_list(fm.get("workflow_stage")),
+            "enforcement": "B_CONTEXT_PUSH", "title": str(fm.get("title") or cid).strip(),
+            "summary": _extract_first_bullet_or_sentence(body),
+            "intent_tags": _norm_str_list(fm.get("triggers")) + _norm_str_list(fm.get("workflow_stage")),
+            "intent_patterns": [], "tracks": _norm_str_list(fm.get("tracks")) or ["ALL"],
+            "markets": _norm_str_list(fm.get("markets")) or ["ALL"], "replaces_diy": [], "preconditions": [],
+            "canonical_cmd": f"Apply playbook `{cid}` ({rel_path})", "path": rel_path,
+            "priority": int(fm.get("priority") or 60),
+        })
         counts["playbook"] += 1
 
     # 4. External CLIs / MCPs declared in governor.yaml
@@ -318,28 +293,20 @@ def compile_index(
         binary = str(ext.get("binary") or "").strip()
         available = bool(shutil.which(binary)) if (probe_binaries and binary) else None
         domains = _norm_str_list(ext.get("domain_stage") or ext.get("domain"))
-        items.append(
-            {
-                "id": f"ext:{eid}",
-                "short_id": eid,
-                "kind": "external_tool",
-                "tool_kind": str(ext.get("kind") or "external_cli").strip(),
-                "binary": binary,
-                "available": available,
-                "domain": domains[0] if domains else "general",
-                "domains": domains,
-                "enforcement": str(ext.get("enforcement") or "C_ON_DEMAND").strip(),
-                "title": str(ext.get("title") or eid).strip(),
-                "summary": str(ext.get("summary") or "").strip(),
-                "intent_tags": _norm_str_list(ext.get("intent_tags")),
-                "intent_patterns": _norm_str_list(ext.get("intent_patterns")),
-                "replaces_diy": _norm_str_list(ext.get("replaces_diy")),
-                "preconditions": _norm_str_list(ext.get("preconditions")),
-                "canonical_cmd": str(ext.get("canonical_cmd") or "").strip(),
-                "path": "",
-                "priority": int(ext.get("priority") or 65),
-            }
-        )
+        items.append({
+            "id": f"ext:{eid}", "short_id": eid, "kind": "external_tool",
+            "tool_kind": str(ext.get("kind") or "external_cli").strip(),
+            "binary": binary, "available": available,
+            "domain": domains[0] if domains else "general", "domains": domains,
+            "enforcement": str(ext.get("enforcement") or "C_ON_DEMAND").strip(),
+            "title": str(ext.get("title") or eid).strip(), "summary": str(ext.get("summary") or "").strip(),
+            "intent_tags": _norm_str_list(ext.get("intent_tags")),
+            "intent_patterns": _norm_str_list(ext.get("intent_patterns")),
+            "replaces_diy": _norm_str_list(ext.get("replaces_diy")),
+            "preconditions": _norm_str_list(ext.get("preconditions")),
+            "canonical_cmd": str(ext.get("canonical_cmd") or "").strip(),
+            "path": "", "priority": int(ext.get("priority") or 65),
+        })
         counts["external_tool"] += 1
 
     index = {
@@ -359,6 +326,21 @@ def compile_index(
             tmp = cache_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             os.replace(tmp, cache_path)
+            if cfg.manifest_path.is_file():
+                from .config import resolve_main_repo_root
+
+                st = cfg.manifest_path.stat()
+                dgit = resolve_main_repo_root(cfg.repo_root) / ".git"
+                mcache = (dgit / "agov-manifest-cache.json") if dgit.is_dir() else (cfg.cache_dir / ".manifest-cache.json")
+                mtmp = mcache.with_suffix(".json.tmp")
+                mtmp.write_text(
+                    json.dumps(
+                        {"manifest_path": to_posix(cfg.manifest_path), "sig": f"{st.st_mtime_ns}:{st.st_size}", "raw": cfg.raw},
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                os.replace(mtmp, mcache)
         except OSError:
             pass
 

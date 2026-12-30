@@ -9,6 +9,11 @@ from .config import GovernorConfig
 
 _ASCII_WORD_RE = re.compile(r"[a-z0-9][a-z0-9._-]{1,}", re.IGNORECASE)
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_CJK_ASCII_SPACE_RE = re.compile(
+    r"(?<=[\u4e00-\u9fff])\s+(?=[a-z0-9])|(?<=[a-z0-9])\s+(?=[\u4e00-\u9fff])",
+    re.IGNORECASE,
+)
+_CMD_SPLIT_RE = re.compile(r"(?:\r?\n|;|&&|\|\|)")
 _STOP_WORDS = frozenset(
     {
         "the", "and", "for", "with", "this", "that", "from", "into", "help", "please",
@@ -46,12 +51,18 @@ def _extract_tokens(text: str) -> tuple[set[str], set[str]]:
     return ascii_toks, cjk_grams
 
 
-def _tag_matches(query_low: str, ascii_toks: set[str], tag: str) -> bool:
+def _normalize_cjk_spacing(text: str) -> str:
+    return _CJK_ASCII_SPACE_RE.sub("", (text or "").lower())
+
+
+def _tag_matches(query_low: str, ascii_toks: set[str], tag: str, *, query_compact: str = "") -> bool:
     t = (tag or "").strip().lower()
     if not t:
         return False
     if re.search(r"[\u4e00-\u9fff]", t):
-        return len(t) >= 2 and t in query_low
+        t_comp = _normalize_cjk_spacing(t)
+        q_comp = query_compact or _normalize_cjk_spacing(query_low)
+        return len(t_comp) >= 2 and (t in query_low or t_comp in q_comp)
     if any(ch in t for ch in (" ", "/", ".", "-", "_", ":")):
         if len(t) >= 4:
             return t in query_low
@@ -80,12 +91,11 @@ def _score_item(
 
     score = 0.0
     signals: list[str] = []
+    q_comp = _normalize_cjk_spacing(query_low)
 
     item_id = str(item.get("id") or "")
     short_id = str(item.get("short_id") or "")
-    if boost_ids and (item_id in boost_ids or short_id in boost_ids):
-        score += 5.0
-        signals.append("domain_route_boost")
+    is_boosted = bool(boost_ids and (item_id in boost_ids or short_id in boost_ids))
 
     # 1. Explicit regex patterns
     for pat in item.get("intent_patterns") or []:
@@ -99,14 +109,14 @@ def _score_item(
     # 2. Exact intent_tags / triggers
     tag_hits = 0
     for tag in item.get("intent_tags") or []:
-        if _tag_matches(query_low, ascii_toks, tag):
+        if _tag_matches(query_low, ascii_toks, tag, query_compact=q_comp):
             tag_hits += 1
             score += 3.2 if tag_hits <= 3 else 1.2
             signals.append(f"tag:{tag}")
 
     # 3. Direct name / short_id hit
     sid_low = short_id.lower()
-    if sid_low and len(sid_low) >= 3 and _tag_matches(query_low, ascii_toks, sid_low):
+    if sid_low and len(sid_low) >= 3 and _tag_matches(query_low, ascii_toks, sid_low, query_compact=q_comp):
         score += 4.0
         signals.append(f"id:{short_id}")
 
@@ -128,6 +138,10 @@ def _score_item(
         score += min(2.4, 0.7 * len(common_cjk))
         signals.extend(f"cjk:{g}" for g in sorted(common_cjk)[:3])
 
+    if is_boosted:
+        score += 3.2 if score > 0 else 2.2
+        signals.insert(0, "domain_route_boost")
+
     if score <= 0:
         return 0.0, []
 
@@ -144,6 +158,7 @@ def _match_domain_routes(cfg: GovernorConfig, query_text: str) -> list[dict[str,
     if not isinstance(routes, list):
         return []
     q_low = (query_text or "").lower()
+    q_comp = _normalize_cjk_spacing(q_low)
     ascii_toks, _ = _extract_tokens(q_low)
     hits: list[dict[str, Any]] = []
     for rt in routes:
@@ -160,7 +175,7 @@ def _match_domain_routes(cfg: GovernorConfig, query_text: str) -> list[dict[str,
             except re.error:
                 continue
         for kw in rt.get("keywords") or []:
-            if _tag_matches(q_low, ascii_toks, str(kw)):
+            if _tag_matches(q_low, ascii_toks, str(kw), query_compact=q_comp):
                 matched_by.append(f"kw:{kw}")
         if matched_by:
             hits.append(
@@ -200,33 +215,18 @@ def find_capabilities(
     scored: list[tuple[float, dict[str, Any], list[str]]] = []
 
     for item in index.get("items") or []:
-        sc, sigs = _score_item(
-            item,
-            q_low,
-            ascii_toks,
-            cjk_grams,
-            domain_filter=domain,
-            enforcement_filter=enforcement,
-            boost_ids=boost_ids,
-        )
+        sc, sigs = _score_item(item, q_low, ascii_toks, cjk_grams, domain_filter=domain, enforcement_filter=enforcement, boost_ids=boost_ids)
         if sc >= float(min_score):
             scored.append((sc, item, sigs))
 
     scored.sort(key=lambda tup: (-tup[0], str(tup[1].get("id") or "")))
     matches = [
         {
-            "id": item["id"],
-            "short_id": item.get("short_id", ""),
-            "kind": item["kind"],
-            "domain": item.get("domain", ""),
-            "enforcement": item.get("enforcement", "C_ON_DEMAND"),
-            "score": sc,
-            "matched_signals": sigs,
-            "title": item.get("title", ""),
-            "summary": item.get("summary", ""),
-            "canonical_cmd": item.get("canonical_cmd", ""),
-            "preconditions": item.get("preconditions", []),
-            "path": item.get("path", ""),
+            "id": item["id"], "short_id": item.get("short_id", ""), "kind": item["kind"],
+            "domain": item.get("domain", ""), "enforcement": item.get("enforcement", "C_ON_DEMAND"),
+            "score": sc, "matched_signals": sigs, "title": item.get("title", ""),
+            "summary": item.get("summary", ""), "canonical_cmd": item.get("canonical_cmd", ""),
+            "preconditions": item.get("preconditions", []), "path": item.get("path", ""),
         }
         for sc, item, sigs in scored[: max(1, int(top_k))]
     ]
@@ -281,7 +281,7 @@ def route_turn_intent(
     for card in picked_cards:
         lines.append(f"- 卡片 `{card['short_id']}`: {card['title']}")
     for tool in picked_tools:
-        tag = "[必用]" if tool.get("enforcement") == "A_MANDATORY" else "[可用]"
+        tag = "[标准入口]" if tool.get("enforcement") == "A_MANDATORY" else "[推荐工具]"
         cmd = tool.get("canonical_cmd") or tool.get("path") or tool["short_id"]
         lines.append(f"- {tag} `{cmd}`")
 
@@ -316,6 +316,8 @@ def route_task_prefetch(
     tr_set = {str(x).strip().lower() for x in (triggers or []) if str(x).strip()}
     tk_low = (track_id or "").strip().lower()
     mk_up = (market or "").strip().upper()
+    if not dom and not ws and not tr_set:
+        return {"ok": True, "task_id": task_id, "workspace_mode": workspace_mode, "cards": [], "tools": [], "skills": [], "manifest_md": "", "bytes": 0}
 
     cards: list[tuple[float, dict[str, Any]]] = []
     tools: list[tuple[float, dict[str, Any]]] = []
@@ -382,16 +384,30 @@ def route_task_prefetch(
             lines.append(f"  - [{badge}] `{t.get('canonical_cmd') or t.get('path')}`")
 
     manifest_md = _truncate_utf8("\n".join(lines), max_bytes)
-    return {
-        "ok": True,
-        "task_id": task_id,
-        "workspace_mode": workspace_mode,
-        "cards": [c["short_id"] for c in top_cards],
-        "tools": [t["id"] for t in top_tools],
-        "skills": [s["short_id"] for s in top_skills],
-        "manifest_md": manifest_md,
-        "bytes": len(manifest_md.encode("utf-8")),
-    }
+    return {"ok": True, "task_id": task_id, "workspace_mode": workspace_mode, "cards": [c["short_id"] for c in top_cards], "tools": [t["id"] for t in top_tools], "skills": [s["short_id"] for s in top_skills], "manifest_md": manifest_md, "bytes": len(manifest_md.encode("utf-8"))}
+
+
+def _strip_shell_comments(cmd_text: str) -> str:
+    cleaned: list[str] = []
+    for raw_ln in (cmd_text or "").splitlines():
+        ln = re.sub(r"(?:^|\s)#.*$", "", raw_ln).strip()
+        if ln:
+            cleaned.append(ln)
+    return "\n".join(cleaned)
+
+
+def _expand_tool_aliases(tool_name: str, tool_args: dict[str, Any] | str | None) -> set[str]:
+    tname = str(tool_name or "").strip()
+    aliases = {tname}
+    if tname == "call_mcp_tool" and isinstance(tool_args, dict):
+        srv = str(tool_args.get("ServerName") or tool_args.get("server_name") or "").strip()
+        tn = str(tool_args.get("ToolName") or tool_args.get("tool_name") or "").strip()
+        if srv and tn:
+            srv_u = srv.replace("-", "_")
+            aliases.update({f"mcp_{srv}_{tn}", f"mcp_{srv_u}_{tn}", f"mcp__{srv}__{tn}", f"mcp__{srv_u}__{tn}"})
+            if srv_u.endswith("_image"):
+                aliases.add(f"mcp_{srv_u[:-6]}_{tn}")
+    return aliases
 
 
 def check_tool_bypass(
@@ -401,43 +417,54 @@ def check_tool_bypass(
 ) -> dict[str, Any]:
     """Check a PreToolUse invocation against declarative zero-false-positive bypass guards."""
     tname = str(tool_name or "").strip()
-    args_text = (
+    aliases = _expand_tool_aliases(tname, tool_args)
+    is_shell_tool = tname.lower() in {"run_command", "bash", "shell"}
+    cmd_raw = ""
+    if is_shell_tool and isinstance(tool_args, dict):
+        cmd_raw = str(tool_args.get("CommandLine") or tool_args.get("command") or tool_args.get("cmd") or "")
+    elif isinstance(tool_args, str):
+        cmd_raw = tool_args
+
+    full_args_text = (
         tool_args
         if isinstance(tool_args, str)
         else json.dumps(tool_args or {}, ensure_ascii=False)
     )
-    args_low = args_text.lower()
+    segments: list[str] = []
+    if is_shell_tool and cmd_raw:
+        stripped = _strip_shell_comments(cmd_raw)
+        segments = [seg.strip() for seg in _CMD_SPLIT_RE.split(stripped) if seg.strip()]
+    if not segments:
+        segments = [_strip_shell_comments(full_args_text) if is_shell_tool else full_args_text]
 
     for bg in cfg.bypass_guards:
         mode = str(bg.get("mode") or "warn_only").strip().lower()
         if mode == "off":
             continue
         tools = [str(x).strip() for x in (bg.get("tools") or []) if str(x).strip()]
-        if tools and not any(re.fullmatch(t, tname) or t == tname or t == "*" for t in tools):
+        if tools and not any(
+            any(re.fullmatch(t, al) or t == al or t == "*" for al in aliases)
+            for t in tools
+        ):
             continue
         allow_paths = [str(x).strip().lower().replace("\\", "/") for x in (bg.get("allow_paths") or []) if str(x).strip()]
-        norm_args = args_low.replace("\\", "/")
-        if allow_paths and any(ap in norm_args for ap in allow_paths):
-            continue
         allow_contains = [str(x).strip().lower() for x in (bg.get("allow_cmd_contains") or []) if str(x).strip()]
-        if allow_contains and any(ac in norm_args for ac in allow_contains):
-            continue
         pat = str(bg.get("pattern") or "").strip()
-        matched = True
-        if pat:
-            try:
-                matched = bool(re.search(pat, args_text, flags=re.IGNORECASE))
-            except re.error:
-                matched = False
-        if matched:
-            decision = "deny" if mode == "deny" else "allow"
-            return {
-                "ok": True,
-                "matched": True,
-                "guard_id": str(bg.get("id") or "bypass_guard"),
-                "mode": mode,
-                "decision": decision,
-                "message": str(bg.get("message") or "Bypass guard triggered."),
-            }
+
+        for seg in segments:
+            norm_seg = seg.lower().replace("\\", "/")
+            if allow_paths and any(ap in norm_seg for ap in allow_paths):
+                continue
+            if allow_contains and any(ac in norm_seg for ac in allow_contains):
+                continue
+            matched = True
+            if pat:
+                try:
+                    matched = bool(re.search(pat, seg, flags=re.IGNORECASE))
+                except re.error:
+                    matched = False
+            if matched:
+                decision = mode if mode in {"deny", "ask", "force_ask"} else "allow"
+                return {"ok": True, "matched": True, "guard_id": str(bg.get("id") or "bypass_guard"), "mode": mode, "decision": decision, "message": str(bg.get("message") or "Bypass guard triggered.")}
 
     return {"ok": True, "matched": False, "guard_id": "", "mode": "off", "decision": "allow", "message": ""}

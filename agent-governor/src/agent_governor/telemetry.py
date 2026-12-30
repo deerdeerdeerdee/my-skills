@@ -73,53 +73,30 @@ def _read_jsonl(path: Path, *, cutoff_utc: dt.datetime | None = None) -> list[di
 
 
 def record_usage(
-    cfg: GovernorConfig,
-    *,
-    capability_id: str,
-    caller_mode: str = "interactive",
-    host: str = "",
-    ok: bool = True,
-    detail: str = "",
-    now_utc: dt.datetime | None = None,
+    cfg: GovernorConfig, *, capability_id: str, caller_mode: str = "interactive",
+    host: str = "", ok: bool = True, detail: str = "", now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     row = {
-        "ts_utc": _iso_utc(_utc_now(now_utc)),
-        "project_id": cfg.project_id,
-        "capability_id": str(capability_id or "").strip(),
-        "caller_mode": str(caller_mode or "interactive").strip(),
-        "host": str(host or "").strip(),
-        "ok": bool(ok),
-        "detail": str(detail or "")[:180],
+        "ts_utc": _iso_utc(_utc_now(now_utc)), "project_id": cfg.project_id,
+        "capability_id": str(capability_id or "").strip(), "caller_mode": str(caller_mode or "interactive").strip(),
+        "host": str(host or "").strip(), "ok": bool(ok), "detail": str(detail or "")[:180],
     }
-    written = _append_jsonl(cfg.usage_log, row)
-    return {"ok": written, "row": row}
+    return {"ok": _append_jsonl(cfg.usage_log, row), "row": row}
 
 
 def record_miss(
-    cfg: GovernorConfig,
-    *,
-    miss_type: str,
-    rule_id: str,
-    mode: str = "warn_only",
-    host: str = "",
-    caller_mode: str = "interactive",
-    subject: str = "",
-    reason: str = "",
+    cfg: GovernorConfig, *, miss_type: str, rule_id: str, mode: str = "warn_only",
+    host: str = "", caller_mode: str = "interactive", subject: str = "", reason: str = "",
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     row = {
-        "ts_utc": _iso_utc(_utc_now(now_utc)),
-        "project_id": cfg.project_id,
-        "miss_type": str(miss_type or "").strip(),
-        "rule_id": str(rule_id or "").strip(),
-        "mode": str(mode or "warn_only").strip(),
-        "host": str(host or "").strip(),
+        "ts_utc": _iso_utc(_utc_now(now_utc)), "project_id": cfg.project_id,
+        "miss_type": str(miss_type or "").strip(), "rule_id": str(rule_id or "").strip(),
+        "mode": str(mode or "warn_only").strip(), "host": str(host or "").strip(),
         "caller_mode": str(caller_mode or "interactive").strip(),
-        "subject": str(subject or "")[:120],
-        "reason": str(reason or "")[:240],
+        "subject": str(subject or "")[:120], "reason": str(reason or "")[:240],
     }
-    written = _append_jsonl(cfg.misses_log, row)
-    return {"ok": written, "row": row}
+    return {"ok": _append_jsonl(cfg.misses_log, row), "row": row}
 
 
 def _scan_ephemeral_clusters(cfg: GovernorConfig) -> list[dict[str, Any]]:
@@ -196,34 +173,20 @@ def build_telemetry_report(
         cid = str(item.get("id") or "")
         sid = str(item.get("short_id") or "")
         if cid and cid not in seen_ids and sid not in seen_ids:
-            zero_hit.append(
-                {
-                    "id": cid,
-                    "kind": str(item.get("kind") or ""),
-                    "enforcement": str(item.get("enforcement") or ""),
-                    "domain": str(item.get("domain") or ""),
-                }
-            )
+            zero_hit.append({"id": cid, "kind": str(item.get("kind") or ""), "enforcement": str(item.get("enforcement") or ""), "domain": str(item.get("domain") or "")})
 
     eph_clusters = _scan_ephemeral_clusters(cfg)
     total_events = len(usage_rows) + len(miss_rows)
     miss_rate = round(len(miss_rows) / total_events, 4) if total_events > 0 else 0.0
 
     return {
-        "ok": True,
-        "project_id": cfg.project_id,
-        "window_days": int(days),
-        "generated_at_utc": _iso_utc(ref),
-        "usage_count": len(usage_rows),
-        "miss_count": len(miss_rows),
-        "miss_rate": miss_rate,
+        "ok": True, "project_id": cfg.project_id, "window_days": int(days), "generated_at_utc": _iso_utc(ref),
+        "usage_count": len(usage_rows), "miss_count": len(miss_rows), "miss_rate": miss_rate,
         "top_used": [{"id": k, "count": v} for k, v in usage_by_cap.most_common(15)],
         "usage_by_host": dict(usage_by_host),
         "top_misses": [{"rule_id": k, "count": v} for k, v in misses_by_rule.most_common(15)],
-        "misses_by_host": dict(misses_by_host),
-        "misses_by_type": dict(misses_by_type),
-        "zero_hit_count": len(zero_hit),
-        "zero_hit_sample": zero_hit[:25],
+        "misses_by_host": dict(misses_by_host), "misses_by_type": dict(misses_by_type),
+        "zero_hit_count": len(zero_hit), "zero_hit_sample": zero_hit[:25],
         "ephemeral_clusters": eph_clusters,
         "mcp_escalation_recommended": bool(len(miss_rows) >= 10 and miss_rate > 0.15),
     }

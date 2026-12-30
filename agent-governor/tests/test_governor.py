@@ -42,11 +42,15 @@ def _make_sample_repo(root: Path) -> Path:
     (root / ".git").mkdir(parents=True, exist_ok=True)
     (root / "scripts").mkdir(parents=True, exist_ok=True)
     (root / "scripts" / "mailer.py").write_text(
-        "import argparse\np = argparse.ArgumentParser()\ns = p.add_subparsers()\ns.add_parser('send')\ns.add_parser('check')\n",
+        "import argparse\np = argparse.ArgumentParser()\ns = p.add_subparsers()\nc = s.add_parser('send')\nc.add_argument('--json', action='store_true')\ns.add_parser('check')\n",
         encoding="utf-8",
     )
     (root / "scripts" / "qa_gate.py").write_text(
-        "import argparse\np = argparse.ArgumentParser()\ns = p.add_subparsers()\ns.add_parser('check')\n",
+        "import argparse\np = argparse.ArgumentParser()\ns = p.add_subparsers()\nc = s.add_parser('check')\nc.add_argument('--json', action='store_true')\n",
+        encoding="utf-8",
+    )
+    (root / "scripts" / "pdf_check.py").write_text(
+        "import argparse\np = argparse.ArgumentParser()\np.add_argument('--json', action='store_true')\n",
         encoding="utf-8",
     )
     (root / "scripts" / "internal_helper.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -204,6 +208,10 @@ bypass_guards:
     tools: [run_command]
     pattern: "sqlite3.*UPDATE"
     message: "Avoid raw sqlite UPDATE."
+  - id: NO_RAW_IMG_MCP
+    mode: deny
+    tools: [mcp_magpie_generate_image, mcp__magpie-image__generate_image]
+    message: "Use img-forge instead of raw magpie-image MCP."
 stop_checks:
   enabled: true
   max_continuations_per_turn: 1
@@ -276,7 +284,7 @@ class TestAgentGovernor(unittest.TestCase):
             cfg = load_config(root)
             idx = compile_index(cfg, include_global_skills=False)
 
-            fres = find_capabilities(idx, "帮我生图去水印", cfg=cfg)
+            fres = find_capabilities(idx, "帮我生图 去水印", cfg=cfg)
             self.assertTrue(any(m["id"] == "ext:img-forge" for m in fres["matches"]))
 
             # Positive turn intent
@@ -284,13 +292,19 @@ class TestAgentGovernor(unittest.TestCase):
             self.assertTrue(r_pos["matched"])
             self.assertLessEqual(len(r_pos["inject_text"].encode("utf-8")), 800)
             self.assertIn("msg-tone", r_pos["inject_text"])
+            self.assertIn("[标准入口]", r_pos["inject_text"])
 
             # Casual chat stays completely silent (0 bytes)
             r_neg = route_turn_intent(cfg, idx, "你好，今天天气真不错啊，谢谢")
             self.assertFalse(r_neg["matched"])
             self.assertEqual(r_neg["inject_text"], "")
 
-            # Isolated workspace task prefetch
+            # Blank-domain isolated run stays silent (no random skill/tool pollution in blind review!)
+            pref_blank = route_task_prefetch(cfg, idx, task_id="blind-redteam", domain="", workspace_mode="isolated")
+            self.assertEqual(pref_blank["manifest_md"], "")
+            self.assertEqual(pref_blank["bytes"], 0)
+
+            # Isolated workspace task prefetch with explicit domain
             pref = route_task_prefetch(cfg, idx, task_id="bg-mail", domain="messaging", workspace_mode="isolated")
             self.assertIn("Isolated workdir active", pref["manifest_md"])
             self.assertIn("msg-tone", pref["cards"])
@@ -337,24 +351,43 @@ class TestAgentGovernor(unittest.TestCase):
             self.assertFalse(b3["ok"])
             self.assertEqual(b3["missing"][0]["kind"], "pdf_ok")
 
-            # 6) Emergency override requires non-empty reason
-            ov = verify_receipt(
+            # 6) CLI self-override is blocked by default; out-of-band env override logs receipt
+            ov_blocked = verify_receipt(
                 cfg,
                 rule_id="G1_MAIL_SEND",
                 subject_key="lead:L-9",
                 content_hash=h2,
                 emergency_override=True,
-                override_reason="Boss approved urgent resend",
+                override_reason="Agent trying to self-override",
                 now_utc=now,
             )
+            self.assertFalse(ov_blocked["ok"])
+            import os as _os
+
+            _os.environ["AGOV_EMERGENCY_OVERRIDE"] = "boss-approved"
+            try:
+                ov = verify_receipt(
+                    cfg,
+                    rule_id="G1_MAIL_SEND",
+                    subject_key="lead:L-9",
+                    content_hash=h2,
+                    override_reason="Boss approved urgent resend",
+                    now_utc=now,
+                )
+            finally:
+                _os.environ.pop("AGOV_EMERGENCY_OVERRIDE", None)
             self.assertTrue(ov["ok"])
             self.assertTrue(ov["override"])
 
-            # 7) Directory tree hashing detects edits
+            # 7) Directory tree hashing detects tracked edits while ignoring local .dev.vars / media-local
             sdir = root / "site_src"
             sdir.mkdir()
             (sdir / "index.html").write_text("<h1>v1</h1>", encoding="utf-8")
             dh1 = hash_directory_tree(sdir)
+            (sdir / ".dev.vars").write_text("SECRET=1", encoding="utf-8")
+            (sdir / "media-local").mkdir()
+            (sdir / "media-local" / "raw.webp").write_bytes(b"123")
+            self.assertEqual(dh1, hash_directory_tree(sdir))
             (sdir / "index.html").write_text("<h1>v2</h1>", encoding="utf-8")
             dh2 = hash_directory_tree(sdir)
             self.assertNotEqual(dh1, dh2)
@@ -418,9 +451,53 @@ class TestAgentGovernor(unittest.TestCase):
                 cfg,
                 host="agy",
                 event="PreToolUse",
-                payload={"toolCall": {"name": "run_command", "args": {"CommandLine": "scripts/mailer.py smtplib.SMTP"}}},
+                payload={"toolCall": {"name": "run_command", "args": {"CommandLine": "uv run scripts/mailer.py send --json"}}},
             )
             self.assertEqual(exempt_out, {})
+
+            # Comment injection & chained command piggyback MUST NOT bypass deny guard!
+            comment_inject = handle_hook(
+                cfg,
+                host="agy",
+                event="PreToolUse",
+                payload={"toolCall": {"name": "run_command", "args": {"CommandLine": "python -c 'smtplib.SMTP()' # scripts/mailer.py"}}},
+            )
+            self.assertEqual(comment_inject.get("decision"), "deny")
+
+            chain_piggyback = handle_hook(
+                cfg,
+                host="agy",
+                event="PreToolUse",
+                payload={"toolCall": {"name": "run_command", "args": {"CommandLine": "uv run scripts/mailer.py send; python -c 'smtplib.SMTP()'"}}},
+            )
+            self.assertEqual(chain_piggyback.get("decision"), "deny")
+
+            # Lazy MCP `call_mcp_tool` to magpie-image MUST be denied!
+            lazy_mcp_deny = handle_hook(
+                cfg,
+                host="agy",
+                event="PreToolUse",
+                payload={"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "magpie-image", "ToolName": "generate_image", "Arguments": {}}}},
+            )
+            self.assertEqual(lazy_mcp_deny.get("decision"), "deny")
+
+            # PostToolUse on read_file records skill:* and playbook:* usage telemetry!
+            handle_hook(
+                cfg,
+                host="agy",
+                event="PostToolUse",
+                payload={"conversationId": "c1", "artifactDirectoryPath": str(art_dir), "toolCall": {"name": "read_file", "args": {"Path": str(root / ".agents" / "skills" / "demo-mail-ops" / "SKILL.md")}}},
+            )
+            handle_hook(
+                cfg,
+                host="agy",
+                event="PostToolUse",
+                payload={"conversationId": "c1", "artifactDirectoryPath": str(art_dir), "toolCall": {"name": "read_file", "args": {"Path": str(root / "playbooks" / "cards" / "messaging" / "msg-tone.md")}}},
+            )
+            t_after_reads = build_telemetry_report(cfg, compile_index(cfg, include_global_skills=False), days=7)
+            used_ids = {x["id"] for x in t_after_reads["top_used"]}
+            self.assertIn("skill:demo-mail-ops", used_ids)
+            self.assertIn("playbook:msg-tone", used_ids)
 
             warn_out = handle_hook(
                 cfg,

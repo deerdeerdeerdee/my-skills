@@ -52,6 +52,8 @@ def _check_canonical_cmd_subcommand(repo_root: Path, script_rel: str, canonical_
     parsers = set(_ADD_PARSER_RE.findall(src))
     if parsers and subcmd not in parsers:
         return f"canonical_cmd subcommand {subcmd!r} not found in add_parser() choices of {script_rel}"
+    if "--json" in canonical_cmd and ('"--json"' not in src and "'--json'" not in src):
+        return f"canonical_cmd specifies `--json`, but {script_rel} does not define a `--json` CLI flag"
     return None
 
 
@@ -82,11 +84,17 @@ def run_routing_eval(
 
         if expect_match:
             positive_total += 1
-            fres = find_capabilities(index, query, cfg=cfg, top_k=int(c.get("top_k") or 6), min_score=1.0)
+            eval_mode = str(c.get("eval_mode") or "turn_intent").strip().lower()
             rres = route_turn_intent(cfg, index, query)
-            found_ids = {m["id"] for m in fres.get("matches") or []} | {m["short_id"] for m in fres.get("matches") or []}
-            found_ids |= set(rres.get("route_ids") or []) | set(rres.get("item_ids") or [])
-            ok = bool(rres.get("matched")) and (not expect_any or any(e in found_ids for e in expect_any))
+            item_ids = set(rres.get("item_ids") or [])
+            short_from_items = {x.split(":", 1)[1] for x in item_ids if ":" in x}
+            found_ids = set(rres.get("route_ids") or []) | item_ids | short_from_items
+            if eval_mode == "find":
+                fres = find_capabilities(index, query, cfg=cfg, top_k=int(c.get("top_k") or 5), min_score=1.0)
+                found_ids |= {m["id"] for m in fres.get("matches") or []} | {m["short_id"] for m in fres.get("matches") or []}
+                ok = bool(fres.get("matches")) and (not expect_any or any(e in found_ids for e in expect_any))
+            else:
+                ok = bool(rres.get("matched")) and (not expect_any or any(e in found_ids for e in expect_any))
             if ok:
                 passed += 1
                 positive_hits += 1
@@ -132,6 +140,7 @@ def audit_repo(
     sr_cfg = cfg.sources.get("script_registry") if isinstance(cfg.sources.get("script_registry"), dict) else {}
     sr_rel = str(sr_cfg.get("path") or "").strip()
     exposed_count = 0
+    retired_scripts: set[str] = set()
     if sr_rel:
         reg_p = cfg.repo_root / sr_rel
         if not reg_p.is_file():
@@ -140,20 +149,14 @@ def audit_repo(
             reg_data = json.loads(reg_p.read_text(encoding="utf-8-sig"))
             expose_kinds = set(sr_cfg.get("expose_kinds") or DEFAULT_EXPOSE_KINDS)
             req_fields = bool(sr_cfg.get("require_governance_fields_for_exposed", False))
-            known_ids: set[str] = set()
-            for entry in reg_data.get("scripts") or []:
-                if not isinstance(entry, dict):
-                    continue
-                rel = to_posix(str(entry.get("path") or "").strip()).lstrip("./")
-                if rel:
-                    known_ids.add(Path(rel).stem)
-                    known_ids.add(f"script:{Path(rel).stem}")
             for entry in reg_data.get("scripts") or []:
                 if not isinstance(entry, dict):
                     continue
                 rel = to_posix(str(entry.get("path") or "").strip()).lstrip("./")
                 lifecycle = str(entry.get("lifecycle") or entry.get("status") or "active").strip().lower()
                 if lifecycle in {"retired", "deprecated", "archived"}:
+                    if rel:
+                        retired_scripts.add(rel)
                     continue
                 kind_raw = str(entry.get("kind") or "cli_module").strip()
                 explicit = entry.get("expose_to_agent")
@@ -204,6 +207,28 @@ def audit_repo(
             if str(bid) not in all_item_ids:
                 warnings.append(f"routing.domain_routes[{rid}] boost_id not in active repo index: {bid}")
 
+    # 3b. Dangling script references in gates.rules fix_hint_template & bypass_guards allow_paths
+    for rule in cfg.gates.get("rules") or []:
+        if not isinstance(rule, dict):
+            continue
+        rid = str(rule.get("id") or "")
+        templates = [str(rule.get("fix_hint_template") or "")] + [
+            str(rq.get("fix_hint_template") or "") for rq in (rule.get("required_receipts") or []) if isinstance(rq, dict)
+        ]
+        for tpl in templates:
+            m = _CLI_SCRIPT_RE.search(tpl)
+            if m:
+                srel = to_posix(m.group(1)).lstrip("./")
+                if srel in retired_scripts or not (cfg.repo_root / srel).is_file():
+                    errors.append(f"gates.rules[{rid}] fix_hint_template references missing/retired script: {srel}")
+
+    for bg in cfg.bypass_guards:
+        bid = str(bg.get("id") or "")
+        for ap in bg.get("allow_paths") or []:
+            ap_s = to_posix(str(ap or "")).lstrip("./")
+            if ap_s.endswith((".py", ".mjs", ".js")) and (ap_s in retired_scripts or not (cfg.repo_root / ap_s).is_file()):
+                errors.append(f"bypass_guards[{bid}] allow_paths references missing/retired script: {ap_s}")
+
     # 4. Optional offline routing eval benchmark
     eval_report: dict[str, Any] | None = None
     eval_rel = str(cfg.evals.get("routing_cases") or "").strip()
@@ -225,13 +250,8 @@ def audit_repo(
                 )
 
     return {
-        "ok": len(errors) == 0,
-        "project_id": cfg.project_id,
-        "exposed_scripts": exposed_count,
-        "index_counts": index.get("counts", {}),
-        "errors": errors,
-        "warnings": warnings,
-        "routing_eval": eval_report,
+        "ok": len(errors) == 0, "project_id": cfg.project_id, "exposed_scripts": exposed_count,
+        "index_counts": index.get("counts", {}), "errors": errors, "warnings": warnings, "routing_eval": eval_report,
     }
 
 
@@ -271,15 +291,9 @@ def doctor_repo(
         issues.append(f".claude/skills missing project skill mirrors: {missing_claude_skills}")
 
     return {
-        "ok": len(issues) == 0,
-        "project_id": cfg.project_id,
-        "repo_root": to_posix(cfg.repo_root),
-        "agov_binary": agov_bin or "",
-        "agents_cli": agents,
-        "hooks": {"agy": agy_hooks_ok, "claude": claude_hooks_ok},
+        "ok": len(issues) == 0, "project_id": cfg.project_id, "repo_root": to_posix(cfg.repo_root),
+        "agov_binary": agov_bin or "", "agents_cli": agents, "hooks": {"agy": agy_hooks_ok, "claude": claude_hooks_ok},
         "skills_parity": {"project_count": len(ag_skills), "missing_in_claude": missing_claude_skills},
-        "external_tools": ext_status,
-        "index_counts": index.get("counts", {}),
-        "receipt_db_exists": cfg.receipt_db.is_file(),
-        "issues": issues,
+        "external_tools": ext_status, "index_counts": index.get("counts", {}),
+        "receipt_db_exists": cfg.receipt_db.is_file(), "issues": issues,
     }

@@ -30,7 +30,11 @@ CREATE INDEX IF NOT EXISTS idx_cap_receipts_lookup
     ON capability_receipts (gate_kind, subject_key, verdict, expires_at_utc);
 """
 
-_DEFAULT_SKIP_DIRS = frozenset({".git", "node_modules", "dist", ".astro", ".wrangler", "__pycache__", ".venv"})
+_DEFAULT_SKIP_DIRS = frozenset(
+    {".git", "node_modules", "dist", ".astro", ".wrangler", "__pycache__", ".venv", "media-local", ".cache", ".turbo", "coverage"}
+)
+_DEFAULT_SKIP_FILES = frozenset({".dev.vars", ".env", ".env.local", ".env.production", ".ds_store", "thumbs.db"})
+_DEFAULT_SKIP_SUFFIXES = (".tsbuildinfo", ".pyc", ".pyo", ".tmp")
 
 
 def _utc_now(now_utc: dt.datetime | None = None) -> dt.datetime:
@@ -81,6 +85,9 @@ def hash_directory_tree(
     for cur_root, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not d.startswith(".tmp"))
         for fname in sorted(files):
+            fl = fname.lower()
+            if fl in _DEFAULT_SKIP_FILES or fl.startswith(".env.") or fl.endswith(_DEFAULT_SKIP_SUFFIXES):
+                continue
             fp = Path(cur_root) / fname
             if include_exts and fp.suffix.lower() not in include_exts:
                 continue
@@ -106,17 +113,9 @@ def _connect_db(db_path: Path) -> sqlite3.Connection:
 
 
 def issue_receipt(
-    db_path: str | Path,
-    *,
-    gate_kind: str,
-    subject_key: str,
-    content_hash: str = "",
-    verdict: str = "pass",
-    issuer: str = "",
-    caller_mode: str = "",
-    ttl_hours: float = 72.0,
-    meta: dict[str, Any] | None = None,
-    now_utc: dt.datetime | None = None,
+    db_path: str | Path, *, gate_kind: str, subject_key: str, content_hash: str = "",
+    verdict: str = "pass", issuer: str = "", caller_mode: str = "", ttl_hours: float = 72.0,
+    meta: dict[str, Any] | None = None, now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Persist a time-bounded capability receipt into SQLite WAL."""
     gkind = str(gate_kind or "").strip()
@@ -145,13 +144,8 @@ def issue_receipt(
 
 
 def list_receipts(
-    db_path: str | Path,
-    *,
-    gate_kind: str = "",
-    subject_key: str = "",
-    active_only: bool = True,
-    limit: int = 50,
-    now_utc: dt.datetime | None = None,
+    db_path: str | Path, *, gate_kind: str = "", subject_key: str = "",
+    active_only: bool = True, limit: int = 50, now_utc: dt.datetime | None = None,
 ) -> list[dict[str, Any]]:
     p = Path(db_path)
     if not p.is_file():
@@ -191,10 +185,7 @@ def list_receipts(
 
 
 def gc_receipts(
-    db_path: str | Path,
-    *,
-    keep_expired_days: int = 30,
-    now_utc: dt.datetime | None = None,
+    db_path: str | Path, *, keep_expired_days: int = 30, now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     p = Path(db_path)
     if not p.is_file():
@@ -298,8 +289,15 @@ def verify_receipt(
     record_miss(cfg, miss_type="receipt_gate", rule_id=rule_id, mode=mode, host=host, caller_mode=caller_mode, subject=subject_key, reason=reason_summary, now_utc=ref)
     if mode == "warn_only":
         return {"ok": True, "rule_id": rule_id, "mode": "warn_only", "warned": True, "enforced": False, "missing": missing, "reason": reason_summary, "next_command": first_fix}
+    allow_cli_ov = bool(gates.get("allow_cli_override", False))
     env_key = str(gates.get("emergency_override_env") or "AGOV_EMERGENCY_OVERRIDE").strip()
-    if (emergency_override or bool(os.environ.get(env_key, "").strip())) and str(override_reason or "").strip():
+    expected_token = str(gates.get("emergency_override_token") or "").strip()
+    env_val = os.environ.get(env_key, "").strip() if env_key else ""
+    env_authorized = bool(env_val) and (not expected_token or env_val == expected_token)
+    ov_allowed = bool(str(override_reason or "").strip()) and (
+        (emergency_override and allow_cli_ov) or env_authorized
+    )
+    if ov_allowed:
         ov = issue_receipt(cfg.receipt_db, gate_kind=f"override:{rule_id}", subject_key=subject_key, content_hash=content_hash, verdict="emergency_override", issuer="emergency_override", caller_mode=caller_mode, ttl_hours=24.0, meta={"reason": override_reason.strip(), "missing": missing}, now_utc=ref)
         return {"ok": True, "rule_id": rule_id, "mode": "enforce", "override": True, "override_receipt_id": ov["receipt_id"], "missing": missing}
     return {"ok": False, "rule_id": rule_id, "gate_blocked": rule_id, "mode": "enforce", "enforced": True, "subject_key": subject_key, "missing": missing, "reason": reason_summary, "next_command": first_fix}

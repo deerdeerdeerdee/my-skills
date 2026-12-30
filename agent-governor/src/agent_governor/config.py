@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 import os
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ import yaml
 MANIFEST_REL = ".agent-governor/governor.yaml"
 VALID_ENFORCEMENTS: tuple[str, ...] = ("A_MANDATORY", "B_CONTEXT_PUSH", "C_ON_DEMAND")
 VALID_GATE_MODES: tuple[str, ...] = ("off", "warn_only", "enforce")
-VALID_BYPASS_MODES: tuple[str, ...] = ("off", "warn_only", "deny")
+VALID_BYPASS_MODES: tuple[str, ...] = ("off", "warn_only", "ask", "force_ask", "deny")
 DEFAULT_EXPOSE_KINDS: tuple[str, ...] = ("cli_module", "cli_facade", "ci_guard", "browser_helper")
 
 
@@ -95,20 +96,21 @@ class GovernorConfig:
     misses_log: Path
     raw: dict[str, Any] = field(default_factory=dict)
 
+    def _dict_sec(self, key: str) -> dict[str, Any]:
+        val = self.raw.get(key)
+        return val if isinstance(val, dict) else {}
+
     @property
     def sources(self) -> dict[str, Any]:
-        val = self.raw.get("sources")
-        return val if isinstance(val, dict) else {}
+        return self._dict_sec("sources")
 
     @property
     def gates(self) -> dict[str, Any]:
-        val = self.raw.get("gates")
-        return val if isinstance(val, dict) else {}
+        return self._dict_sec("gates")
 
     @property
     def routing(self) -> dict[str, Any]:
-        val = self.raw.get("routing")
-        return val if isinstance(val, dict) else {}
+        return self._dict_sec("routing")
 
     @property
     def bypass_guards(self) -> list[dict[str, Any]]:
@@ -117,18 +119,15 @@ class GovernorConfig:
 
     @property
     def stop_checks(self) -> dict[str, Any]:
-        val = self.raw.get("stop_checks")
-        return val if isinstance(val, dict) else {}
+        return self._dict_sec("stop_checks")
 
     @property
     def telemetry(self) -> dict[str, Any]:
-        val = self.raw.get("telemetry")
-        return val if isinstance(val, dict) else {}
+        return self._dict_sec("telemetry")
 
     @property
     def evals(self) -> dict[str, Any]:
-        val = self.raw.get("evals")
-        return val if isinstance(val, dict) else {}
+        return self._dict_sec("evals")
 
 
 def validate_manifest_dict(data: dict[str, Any]) -> list[str]:
@@ -216,13 +215,48 @@ def load_config(
             "project": {"id": repo_root.name, "name": repo_root.name},
         }
     else:
-        parsed = yaml.safe_load(mpath.read_text(encoding="utf-8-sig"))
-        if not isinstance(parsed, dict):
-            raise ValueError(f"Invalid YAML mapping in {mpath}")
-        errs = validate_manifest_dict(parsed)
-        if errs:
-            raise ValueError(f"Invalid {mpath}: " + "; ".join(errs))
-        raw = parsed
+        st = mpath.stat()
+        m_sig = f"{st.st_mtime_ns}:{st.st_size}"
+        proj_wt_root = resolve_main_repo_root(repo_root)
+        dot_git_dir = proj_wt_root / ".git"
+        fast_cache = (
+            (dot_git_dir / "agov-manifest-cache.json")
+            if dot_git_dir.is_dir()
+            else (proj_wt_root / ".agent-governor" / "state" / ".manifest-cache.json")
+        )
+        cached_raw: dict[str, Any] | None = None
+        if fast_cache.is_file():
+            try:
+                c_obj = json.loads(fast_cache.read_text(encoding="utf-8"))
+                if (
+                    isinstance(c_obj, dict)
+                    and c_obj.get("manifest_path") == to_posix(mpath)
+                    and c_obj.get("sig") == m_sig
+                    and isinstance(c_obj.get("raw"), dict)
+                ):
+                    cached_raw = c_obj["raw"]
+            except (OSError, json.JSONDecodeError):
+                cached_raw = None
+        if cached_raw is not None:
+            raw = cached_raw
+        else:
+            parsed = yaml.safe_load(mpath.read_text(encoding="utf-8-sig"))
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Invalid YAML mapping in {mpath}")
+            errs = validate_manifest_dict(parsed)
+            if errs:
+                raise ValueError(f"Invalid {mpath}: " + "; ".join(errs))
+            raw = parsed
+            try:
+                if fast_cache.parent.is_dir():
+                    tmp_fc = fast_cache.with_suffix(".json.tmp")
+                    tmp_fc.write_text(
+                        json.dumps({"manifest_path": to_posix(mpath), "sig": m_sig, "raw": raw}, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp_fc, fast_cache)
+            except OSError:
+                pass
 
     proj = raw.get("project") if isinstance(raw.get("project"), dict) else {}
     tel = raw.get("telemetry") if isinstance(raw.get("telemetry"), dict) else {}
@@ -244,8 +278,7 @@ def load_config(
     misses_raw = str(tel.get("misses_log") or f"{cache_dir_raw}/capability-misses.jsonl").strip()
 
     return GovernorConfig(
-        repo_root=repo_root,
-        manifest_path=mpath,
+        repo_root=repo_root, manifest_path=mpath,
         project_id=str(proj.get("id") or repo_root.name).strip(),
         project_name=str(proj.get("name") or proj.get("id") or repo_root.name).strip(),
         state_dir=state_dir,
@@ -262,37 +295,13 @@ def scaffold_governor_yaml(project_id: str, project_name: str = "") -> str:
     pid = re.sub(r"[^a-zA-Z0-9._-]+", "-", (project_id or "my-project").strip()).strip("-") or "my-project"
     pname = (project_name or pid).strip()
     return (
-        "schema_version: 1\n"
-        "project:\n"
-        f"  id: {pid}\n"
-        f"  name: {pname}\n"
-        "  state_dir: .agent-governor/state\n"
-        "  receipt_db: .agent-governor/state/governor.db\n"
-        "  cache_dir: .agent-governor/state\n"
-        "  share_state_across_worktrees: true\n\n"
-        "sources:\n"
-        "  skills:\n"
-        "    project_dirs:\n"
-        "      - .agents/skills\n"
-        "    include_global: true\n"
-        "    ignore_names: []\n"
-        "  external_tools: []\n\n"
-        "gates:\n"
-        "  default_mode: warn_only\n"
-        "  emergency_override_env: AGOV_EMERGENCY_OVERRIDE\n"
-        "  rules: []\n\n"
-        "routing:\n"
-        "  max_session_start_bytes: 1200\n"
-        "  max_turn_inject_bytes: 800\n"
-        "  turn_intent_min_score: 2.5\n"
-        "  dedup_window_turns: 8\n"
-        "  domain_routes: []\n\n"
-        "bypass_guards: []\n\n"
-        "stop_checks:\n"
-        "  enabled: true\n"
-        "  max_continuations_per_turn: 1\n"
-        "  rules: []\n\n"
-        "telemetry:\n"
-        "  zero_hit_stale_days: 60\n"
-        "  ephemeral_promote_threshold: 3\n"
+        f"schema_version: 1\nproject:\n  id: {pid}\n  name: {pname}\n"
+        "  state_dir: .agent-governor/state\n  receipt_db: .agent-governor/state/governor.db\n"
+        "  cache_dir: .agent-governor/state\n  share_state_across_worktrees: true\n\n"
+        "sources:\n  skills:\n    project_dirs: [.agents/skills]\n    include_global: true\n    ignore_names: []\n"
+        "  external_tools: []\n\ngates:\n  default_mode: warn_only\n  emergency_override_env: AGOV_EMERGENCY_OVERRIDE\n  rules: []\n\n"
+        "routing:\n  max_session_start_bytes: 1200\n  max_turn_inject_bytes: 800\n  turn_intent_min_score: 2.5\n"
+        "  dedup_window_turns: 8\n  domain_routes: []\n\nbypass_guards: []\n\n"
+        "stop_checks:\n  enabled: true\n  max_continuations_per_turn: 1\n  rules: []\n\n"
+        "telemetry:\n  zero_hit_stale_days: 60\n  ephemeral_promote_threshold: 3\n"
     )
