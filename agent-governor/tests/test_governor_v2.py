@@ -22,8 +22,10 @@ from agent_governor import (  # noqa: E402
     load_config,
     record_usage,
     route_path_trigger,
+    route_task_prefetch,
     route_turn_intent,
 )
+from agent_governor.audit import run_routing_eval  # noqa: E402
 from agent_governor.cli import main as cli_main  # noqa: E402
 from agent_governor.config import validate_manifest_dict  # noqa: E402
 
@@ -555,6 +557,81 @@ class TestAgentGovernorV2(unittest.TestCase):
             # Backward-compatible zero_hit_count aligns with true_zero_hit
             self.assertEqual(rep["zero_hit_count"], len(rep["true_zero_hit"]))
             self.assertEqual(rep["zero_hit_count"], rep["state_counts"]["TRUE_ZERO_HIT"])
+
+    def test_inline_playbook_push_hit_accounting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _make_v2_repo(Path(td) / "main-repo")
+            gov_p = root / ".agent-governor" / "governor.yaml"
+            gov_p.write_text(
+                gov_p.read_text(encoding="utf-8") + "  playbook_hits_path: playbook-hits.json\n",
+                encoding="utf-8",
+            )
+            cdir = root / "playbooks" / "cards" / "compliance"
+            cdir.mkdir(parents=True, exist_ok=True)
+            (cdir / "comp-orphan.md").write_text(
+                "---\ncard_id: comp-orphan\ntitle: 冷门未触发卡\nbusiness_stage: stage_alpha\ntriggers: [极罕见词]\nstatus: active\n---\n- 暂无触发。\n",
+                encoding="utf-8",
+            )
+
+            cfg = load_config(root)
+            idx = compile_index(cfg, include_global_skills=False)
+
+            # 1) Pure routing / eval (`run_routing_eval` + `route_task_prefetch`) must NOT pollute usage_log or playbook-hits.json
+            eval_p = root / "routing_eval.jsonl"
+            eval_p.write_text('{"id":"c1","query":"客户水单发来了准备放货","expect_match":true,"expect_any":["playbook:ord-release"]}\n', encoding="utf-8")
+            self.assertTrue(run_routing_eval(cfg, idx, eval_p)["ok"])
+            self.assertIn("ord-release", route_task_prefetch(cfg, idx, domain="orders", triggers=["放货"])["cards"])
+            hits_file = cfg.state_dir / "playbook-hits.json"
+            self.assertFalse(hits_file.is_file())
+            self.assertFalse(cfg.usage_log.is_file())
+
+            rep0 = build_telemetry_report(cfg, idx, days=30)
+            self.assertEqual(rep0["classification"]["playbook:ord-release"], "TRUE_ZERO_HIT")
+            self.assertEqual(rep0["classification"]["playbook:comp-orphan"], "TRUE_ZERO_HIT")
+
+            # 2) Interactive PreInvocation inline push records hit into BOTH usage_log and playbook-hits.json -> upgrades to ACTIVE_DIRECT
+            art = root / "art_pb"
+            art.mkdir()
+            out1 = handle_hook(
+                cfg,
+                host="agy",
+                event="PreInvocation",
+                payload={"conversationId": "pb1", "invocationNum": 0, "lastUserInput": "客户水单发来了准备放货", "artifactDirectoryPath": str(art)},
+                include_global_skills=False,
+            )
+            self.assertIn("injectSteps", out1)
+            self.assertTrue(hits_file.is_file())
+            hits_data = json.loads(hits_file.read_text(encoding="utf-8"))
+            self.assertEqual(hits_data["cards"]["ord-release"]["hit_count"], 1)
+
+            # Deduped second turn in same conversation does NOT double-count
+            out2 = handle_hook(
+                cfg,
+                host="agy",
+                event="PreInvocation",
+                payload={"conversationId": "pb1", "invocationNum": 0, "lastUserInput": "客户水单发来了准备放货", "artifactDirectoryPath": str(art)},
+                include_global_skills=False,
+            )
+            self.assertEqual(out2, {})
+            hits_data2 = json.loads(hits_file.read_text(encoding="utf-8"))
+            self.assertEqual(hits_data2["cards"]["ord-release"]["hit_count"], 1)
+
+            rep1 = build_telemetry_report(cfg, idx, days=30)
+            self.assertEqual(rep1["classification"]["playbook:ord-release"], "ACTIVE_DIRECT")
+            self.assertEqual(rep1["classification"]["playbook:comp-orphan"], "TRUE_ZERO_HIT")
+            # Linked `.worktrees/<branch>/` paths match repo `allow_paths` identically, and out-of-repo files are untouched
+            allow_wt = check_tool_bypass(
+                cfg,
+                "write_file",
+                {"Path": str(root / ".worktrees" / "feat-1" / "scripts" / "mailer.py"), "Content": "import smtplib\nsmtplib.SMTP('ok')\n"},
+            )
+            self.assertFalse(allow_wt["matched"])
+            allow_external = check_tool_bypass(
+                cfg,
+                "write_file",
+                {"Path": str(Path(td) / "sibling-project" / "app.py"), "Content": "import smtplib\nsmtplib.SMTP('ok')\n"},
+            )
+            self.assertFalse(allow_external["matched"])
 
 
 if __name__ == "__main__":

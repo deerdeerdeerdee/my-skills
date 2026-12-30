@@ -42,11 +42,8 @@ def _scan_text_for_caps(
 
 
 def _scan_scheduler_refs(
-    cfg: GovernorConfig,
-    *,
-    known_script_files: dict[str, str],
-    script_stem_to_id: dict[str, str],
-    ext_binaries: dict[str, str],
+    cfg: GovernorConfig, *, known_script_files: dict[str, str],
+    script_stem_to_id: dict[str, str], ext_binaries: dict[str, str],
 ) -> tuple[dict[str, set[str]], dict[str, Any]]:
     """Parse active tasks in `.agent-scheduler/scheduler.yaml` for script/skill/MCP/CLI refs."""
     sched_rel = str(cfg.telemetry.get("scheduler_config") or ".agent-scheduler/scheduler.yaml").strip()
@@ -291,18 +288,8 @@ def analyze_static_reachability(
             known_script_files.setdefault(rel.lower(), fnode)
             script_stem_to_id.setdefault(py.stem.lower(), fnode)
 
-    sched_refs, sched_meta = _scan_scheduler_refs(
-        cfg,
-        known_script_files=known_script_files,
-        script_stem_to_id=script_stem_to_id,
-        ext_binaries=ext_binaries,
-    )
-    ast_edges, _, ast_file_count = _build_python_ast_graph(
-        cfg,
-        scripts_dir=scripts_dir,
-        known_script_files=known_script_files,
-        ext_binaries=ext_binaries,
-    )
+    sched_refs, sched_meta = _scan_scheduler_refs(cfg, known_script_files=known_script_files, script_stem_to_id=script_stem_to_id, ext_binaries=ext_binaries)
+    ast_edges, _, ast_file_count = _build_python_ast_graph(cfg, scripts_dir=scripts_dir, known_script_files=known_script_files, ext_binaries=ext_binaries)
 
     embedded_by: dict[str, set[str]] = {}
     queue: deque[tuple[str, str]] = deque()
@@ -343,10 +330,8 @@ def analyze_static_reachability(
     return {
         "embedded_by": {k: sorted(v)[:8] for k, v in embedded_by.items()},
         "summary": {
-            "scheduler_config": sched_meta["scheduler_config"],
-            "scheduler_exists": sched_meta["exists"],
-            "scheduler_active_tasks": sched_meta["active_tasks"],
-            "ast_files_scanned": ast_file_count,
+            "scheduler_config": sched_meta["scheduler_config"], "scheduler_exists": sched_meta["exists"],
+            "scheduler_active_tasks": sched_meta["active_tasks"], "ast_files_scanned": ast_file_count,
             "static_roots": len(sched_refs) + sum(1 for cid in direct_active_ids if cid in cap_to_file_node),
         },
     }

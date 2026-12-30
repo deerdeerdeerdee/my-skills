@@ -476,9 +476,10 @@ def route_path_trigger(
                 tools_summary.append(f"`{label}`")
             if len(tools_summary) >= 2:
                 break
+        pb_ids = [b for b in boost_ids if b.startswith("playbook:")]
         lines = [f"[agov 目录域提醒:{dom}]"] + ([f"- {hint}"] if hint else []) + (["- 相关入口: " + ", ".join(tools_summary)] if tools_summary else [])
         inject_text = _truncate_utf8("\n".join(lines), min(400, max(120, int(pt.get("max_bytes") or default_max))))
-        return {"ok": True, "matched": True, "deduped": False, "trigger_id": tid, "domain": dom, "route_id": rid, "dedup_keys": dedup_keys, "inject_text": inject_text, "bytes": len(inject_text.encode("utf-8"))}
+        return {"ok": True, "matched": True, "deduped": False, "trigger_id": tid, "domain": dom, "route_id": rid, "dedup_keys": dedup_keys, "playbook_ids": pb_ids, "inject_text": inject_text, "bytes": len(inject_text.encode("utf-8"))}
     return {"ok": True, "matched": False, "deduped": False, "inject_text": "", "dedup_keys": [], "bytes": 0}
 
 

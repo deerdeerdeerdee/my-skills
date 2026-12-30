@@ -9,23 +9,8 @@ from typing import Any, Callable
 
 from .config import GovernorConfig, to_posix
 
-SHELL_TOOLS = frozenset(
-    {"run_command", "bash", "bash_persistent", "exec_command", "shell", "shell_command", "terminal", "powershell", "pwsh", "pwsh_persistent", "cmd"}
-)
-FILE_WRITE_TOOLS = frozenset(
-    {
-        "write_file",
-        "edit_file",
-        "write",
-        "edit",
-        "multiedit",
-        "replace_file_content",
-        "multi_replace_file_content",
-        "apply_patch",
-        "create_file",
-        "str_replace_editor",
-    }
-)
+SHELL_TOOLS = frozenset({"run_command", "bash", "bash_persistent", "exec_command", "shell", "shell_command", "terminal", "powershell", "pwsh", "pwsh_persistent", "cmd"})
+FILE_WRITE_TOOLS = frozenset({"write_file", "edit_file", "write", "edit", "multiedit", "replace_file_content", "multi_replace_file_content", "apply_patch", "create_file", "str_replace_editor"})
 FILE_READ_TOOLS = frozenset({"read_file", "view_file", "read", "view_file_outline", "view_code_item"})
 DEFAULT_FILE_GUARD_EXTS = frozenset({".py", ".mjs", ".js", ".cjs", ".ts", ".mts", ".ps1", ".sh", ".bash", ".bat", ".cmd"})
 DEFAULT_DIY_EXTS = (".py", ".mjs", ".js", ".ps1")
@@ -59,14 +44,28 @@ def glob_matches(path_posix: str, pattern: str) -> bool:
     return False
 
 
+def is_outside_governed_repo(cfg: GovernorConfig, raw_path: str) -> bool:
+    raw = str(raw_path or "").strip().strip('"').strip("'")
+    if not raw:
+        return False
+    try:
+        p = Path(raw)
+        resolved = p.resolve() if p.is_absolute() else (cfg.repo_root / p).resolve()
+        return not (resolved.is_relative_to(cfg.repo_root.resolve()) or resolved.is_relative_to(cfg.state_dir.resolve()))
+    except Exception:
+        return False
+
+
 def normalize_repo_rel_path(cfg: GovernorConfig, raw_path: str) -> str:
     raw = str(raw_path or "").strip().strip('"').strip("'")
     if not raw:
         return ""
+    if is_outside_governed_repo(cfg, raw):
+        return ""
     try:
         p = Path(raw)
-        if p.is_absolute():
-            return to_posix(p.resolve().relative_to(cfg.repo_root.resolve()))
+        resolved = p.resolve() if p.is_absolute() else (cfg.repo_root / p).resolve()
+        return to_posix(resolved.relative_to(cfg.repo_root.resolve()))
     except Exception:
         pass
     return to_posix(raw).lstrip("./")
@@ -156,34 +155,18 @@ def extract_file_writes(
         if isinstance(tool_args, str):
             raw_pairs = _parse_patch_writes(tool_args)
         elif isinstance(tool_args, dict):
-            patch_str = str(
-                tool_args.get("patch")
-                or tool_args.get("input")
-                or tool_args.get("diff")
-                or tool_args.get("content")
-                or tool_args.get("Content")
-                or tool_args.get("text")
-                or ""
-            )
+            patch_str = str(tool_args.get("patch") or tool_args.get("input") or tool_args.get("diff") or tool_args.get("content") or tool_args.get("Content") or tool_args.get("text") or "")
             fb = str(tool_args.get("Path") or tool_args.get("path") or tool_args.get("file_path") or "")
             raw_pairs = _parse_patch_writes(patch_str, fallback_path=fb)
         else:
             raw_pairs = []
-        return [(normalize_repo_rel_path(cfg, p), c) for p, c in raw_pairs]
+        return [(normalize_repo_rel_path(cfg, p), c) for p, c in raw_pairs if not (p and is_outside_governed_repo(cfg, p))]
 
-    if not isinstance(tool_args, dict):
+    if not isinstance(tool_args, dict) or (tlow == "str_replace_editor" and str(tool_args.get("command") or "").strip().lower() == "view"):
         return []
-    if tlow == "str_replace_editor" and str(tool_args.get("command") or "").strip().lower() == "view":
+    raw_p = str(tool_args.get("Path") or tool_args.get("path") or tool_args.get("file_path") or tool_args.get("TargetFile") or tool_args.get("target_file") or tool_args.get("filename") or "").strip()
+    if raw_p and is_outside_governed_repo(cfg, raw_p):
         return []
-    raw_p = str(
-        tool_args.get("Path")
-        or tool_args.get("path")
-        or tool_args.get("file_path")
-        or tool_args.get("TargetFile")
-        or tool_args.get("target_file")
-        or tool_args.get("filename")
-        or ""
-    ).strip()
     rel_p = normalize_repo_rel_path(cfg, raw_p)
     chunks: list[str] = []
     for k in ("Content", "content", "file_text", "Replacement", "replacement", "ReplacementContent", "new_string", "new_str", "new_text", "text", "code"):
@@ -221,6 +204,8 @@ def _expand_tool_aliases(tool_name: str, tool_args: dict[str, Any] | str | None)
 
 def _path_allowed(rel_path: str, allow_paths: list[str]) -> bool:
     norm = to_posix(rel_path).lstrip("./").lower()
+    if norm.startswith("worktrees/") and norm.count("/") >= 2:
+        norm = norm.split("/", 2)[2]
     if not norm:
         return False
     for ap in allow_paths:

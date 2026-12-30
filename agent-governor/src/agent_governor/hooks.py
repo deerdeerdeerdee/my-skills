@@ -24,7 +24,7 @@ from .hook_state import (
 )
 from .host_adapters import render_agy_hooks_json, render_claude_settings_hooks, render_codex_hooks_json, sync_host_hooks
 from .router import _truncate_utf8, find_capabilities, route_path_trigger, route_turn_intent
-from .telemetry import record_miss, record_usage
+from .telemetry import record_miss, record_playbook_hits, record_usage
 
 _SCRIPT_CALL_RE = re.compile(r"(?:scripts[/\\])([A-Za-z0-9_.-]+\.(?:py|mjs|js))", re.IGNORECASE)
 _KNOWN_EXT_CLIS = (
@@ -220,6 +220,9 @@ def _maybe_inject_path_trigger(
         injected_map[str(k)] = turn
     entry["injected"] = injected_map
     _save_hook_state(state_path, all_st)
+    pb_boosts = [str(x) for x in (pt.get("playbook_ids") or []) if str(x)]
+    if pb_boosts:
+        record_playbook_hits(cfg, pb_boosts, caller_mode="path_trigger", host=host)
     if host == "agy":
         return {"injectSteps": [{"systemMessage": {"systemMessage": txt}}]}
     if host == "dsh":
@@ -287,6 +290,9 @@ def handle_hook(
                 injected_map[f"domain:{dom}"] = turn
             entry["injected"] = injected_map
             _save_hook_state(state_path, all_st)
+            pushed_pbs = [str(x) for x in (routed.get("item_ids") or []) if str(x).startswith("playbook:")]
+            if pushed_pbs:
+                record_playbook_hits(cfg, pushed_pbs, caller_mode="context_push", host=h)
             if h == "agy":
                 return {"injectSteps": [{"systemMessage": {"systemMessage": routed["inject_text"]}}]}
             if h == "dsh":
@@ -341,7 +347,10 @@ def handle_hook(
         err_val = bool(payload.get("error") or payload.get("isError") or (isinstance(resp_obj, dict) and resp_obj.get("isError")))
         cap_id = _detect_capability_id_from_tool(tool_name, tool_args)
         if cap_id:
-            record_usage(cfg, capability_id=cap_id, caller_mode="interactive", host=h, ok=not err_val)
+            if cap_id.startswith("playbook:") and not err_val:
+                record_playbook_hits(cfg, [cap_id], caller_mode="interactive", host=h)
+            else:
+                record_usage(cfg, capability_id=cap_id, caller_mode="interactive", host=h, ok=not err_val)
         mod_p = _extract_modified_path(cfg, tool_name, tool_args)
         cmd_line = _extract_command_line(tool_name, tool_args)
         if mod_p or cmd_line:
