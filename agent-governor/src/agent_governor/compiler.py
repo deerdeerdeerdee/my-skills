@@ -143,7 +143,7 @@ def compute_sources_fingerprint(
 ) -> str:
     """Compute fast SHA-256 fingerprint over (path, mtime_ns, size) of all capability sources."""
     h = hashlib.sha256()
-    h.update(f"g:{include_global_skills}\n".encode("utf-8"))
+    h.update(f"v2|g:{include_global_skills}\n".encode("utf-8"))
     for bucket in sorted(source_files.keys()):
         h.update(f"[{bucket}]\n".encode("utf-8"))
         for p in source_files[bucket]:
@@ -181,6 +181,7 @@ def compile_index(
     source_files = _collect_source_files(cfg, include_global_skills=include_global_skills, home_dir=home_dir)
     fp = compute_sources_fingerprint(cfg, source_files, include_global_skills=include_global_skills)
     items: list[dict[str, Any]] = []
+    dormant_items: list[dict[str, Any]] = []
     counts = {"script": 0, "skill": 0, "playbook": 0, "external_tool": 0, "hidden_internal_scripts": 0, "dormant_playbooks": 0}
 
     # 1. Scripts from script_registry (expose only agent-callable kinds)
@@ -263,12 +264,22 @@ def compile_index(
         if status != "active":
             continue
         bstage = str(fm.get("business_stage") or "").strip()
-        if active_stage and bstage and bstage != active_stage:
-            counts["dormant_playbooks"] += 1
-            continue
         cid = str(fm.get("card_id") or md.stem).strip()
         rel_path = to_posix(md.relative_to(cfg.repo_root))
         domain = md.parent.name
+        if active_stage and bstage and bstage != active_stage:
+            counts["dormant_playbooks"] += 1
+            dormant_items.append({
+                "id": f"playbook:{cid}",
+                "short_id": cid,
+                "kind": "playbook",
+                "domain": domain,
+                "business_stage": bstage,
+                "active_stage": active_stage,
+                "title": str(fm.get("title") or cid).strip(),
+                "path": rel_path,
+            })
+            continue
         items.append({
             "id": f"playbook:{cid}", "short_id": cid, "kind": "playbook", "domain": domain,
             "business_stage": bstage, "workflow_stage": _norm_str_list(fm.get("workflow_stage")),
@@ -311,12 +322,14 @@ def compile_index(
 
     index = {
         "schema_version": 1,
+        "compiler_version": 2,
         "project_id": cfg.project_id,
         "active_stage": active_stage,
         "fingerprint": fp,
         "compiled_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "counts": counts,
         "items": items,
+        "dormant_items": dormant_items,
     }
 
     if write_cache:

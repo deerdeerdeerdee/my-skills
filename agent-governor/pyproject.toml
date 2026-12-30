@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-governor"
-version = "1.0.0"
+version = "2.0.0"
 description = "Cross-repo, cross-host agent capability governance kernel: zero-copy capability graph compiler, 0-token deterministic intent router, fail-closed SQLite Receipt Gates, thin host hook adapters (agy/claude), and miss-telemetry flywheel."
 readme = "README.md"
 requires-python = ">=3.12"

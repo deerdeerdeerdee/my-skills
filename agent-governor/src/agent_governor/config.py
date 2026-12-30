@@ -14,6 +14,9 @@ MANIFEST_REL = ".agent-governor/governor.yaml"
 VALID_ENFORCEMENTS: tuple[str, ...] = ("A_MANDATORY", "B_CONTEXT_PUSH", "C_ON_DEMAND")
 VALID_GATE_MODES: tuple[str, ...] = ("off", "warn_only", "enforce")
 VALID_BYPASS_MODES: tuple[str, ...] = ("off", "warn_only", "ask", "force_ask", "deny")
+VALID_BYPASS_SCOPES: tuple[str, ...] = ("command", "file_content")
+VALID_DIY_MODES: tuple[str, ...] = ("off", "warn_only", "deny")
+VALID_PATH_OPS: tuple[str, ...] = ("read", "write")
 DEFAULT_EXPOSE_KINDS: tuple[str, ...] = ("cli_module", "cli_facade", "ci_guard", "browser_helper")
 
 
@@ -118,6 +121,10 @@ class GovernorConfig:
         return [x for x in val if isinstance(x, dict)] if isinstance(val, list) else []
 
     @property
+    def diy_guard(self) -> dict[str, Any]:
+        return self._dict_sec("diy_guard")
+
+    @property
     def stop_checks(self) -> dict[str, Any]:
         return self._dict_sec("stop_checks")
 
@@ -194,6 +201,104 @@ def validate_manifest_dict(data: dict[str, Any]) -> list[str]:
                         re.compile(pat)
                     except re.error as exc:
                         errs.append(f"bypass_guards[{bid}].pattern invalid regex: {exc}")
+                scopes = bg.get("scope")
+                if scopes is not None:
+                    if not isinstance(scopes, list) or not scopes:
+                        errs.append(f"bypass_guards[{bid}].scope must be a non-empty list")
+                    else:
+                        for sc in scopes:
+                            sc_s = str(sc or "").strip().lower()
+                            if sc_s not in VALID_BYPASS_SCOPES:
+                                errs.append(f"bypass_guards[{bid}].scope invalid: {sc!r} (allowed: {VALID_BYPASS_SCOPES})")
+                exts = bg.get("extensions")
+                if exts is not None and (not isinstance(exts, list) or not all(isinstance(x, str) for x in exts)):
+                    errs.append(f"bypass_guards[{bid}].extensions must be a list of strings")
+
+    routing = data.get("routing")
+    if routing is not None:
+        if not isinstance(routing, dict):
+            errs.append("routing must be a mapping")
+        else:
+            ca = routing.get("concept_aliases")
+            if ca is not None:
+                if isinstance(ca, dict):
+                    for k, v in ca.items():
+                        if not isinstance(k, str) or not k.strip():
+                            errs.append("routing.concept_aliases keys must be non-empty strings")
+                        elif isinstance(v, str):
+                            if not v.strip():
+                                errs.append(f"routing.concept_aliases[{k!r}] string value must be non-empty")
+                        elif isinstance(v, list):
+                            if not all(isinstance(a, str) and a.strip() for a in v):
+                                errs.append(f"routing.concept_aliases[{k!r}] list must contain non-empty strings")
+                        else:
+                            errs.append(f"routing.concept_aliases[{k!r}] must be a string or list of strings")
+                elif isinstance(ca, list):
+                    for idx, item in enumerate(ca):
+                        if not isinstance(item, dict):
+                            errs.append(f"routing.concept_aliases[{idx}] must be a mapping")
+                            continue
+                        canon = item.get("canonical") or item.get("target") or item.get("term")
+                        als = item.get("aliases") or item.get("synonyms") or item.get("alias") or item.get("from")
+                        if not isinstance(canon, str) or not canon.strip():
+                            errs.append(f"routing.concept_aliases[{idx}] missing non-empty canonical")
+                        if isinstance(als, str):
+                            if not als.strip():
+                                errs.append(f"routing.concept_aliases[{idx}].aliases string must be non-empty")
+                        elif isinstance(als, list):
+                            if not als or not all(isinstance(a, str) and a.strip() for a in als):
+                                errs.append(f"routing.concept_aliases[{idx}].aliases must be a non-empty list of strings")
+                        else:
+                            errs.append(f"routing.concept_aliases[{idx}] requires aliases (string or list of strings)")
+                else:
+                    errs.append("routing.concept_aliases must be a mapping or list")
+
+            pt = routing.get("path_triggers")
+            if pt is not None:
+                if not isinstance(pt, list):
+                    errs.append("routing.path_triggers must be a list")
+                else:
+                    for idx, item in enumerate(pt):
+                        if not isinstance(item, dict):
+                            errs.append(f"routing.path_triggers[{idx}] must be a mapping")
+                            continue
+                        pid = str(item.get("id") or item.get("route_id") or item.get("domain") or "").strip()
+                        if not pid:
+                            errs.append(f"routing.path_triggers[{idx}] requires id, route_id, or domain")
+                        pats = item.get("patterns") if item.get("patterns") is not None else item.get("globs")
+                        if not isinstance(pats, list) or not pats or not all(isinstance(p, str) and p.strip() for p in pats):
+                            errs.append(f"routing.path_triggers[{pid or idx}] requires non-empty patterns list of strings")
+                        else:
+                            for p_str in pats:
+                                if p_str.startswith(("regex:", "re:")):
+                                    raw_re = p_str.split(":", 1)[1]
+                                    try:
+                                        re.compile(raw_re)
+                                    except re.error as exc:
+                                        errs.append(f"routing.path_triggers[{pid or idx}] invalid regex {p_str!r}: {exc}")
+                        ops = item.get("operations")
+                        if ops is not None:
+                            if not isinstance(ops, list) or not all(str(o).strip().lower() in VALID_PATH_OPS for o in ops):
+                                errs.append(f"routing.path_triggers[{pid or idx}].operations must be subset of {VALID_PATH_OPS}")
+
+    dg = data.get("diy_guard")
+    if dg is not None:
+        if not isinstance(dg, dict):
+            errs.append("diy_guard must be a mapping")
+        else:
+            dmode = str(dg.get("mode") or "deny").strip().lower()
+            if dmode not in VALID_DIY_MODES:
+                errs.append(f"diy_guard.mode invalid: {dmode!r} (allowed: {VALID_DIY_MODES})")
+            for list_key in ("target_globs", "extensions", "allow_ephemeral_globs", "allow_paths"):
+                lv = dg.get(list_key)
+                if lv is not None and (not isinstance(lv, list) or not all(isinstance(x, str) and x.strip() for x in lv)):
+                    errs.append(f"diy_guard.{list_key} must be a list of non-empty strings")
+            if "top_k" in dg:
+                try:
+                    if int(dg["top_k"]) < 1:
+                        errs.append("diy_guard.top_k must be >= 1")
+                except (TypeError, ValueError):
+                    errs.append("diy_guard.top_k must be an integer")
 
     return errs
 

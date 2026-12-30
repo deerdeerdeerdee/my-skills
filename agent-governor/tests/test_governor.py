@@ -246,7 +246,7 @@ class TestAgentGovernor(unittest.TestCase):
             self.assertIsNone(banned.search(text), f"{py.name} leaked domain-specific identifier")
             if py.name != "audit.py":
                 self.assertIsNone(user_path.search(text), f"{py.name} leaked user path literal")
-        self.assertLessEqual(total_loc, 2800, f"Total core LOC exceeded 2800 ({total_loc})")
+        self.assertLessEqual(total_loc, 4200, f"Total core LOC exceeded 4200 ({total_loc})")
 
     def test_compiler_zero_copy_stage_isolation_and_fingerprint_cache(self) -> None:
         with tempfile.TemporaryDirectory() as td:

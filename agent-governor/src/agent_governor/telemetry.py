@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 from .config import GovernorConfig, to_posix
+from .reachability import analyze_static_reachability
 
 
 def _utc_now(now_utc: dt.datetime | None = None) -> dt.datetime:
@@ -168,12 +169,78 @@ def build_telemetry_report(
     misses_by_type = Counter(str(r.get("miss_type") or "unknown") for r in miss_rows)
 
     seen_ids = set(usage_by_cap.keys()) | _load_external_hit_ids(cfg)
-    zero_hit: list[dict[str, str]] = []
+    active_stage = str(index.get("active_stage") or "").strip()
+
+    direct_active_ids: set[str] = set()
     for item in index.get("items") or []:
         cid = str(item.get("id") or "")
         sid = str(item.get("short_id") or "")
-        if cid and cid not in seen_ids and sid not in seen_ids:
-            zero_hit.append({"id": cid, "kind": str(item.get("kind") or ""), "enforcement": str(item.get("enforcement") or ""), "domain": str(item.get("domain") or "")})
+        if cid and (cid in seen_ids or sid in seen_ids):
+            direct_active_ids.add(cid)
+
+    reach = analyze_static_reachability(cfg, index, direct_active_ids=direct_active_ids)
+    embedded_map: dict[str, list[str]] = reach.get("embedded_by") or {}
+
+    active_direct: list[dict[str, Any]] = []
+    active_embedded: list[dict[str, Any]] = []
+    dormant_stage: list[dict[str, Any]] = []
+    true_zero_hit: list[dict[str, Any]] = []
+    classification: dict[str, str] = {}
+
+    for item in index.get("items") or []:
+        cid = str(item.get("id") or "")
+        sid = str(item.get("short_id") or "")
+        if not cid:
+            continue
+        kind = str(item.get("kind") or "")
+        enf = str(item.get("enforcement") or "")
+        dom = str(item.get("domain") or "")
+        bstage = str(item.get("business_stage") or "").strip()
+
+        if active_stage and bstage and bstage != active_stage:
+            dormant_stage.append({
+                "id": cid, "kind": kind, "domain": dom, "business_stage": bstage,
+                "active_stage": active_stage, "state": "DORMANT_STAGE",
+            })
+            classification[cid] = "DORMANT_STAGE"
+        elif cid in direct_active_ids:
+            active_direct.append({
+                "id": cid, "kind": kind, "enforcement": enf, "domain": dom,
+                "usage_count": int(usage_by_cap.get(cid, 0) or usage_by_cap.get(sid, 0)),
+                "state": "ACTIVE_DIRECT",
+            })
+            classification[cid] = "ACTIVE_DIRECT"
+        elif cid in embedded_map or sid in embedded_map:
+            eb = embedded_map.get(cid) or embedded_map.get(sid) or []
+            suggest_hide = bool(kind == "script")
+            active_embedded.append({
+                "id": cid, "kind": kind, "enforcement": enf, "domain": dom,
+                "embedded_by": list(eb), "suggest_hide_from_agent_menu": suggest_hide,
+                "state": "ACTIVE_EMBEDDED",
+            })
+            classification[cid] = "ACTIVE_EMBEDDED"
+        else:
+            true_zero_hit.append({
+                "id": cid, "kind": kind, "enforcement": enf, "domain": dom,
+                "state": "TRUE_ZERO_HIT",
+            })
+            classification[cid] = "TRUE_ZERO_HIT"
+
+    for ditem in index.get("dormant_items") or []:
+        if not isinstance(ditem, dict):
+            continue
+        cid = str(ditem.get("id") or "")
+        if not cid or cid in classification:
+            continue
+        dormant_stage.append({
+            "id": cid,
+            "kind": str(ditem.get("kind") or "playbook"),
+            "domain": str(ditem.get("domain") or ""),
+            "business_stage": str(ditem.get("business_stage") or ""),
+            "active_stage": str(ditem.get("active_stage") or active_stage),
+            "state": "DORMANT_STAGE",
+        })
+        classification[cid] = "DORMANT_STAGE"
 
     eph_clusters = _scan_ephemeral_clusters(cfg)
     total_events = len(usage_rows) + len(miss_rows)
@@ -186,7 +253,26 @@ def build_telemetry_report(
         "usage_by_host": dict(usage_by_host),
         "top_misses": [{"rule_id": k, "count": v} for k, v in misses_by_rule.most_common(15)],
         "misses_by_host": dict(misses_by_host), "misses_by_type": dict(misses_by_type),
-        "zero_hit_count": len(zero_hit), "zero_hit_sample": zero_hit[:25],
+        "zero_hit_count": len(true_zero_hit), "zero_hit_sample": true_zero_hit[:25],
+        "state_counts": {
+            "ACTIVE_DIRECT": len(active_direct),
+            "ACTIVE_EMBEDDED": len(active_embedded),
+            "DORMANT_STAGE": len(dormant_stage),
+            "TRUE_ZERO_HIT": len(true_zero_hit),
+        },
+        "states": {
+            "ACTIVE_DIRECT": active_direct,
+            "ACTIVE_EMBEDDED": active_embedded,
+            "DORMANT_STAGE": dormant_stage,
+            "TRUE_ZERO_HIT": true_zero_hit,
+        },
+        "active_direct": active_direct,
+        "active_embedded": active_embedded,
+        "dormant_stage": dormant_stage,
+        "true_zero_hit": true_zero_hit,
+        "classification": classification,
+        "suggest_hide_from_agent_menu": [x["id"] for x in active_embedded if x.get("suggest_hide_from_agent_menu")],
+        "reachability_summary": reach.get("summary") or {},
         "ephemeral_clusters": eph_clusters,
         "mcp_escalation_recommended": bool(len(miss_rows) >= 10 and miss_rate > 0.15),
     }

@@ -226,6 +226,8 @@ def audit_repo(
         bid = str(bg.get("id") or "")
         for ap in bg.get("allow_paths") or []:
             ap_s = to_posix(str(ap or "")).lstrip("./")
+            if "*" in ap_s or "?" in ap_s:
+                continue
             if ap_s.endswith((".py", ".mjs", ".js")) and (ap_s in retired_scripts or not (cfg.repo_root / ap_s).is_file()):
                 errors.append(f"bypass_guards[{bid}] allow_paths references missing/retired script: {ap_s}")
 

@@ -1,11 +1,11 @@
-"""0-Token deterministic capability discovery, turn-intent routing, task prefetch, and bypass guards."""
+"""0-Token deterministic capability discovery, concept expansion, path/turn routing, and task prefetch."""
 from __future__ import annotations
 
-import json
 import re
 from typing import Any
 
-from .config import GovernorConfig
+from .config import GovernorConfig, to_posix
+from .guards import check_diy_guard, check_tool_bypass, glob_matches
 
 _ASCII_WORD_RE = re.compile(r"[a-z0-9][a-z0-9._-]{1,}", re.IGNORECASE)
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
@@ -13,7 +13,7 @@ _CJK_ASCII_SPACE_RE = re.compile(
     r"(?<=[\u4e00-\u9fff])\s+(?=[a-z0-9])|(?<=[a-z0-9])\s+(?=[\u4e00-\u9fff])",
     re.IGNORECASE,
 )
-_CMD_SPLIT_RE = re.compile(r"(?:\r?\n|;|&&|\|\|)")
+_REGEX_HINT_RE = re.compile(r"[\^$()|+\\]")
 _STOP_WORDS = frozenset(
     {
         "the", "and", "for", "with", "this", "that", "from", "into", "help", "please",
@@ -178,16 +178,57 @@ def _match_domain_routes(cfg: GovernorConfig, query_text: str) -> list[dict[str,
             if _tag_matches(q_low, ascii_toks, str(kw), query_compact=q_comp):
                 matched_by.append(f"kw:{kw}")
         if matched_by:
-            hits.append(
-                {
-                    "id": rid,
-                    "domain": str(rt.get("domain") or "").strip(),
-                    "boost_ids": [str(x).strip() for x in (rt.get("boost_ids") or []) if str(x).strip()],
-                    "hint": str(rt.get("hint") or "").strip(),
-                    "matched_by": matched_by[:4],
-                }
-            )
+            hits.append({"id": rid, "domain": str(rt.get("domain") or "").strip(), "boost_ids": [str(x).strip() for x in (rt.get("boost_ids") or []) if str(x).strip()], "hint": str(rt.get("hint") or "").strip(), "matched_by": matched_by[:4]})
     return hits
+
+
+def _normalize_concept_aliases(raw: Any) -> list[tuple[str, list[str]]]:
+    """Normalize `routing.concept_aliases` (dict or list) into `(canonical, [aliases])` pairs."""
+    pairs: list[tuple[str, list[str]]] = []
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            ks = str(k or "").strip()
+            if not ks:
+                continue
+            if isinstance(v, list):
+                als = [str(a).strip() for a in v if str(a).strip()]
+                if als:
+                    pairs.append((ks, als))
+            elif isinstance(v, str) and v.strip():
+                pairs.append((v.strip(), [ks]))
+    elif isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            canon = str(item.get("canonical") or item.get("target") or item.get("term") or "").strip()
+            als_raw = item.get("aliases") or item.get("synonyms") or item.get("alias") or item.get("from")
+            if canon and isinstance(als_raw, str) and als_raw.strip():
+                pairs.append((canon, [als_raw.strip()]))
+            elif canon and isinstance(als_raw, list):
+                als = [str(a).strip() for a in als_raw if str(a).strip()]
+                if als:
+                    pairs.append((canon, als))
+    return pairs
+
+
+def expand_concept_aliases(cfg: GovernorConfig | None, query_text: str) -> tuple[str, list[str]]:
+    """Expand colloquial synonyms into canonical concepts (0-Token, preserves negative precision)."""
+    q = (query_text or "").strip()
+    pairs = _normalize_concept_aliases(cfg.routing.get("concept_aliases")) if (q and cfg is not None) else []
+    if not pairs:
+        return q, []
+    q_low = q.lower()
+    q_comp = _normalize_cjk_spacing(q_low)
+    ascii_toks, _ = _extract_tokens(q_low)
+    added: list[str] = []
+    seen_low: set[str] = set()
+    for canon, aliases in pairs:
+        c_low = canon.lower()
+        if c_low not in seen_low and any(_tag_matches(q_low, ascii_toks, al, query_compact=q_comp) for al in aliases):
+            if not _tag_matches(q_low, ascii_toks, canon, query_compact=q_comp):
+                added.append(canon)
+            seen_low.add(c_low)
+    return (f"{q} {' '.join(added)}", added) if added else (q, [])
 
 
 def find_capabilities(
@@ -203,14 +244,15 @@ def find_capabilities(
     """Deterministic 0-Token capability discovery across scripts, skills, playbooks, and external tools."""
     q = (query or "").strip()
     if not q:
-        return {"ok": True, "query": q, "matches": [], "domain_routes": []}
+        return {"ok": True, "query": q, "expanded_terms": [], "matches": [], "domain_routes": []}
 
-    route_hits = _match_domain_routes(cfg, q) if cfg is not None else []
+    eff_q, expanded_terms = expand_concept_aliases(cfg, q)
+    route_hits = _match_domain_routes(cfg, eff_q) if cfg is not None else []
     boost_ids: set[str] = set()
     for rh in route_hits:
         boost_ids.update(rh.get("boost_ids") or [])
 
-    q_low = q.lower()
+    q_low = eff_q.lower()
     ascii_toks, cjk_grams = _extract_tokens(q_low)
     scored: list[tuple[float, dict[str, Any], list[str]]] = []
 
@@ -230,7 +272,7 @@ def find_capabilities(
         }
         for sc, item, sigs in scored[: max(1, int(top_k))]
     ]
-    return {"ok": True, "query": q, "matches": matches, "domain_routes": route_hits}
+    return {"ok": True, "query": q, "expanded_terms": expanded_terms, "matches": matches, "domain_routes": route_hits}
 
 
 def route_turn_intent(
@@ -286,29 +328,14 @@ def route_turn_intent(
         lines.append(f"- {tag} `{cmd}`")
 
     inject_text = _truncate_utf8("\n".join(lines), max_bytes)
-    return {
-        "ok": True,
-        "matched": True,
-        "deduped": False,
-        "route_ids": route_ids,
-        "item_ids": [x["id"] for x in picked_skills + picked_cards + picked_tools],
-        "inject_text": inject_text,
-        "bytes": len(inject_text.encode("utf-8")),
-    }
+    route_domains = [str(r.get("domain") or "").strip() for r in route_hits if str(r.get("domain") or "").strip()]
+    return {"ok": True, "matched": True, "deduped": False, "route_ids": route_ids, "domains": route_domains, "item_ids": [x["id"] for x in picked_skills + picked_cards + picked_tools], "expanded_terms": res.get("expanded_terms") or [], "inject_text": inject_text, "bytes": len(inject_text.encode("utf-8"))}
 
 
 def route_task_prefetch(
-    cfg: GovernorConfig,
-    index: dict[str, Any],
-    *,
-    task_id: str = "",
-    domain: str = "",
-    workflow_stage: str = "",
-    triggers: list[str] | None = None,
-    track_id: str = "",
-    market: str = "",
-    workspace_mode: str = "repo",
-    max_bytes: int = 1500,
+    cfg: GovernorConfig, index: dict[str, Any], *, task_id: str = "", domain: str = "",
+    workflow_stage: str = "", triggers: list[str] | None = None, track_id: str = "",
+    market: str = "", workspace_mode: str = "repo", max_bytes: int = 1500,
 ) -> dict[str, Any]:
     """Assemble a deterministic static-first Task Capability Manifest for background/headless/isolated runs."""
     dom = (domain or "").strip().lower()
@@ -387,84 +414,72 @@ def route_task_prefetch(
     return {"ok": True, "task_id": task_id, "workspace_mode": workspace_mode, "cards": [c["short_id"] for c in top_cards], "tools": [t["id"] for t in top_tools], "skills": [s["short_id"] for s in top_skills], "manifest_md": manifest_md, "bytes": len(manifest_md.encode("utf-8"))}
 
 
-def _strip_shell_comments(cmd_text: str) -> str:
-    cleaned: list[str] = []
-    for raw_ln in (cmd_text or "").splitlines():
-        ln = re.sub(r"(?:^|\s)#.*$", "", raw_ln).strip()
-        if ln:
-            cleaned.append(ln)
-    return "\n".join(cleaned)
+def _path_pattern_matches(norm_path: str, pattern: str) -> bool:
+    pat = (pattern or "").strip()
+    if not pat:
+        return False
+    if pat.startswith(("regex:", "re:")):
+        try:
+            return bool(re.search(pat.split(":", 1)[1], norm_path, flags=re.IGNORECASE))
+        except re.error:
+            return False
+    if glob_matches(norm_path, pat):
+        return True
+    if _REGEX_HINT_RE.search(pat):
+        try:
+            return bool(re.search(pat, norm_path, flags=re.IGNORECASE))
+        except re.error:
+            return False
+    return False
 
 
-def _expand_tool_aliases(tool_name: str, tool_args: dict[str, Any] | str | None) -> set[str]:
-    tname = str(tool_name or "").strip()
-    aliases = {tname}
-    if tname == "call_mcp_tool" and isinstance(tool_args, dict):
-        srv = str(tool_args.get("ServerName") or tool_args.get("server_name") or "").strip()
-        tn = str(tool_args.get("ToolName") or tool_args.get("tool_name") or "").strip()
-        if srv and tn:
-            srv_u = srv.replace("-", "_")
-            aliases.update({f"mcp_{srv}_{tn}", f"mcp_{srv_u}_{tn}", f"mcp__{srv}__{tn}", f"mcp__{srv_u}__{tn}"})
-            if srv_u.endswith("_image"):
-                aliases.add(f"mcp_{srv_u[:-6]}_{tn}")
-    return aliases
-
-
-def check_tool_bypass(
-    cfg: GovernorConfig,
-    tool_name: str,
-    tool_args: dict[str, Any] | str | None,
+def route_path_trigger(
+    cfg: GovernorConfig, index: dict[str, Any], rel_path: str, *,
+    operation: str = "read", already_injected: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Check a PreToolUse invocation against declarative zero-false-positive bypass guards."""
-    tname = str(tool_name or "").strip()
-    aliases = _expand_tool_aliases(tname, tool_args)
-    is_shell_tool = tname.lower() in {"run_command", "bash", "shell"}
-    cmd_raw = ""
-    if is_shell_tool and isinstance(tool_args, dict):
-        cmd_raw = str(tool_args.get("CommandLine") or tool_args.get("command") or tool_args.get("cmd") or "")
-    elif isinstance(tool_args, str):
-        cmd_raw = tool_args
+    """Match a mid-trajectory file read/write path against `routing.path_triggers` with session dedup."""
+    norm_p = to_posix(rel_path).lstrip("./")
+    triggers = cfg.routing.get("path_triggers")
+    if not norm_p or not isinstance(triggers, list) or not triggers:
+        return {"ok": True, "matched": False, "deduped": False, "inject_text": "", "dedup_keys": [], "bytes": 0}
+    op_low, seen = (operation or "read").strip().lower(), (already_injected or set())
+    default_max = int(cfg.routing.get("max_path_trigger_bytes") or 400)
+    routes = [rt for rt in (cfg.routing.get("domain_routes") or []) if isinstance(rt, dict)]
+    routes_by_id = {str(rt["id"]).strip(): rt for rt in routes if rt.get("id")}
+    routes_by_dom = {str(rt["domain"]).strip(): rt for rt in routes if rt.get("domain")}
+    items_by_id = {str(it.get("id") or ""): it for it in (index.get("items") or []) if isinstance(it, dict)}
 
-    full_args_text = (
-        tool_args
-        if isinstance(tool_args, str)
-        else json.dumps(tool_args or {}, ensure_ascii=False)
-    )
-    segments: list[str] = []
-    if is_shell_tool and cmd_raw:
-        stripped = _strip_shell_comments(cmd_raw)
-        segments = [seg.strip() for seg in _CMD_SPLIT_RE.split(stripped) if seg.strip()]
-    if not segments:
-        segments = [_strip_shell_comments(full_args_text) if is_shell_tool else full_args_text]
-
-    for bg in cfg.bypass_guards:
-        mode = str(bg.get("mode") or "warn_only").strip().lower()
-        if mode == "off":
+    for pt in triggers:
+        if not isinstance(pt, dict):
             continue
-        tools = [str(x).strip() for x in (bg.get("tools") or []) if str(x).strip()]
-        if tools and not any(
-            any(re.fullmatch(t, al) or t == al or t == "*" for al in aliases)
-            for t in tools
-        ):
+        ops = pt.get("operations")
+        if isinstance(ops, list) and ops and op_low not in {str(o).strip().lower() for o in ops}:
             continue
-        allow_paths = [str(x).strip().lower().replace("\\", "/") for x in (bg.get("allow_paths") or []) if str(x).strip()]
-        allow_contains = [str(x).strip().lower() for x in (bg.get("allow_cmd_contains") or []) if str(x).strip()]
-        pat = str(bg.get("pattern") or "").strip()
+        pats = pt.get("patterns") if pt.get("patterns") is not None else pt.get("globs")
+        if not isinstance(pats, list) or not any(_path_pattern_matches(norm_p, str(p)) for p in pats):
+            continue
+        tid = str(pt.get("id") or pt.get("route_id") or pt.get("domain") or "").strip()
+        rid = str(pt.get("route_id") or "").strip()
+        dom = str(pt.get("domain") or "").strip()
+        base_rt = routes_by_id.get(rid) or (routes_by_dom.get(dom) if dom else None) or {}
+        dom = dom or str(base_rt.get("domain") or tid).strip()
+        dedup_keys = [k for k in (f"path_trigger:{tid}", rid, f"domain:{dom}" if dom else "") if k]
+        if any(k in seen for k in dedup_keys):
+            return {"ok": True, "matched": True, "deduped": True, "trigger_id": tid, "domain": dom, "route_id": rid, "dedup_keys": dedup_keys, "inject_text": "", "bytes": 0}
+        hint = str(pt.get("hint") or base_rt.get("hint") or "").strip()
+        boost_ids = [str(x).strip() for x in (pt.get("boost_ids") or base_rt.get("boost_ids") or []) if str(x).strip()]
+        tools_summary: list[str] = []
+        for bid in boost_ids:
+            it = items_by_id.get(bid)
+            label = str(it.get("canonical_cmd") or it.get("short_id") or "").strip() if it else ""
+            if label and f"`{label}`" not in tools_summary:
+                tools_summary.append(f"`{label}`")
+            if len(tools_summary) >= 2:
+                break
+        lines = [f"[agov 目录域提醒:{dom}]"] + ([f"- {hint}"] if hint else []) + (["- 相关入口: " + ", ".join(tools_summary)] if tools_summary else [])
+        inject_text = _truncate_utf8("\n".join(lines), min(400, max(120, int(pt.get("max_bytes") or default_max))))
+        return {"ok": True, "matched": True, "deduped": False, "trigger_id": tid, "domain": dom, "route_id": rid, "dedup_keys": dedup_keys, "inject_text": inject_text, "bytes": len(inject_text.encode("utf-8"))}
+    return {"ok": True, "matched": False, "deduped": False, "inject_text": "", "dedup_keys": [], "bytes": 0}
 
-        for seg in segments:
-            norm_seg = seg.lower().replace("\\", "/")
-            if allow_paths and any(ap in norm_seg for ap in allow_paths):
-                continue
-            if allow_contains and any(ac in norm_seg for ac in allow_contains):
-                continue
-            matched = True
-            if pat:
-                try:
-                    matched = bool(re.search(pat, seg, flags=re.IGNORECASE))
-                except re.error:
-                    matched = False
-            if matched:
-                decision = mode if mode in {"deny", "ask", "force_ask"} else "allow"
-                return {"ok": True, "matched": True, "guard_id": str(bg.get("id") or "bypass_guard"), "mode": mode, "decision": decision, "message": str(bg.get("message") or "Bypass guard triggered.")}
 
-    return {"ok": True, "matched": False, "guard_id": "", "mode": "off", "decision": "allow", "message": ""}
+__all__ = ["check_diy_guard", "check_tool_bypass", "expand_concept_aliases", "find_capabilities", "route_path_trigger", "route_task_prefetch", "route_turn_intent"]

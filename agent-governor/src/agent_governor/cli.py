@@ -10,9 +10,9 @@ from typing import Any
 from .audit import audit_repo, doctor_repo
 from .compiler import compile_index, load_or_compile_index
 from .config import MANIFEST_REL, load_config, resolve_repo_root, scaffold_governor_yaml, to_posix
-from .hooks import handle_hook, sync_host_hooks
+from .hooks import handle_hook, mark_agov_find_called, sync_host_hooks
 from .receipts import compute_content_hash, gc_receipts, hash_directory_tree, hash_file, issue_receipt, list_receipts, verify_receipt
-from .router import check_tool_bypass, find_capabilities, route_task_prefetch, route_turn_intent
+from .router import check_tool_bypass, find_capabilities, route_path_trigger, route_task_prefetch, route_turn_intent
 from .telemetry import build_telemetry_report, record_miss, record_usage
 
 
@@ -79,6 +79,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
 def _cmd_find(args: argparse.Namespace) -> int:
     cfg = load_config(args.repo, state_dir_override=args.state_dir, allow_missing=True)
     idx = load_or_compile_index(cfg, include_global_skills=not args.no_global_skills)
+    mark_agov_find_called(cfg, query=args.query)
     _emit(find_capabilities(idx, args.query, cfg=cfg, top_k=args.top, domain=args.domain, enforcement=args.enforcement))
     return 0
 
@@ -89,6 +90,8 @@ def _cmd_route(args: argparse.Namespace) -> int:
     mode = args.mode
     if mode == "turn_intent":
         res = route_turn_intent(cfg, idx, args.text)
+    elif mode == "path_trigger":
+        res = route_path_trigger(cfg, idx, args.path, operation=args.operation or "read")
     elif mode == "task_prefetch":
         trigs = [x.strip() for x in (args.triggers or "").split(",") if x.strip()]
         res = route_task_prefetch(cfg, idx, task_id=args.task_id, domain=args.domain, workflow_stage=args.workflow_stage, triggers=trigs, track_id=args.track_id, market=args.market, workspace_mode=args.workspace_mode, max_bytes=args.max_bytes)
@@ -237,8 +240,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rt = sub.add_parser("route", help="Run deterministic context routing")
     _add_common(p_rt)
-    p_rt.add_argument("--mode", required=True, choices=("session_start", "turn_intent", "task_prefetch", "check_bypass"))
-    for flg in ("--text", "--task-id", "--domain", "--workflow-stage", "--triggers", "--track-id", "--market", "--tool-name", "--tool-args-json"):
+    p_rt.add_argument("--mode", required=True, choices=("session_start", "turn_intent", "path_trigger", "task_prefetch", "check_bypass"))
+    for flg in ("--text", "--path", "--operation", "--task-id", "--domain", "--workflow-stage", "--triggers", "--track-id", "--market", "--tool-name", "--tool-args-json"):
         p_rt.add_argument(flg, default="")
     p_rt.add_argument("--workspace-mode", default="repo")
     p_rt.add_argument("--max-bytes", type=int, default=1500)

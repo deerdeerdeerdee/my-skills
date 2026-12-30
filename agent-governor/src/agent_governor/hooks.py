@@ -1,13 +1,11 @@
 """Thin host lifecycle hook adapters for Antigravity (agy) and Claude Code (claude)."""
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 from pathlib import Path
 import re
 import shlex
-import signal
 import subprocess
 import sys
 import time
@@ -15,7 +13,27 @@ from typing import Any
 
 from .compiler import load_or_compile_index
 from .config import GovernorConfig, to_posix
-from .router import _truncate_utf8, check_tool_bypass, route_turn_intent
+from .guards import (
+    FILE_READ_TOOLS,
+    FILE_WRITE_TOOLS,
+    SHELL_TOOLS,
+    check_diy_guard,
+    check_tool_bypass,
+    extract_file_writes,
+    glob_matches,
+    is_agov_find_command,
+    normalize_repo_rel_path,
+)
+from .hook_state import (
+    git_dirty_paths as _git_dirty_paths,
+    hook_state_path as _hook_state_path,
+    is_agov_find_satisfied as _is_agov_find_satisfied,
+    load_hook_state as _load_hook_state,
+    mark_agov_find_called,
+    run_tree_safe as _run_tree_safe,
+    save_hook_state as _save_hook_state,
+)
+from .router import _truncate_utf8, find_capabilities, route_path_trigger, route_turn_intent
 from .telemetry import record_miss, record_usage
 
 _SCRIPT_CALL_RE = re.compile(r"(?:scripts[/\\])([A-Za-z0-9_.-]+\.(?:py|mjs|js))", re.IGNORECASE)
@@ -24,96 +42,6 @@ _KNOWN_EXT_CLIS = (
     "mf", "media-forge", "cadf", "cad-forge", "video2agent", "v2a",
     "web-gateway", "contact-gateway",
 )
-
-
-def _run_tree_safe(cmd: list[str] | str, *, cwd: Path, timeout_s: float, use_shell: bool = False) -> tuple[int, str]:
-    kw: dict[str, Any] = {
-        "cwd": str(cwd),
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "shell": use_shell,
-    }
-    if sys.platform == "win32":
-        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
-        )
-    else:
-        kw["start_new_session"] = True
-    proc = subprocess.Popen(cmd, **kw)
-    try:
-        out, _ = proc.communicate(timeout=timeout_s)
-        return int(proc.returncode or 0), (out or "")
-    except subprocess.TimeoutExpired:
-        if sys.platform == "win32":
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-            )
-        else:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-        try:
-            proc.communicate(timeout=0.3)
-        except Exception:
-            pass
-        return 124, ""
-
-
-def _hook_state_path(cfg: GovernorConfig, payload: dict[str, Any]) -> Path:
-    art = str(payload.get("artifactDirectoryPath") or "").strip()
-    if art:
-        p = Path(art) / "scratch" / ".agov_hook_state.json"
-        try:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            return p
-        except OSError:
-            pass
-    cfg.cache_dir.mkdir(parents=True, exist_ok=True)
-    return cfg.cache_dir / ".agov_hook_state.json"
-
-
-def _load_hook_state(path: Path, conv_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    data: dict[str, Any] = {}
-    if path.is_file():
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8-sig"))
-            if isinstance(raw, dict):
-                data = raw
-        except (OSError, json.JSONDecodeError):
-            data = {}
-    key = conv_id or "default"
-    entry = data.get(key) if isinstance(data.get(key), dict) else {}
-    entry.setdefault("turn", 0)
-    entry.setdefault("injected", {})
-    entry.setdefault("modified_files", [])
-    entry.setdefault("executed_cmds", [])
-    entry.setdefault("stop_continuations", 0)
-    data[key] = entry
-    # Keep state file compact (latest 20 conversations)
-    if len(data) > 20:
-        for old_k in list(data.keys())[:-20]:
-            if old_k != key:
-                data.pop(old_k, None)
-    return data, entry
-
-
-def _save_hook_state(path: Path, data: dict[str, Any]) -> None:
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError:
-        pass
 
 
 def _run_session_start_brief(cfg: GovernorConfig) -> str:
@@ -167,28 +95,30 @@ def _extract_tool_info(host: str, payload: dict[str, Any]) -> tuple[str, dict[st
 
 
 def _extract_modified_path(cfg: GovernorConfig, tool_name: str, tool_args: dict[str, Any]) -> str:
-    if tool_name.lower() not in {"write_file", "edit_file", "write", "edit", "multiedit"}:
-        return ""
-    raw = str(
-        tool_args.get("Path")
-        or tool_args.get("path")
-        or tool_args.get("file_path")
-        or tool_args.get("TargetFile")
-        or ""
-    ).strip()
-    if not raw:
-        return ""
-    try:
-        p = Path(raw)
-        if p.is_absolute():
-            return to_posix(p.resolve().relative_to(cfg.repo_root.resolve()))
-    except Exception:
-        pass
-    return to_posix(raw).lstrip("./")
+    writes = extract_file_writes(cfg, tool_name, tool_args)
+    if writes and writes[0][0]:
+        return writes[0][0]
+    return ""
+
+
+def _extract_path_and_op(cfg: GovernorConfig, tool_name: str, tool_args: dict[str, Any]) -> tuple[str, str]:
+    tlow = tool_name.lower()
+    if tlow in FILE_WRITE_TOOLS:
+        return _extract_modified_path(cfg, tool_name, tool_args), "write"
+    if tlow in FILE_READ_TOOLS:
+        raw = str(
+            tool_args.get("Path")
+            or tool_args.get("path")
+            or tool_args.get("file_path")
+            or tool_args.get("TargetFile")
+            or ""
+        ).strip()
+        return normalize_repo_rel_path(cfg, raw), "read"
+    return "", ""
 
 
 def _extract_command_line(tool_name: str, tool_args: dict[str, Any]) -> str:
-    if tool_name.lower() not in {"run_command", "bash", "shell"}:
+    if tool_name.lower() not in SHELL_TOOLS:
         return ""
     return str(tool_args.get("CommandLine") or tool_args.get("command") or tool_args.get("cmd") or "").strip()
 
@@ -222,40 +152,6 @@ def _detect_capability_id_from_tool(tool_name: str, tool_args: dict[str, Any]) -
     return ""
 
 
-def _git_dirty_paths(repo_root: Path) -> list[str]:
-    if not (repo_root / ".git").exists():
-        return []
-    try:
-        rc, out = _run_tree_safe(["git", "status", "--porcelain", "-uall"], cwd=repo_root, timeout_s=0.9)
-    except OSError:
-        return []
-    if rc != 0 or not out:
-        return []
-    paths: list[str] = []
-    for ln in out.splitlines():
-        if len(ln) > 3:
-            raw = ln[3:].strip().strip('"')
-            if " -> " in raw:
-                raw = raw.split(" -> ", 1)[1].strip().strip('"')
-            if raw:
-                paths.append(to_posix(raw))
-    return paths
-
-
-def _glob_matches(path_posix: str, pattern: str) -> bool:
-    """Match POSIX relative paths against globs including zero-or-more-dir `**/` segments."""
-    p = to_posix(path_posix).lstrip("./")
-    pat = to_posix(pattern).lstrip("./")
-    if fnmatch.fnmatch(p, pat):
-        return True
-    if "**/" in pat and fnmatch.fnmatch(p, pat.replace("**/", "")):
-        return True
-    if pat.endswith("/**"):
-        prefix = pat[:-3].rstrip("/")
-        return p == prefix or p.startswith(prefix + "/")
-    return False
-
-
 def _evaluate_stop_checks(cfg: GovernorConfig, entry: dict[str, Any]) -> str:
     sc = cfg.stop_checks
     if not bool(sc.get("enabled", True)):
@@ -275,7 +171,7 @@ def _evaluate_stop_checks(cfg: GovernorConfig, entry: dict[str, Any]) -> str:
         if not isinstance(rule, dict):
             continue
         glob_pat = str(rule.get("changed_path_glob") or "").strip()
-        if not glob_pat or not any(_glob_matches(f, glob_pat) for f in mod_files):
+        if not glob_pat or not any(glob_matches(f, glob_pat) for f in mod_files):
             continue
         exp_re = str(rule.get("expect_any_cmd_regex") or "").strip()
         if exp_re:
@@ -288,6 +184,46 @@ def _evaluate_stop_checks(cfg: GovernorConfig, entry: dict[str, Any]) -> str:
         if rem:
             reminders.append(rem)
     return " ".join(reminders[:2])
+
+
+def _maybe_inject_path_trigger(
+    cfg: GovernorConfig,
+    *,
+    host: str,
+    event: str,
+    state_path: Path,
+    conv_id: str,
+    tool_name: str,
+    tool_args: dict[str, Any],
+    include_global_skills: bool | None = None,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    if not cfg.routing.get("path_triggers"):
+        return {}
+    rel_p, op = _extract_path_and_op(cfg, tool_name, tool_args)
+    if not rel_p:
+        return {}
+    all_st, entry = _load_hook_state(state_path, conv_id)
+    turn = int(entry.get("turn") or 0)
+    dedup_win = max(1, int(cfg.routing.get("dedup_window_turns") or 8))
+    injected_map = entry.get("injected") if isinstance(entry.get("injected"), dict) else {}
+    recently_injected = {k for k, t in injected_map.items() if isinstance(t, int) and (turn - t) < dedup_win}
+
+    index = load_or_compile_index(cfg, include_global_skills=include_global_skills, home_dir=home_dir)
+    pt = route_path_trigger(cfg, index, rel_p, operation=op, already_injected=recently_injected)
+    txt = str(pt.get("inject_text") or "")
+    if not txt:
+        return {}
+    for k in pt.get("dedup_keys") or []:
+        injected_map[str(k)] = turn
+    entry["injected"] = injected_map
+    _save_hook_state(state_path, all_st)
+    if host == "agy":
+        return {"injectSteps": [{"systemMessage": {"systemMessage": txt}}]}
+    out_obj: dict[str, Any] = {"hookEventName": event, "additionalContext": txt}
+    if event == "PreToolUse":
+        out_obj["permissionDecision"] = "allow"
+    return {"hookSpecificOutput": out_obj}
 
 
 def handle_hook(
@@ -322,10 +258,13 @@ def handle_hook(
         all_st, entry = _load_hook_state(state_path, conv_id)
         turn = int(entry.get("turn") or 0) + 1
         entry["turn"] = turn
+        entry["turn_started_at"] = time.time()
         entry["modified_files"] = []
         entry["turn_start_dirty"] = _git_dirty_paths(cfg.repo_root)
         entry["executed_cmds"] = []
         entry["stop_continuations"] = 0
+        if bool(cfg.diy_guard.get("require_agov_find_in_turn", True)):
+            entry["agov_find_called"] = False
         dedup_win = max(1, int(cfg.routing.get("dedup_window_turns") or 8))
         injected_map = entry.get("injected") if isinstance(entry.get("injected"), dict) else {}
         recently_injected = {k for k, t in injected_map.items() if isinstance(t, int) and (turn - t) < dedup_win}
@@ -335,6 +274,8 @@ def handle_hook(
         if routed.get("inject_text"):
             for key in list(routed.get("route_ids") or []) + list(routed.get("item_ids") or []):
                 injected_map[str(key)] = turn
+            for dom in routed.get("domains") or []:
+                injected_map[f"domain:{dom}"] = turn
             entry["injected"] = injected_map
             _save_hook_state(state_path, all_st)
             if h == "agy":
@@ -346,20 +287,42 @@ def handle_hook(
     if ev == "PreToolUse":
         tool_name, tool_args = _extract_tool_info(h, payload)
         chk = check_tool_bypass(cfg, tool_name, tool_args)
-        if not chk.get("matched"):
-            return {}
-        record_miss(
-            cfg, miss_type="bypass_guard", rule_id=str(chk.get("guard_id") or ""),
-            mode=str(chk.get("mode") or "warn_only"), host=h, caller_mode="interactive",
-            subject=tool_name, reason=str(chk.get("message") or ""),
+        if chk.get("matched"):
+            record_miss(
+                cfg, miss_type="bypass_guard", rule_id=str(chk.get("guard_id") or ""),
+                mode=str(chk.get("mode") or "warn_only"), host=h, caller_mode="interactive",
+                subject=tool_name, reason=str(chk.get("message") or ""),
+            )
+            dec = str(chk.get("decision") or "allow")
+            if dec in {"deny", "ask", "force_ask"}:
+                if h == "agy":
+                    return {"decision": dec, "reason": str(chk.get("message") or "")}
+                cl_dec = "deny" if dec == "deny" else "ask"
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": cl_dec, "permissionDecisionReason": str(chk.get("message") or "")}}
+
+        if bool(cfg.diy_guard.get("enabled", False)) and tool_name.lower() in FILE_WRITE_TOOLS:
+            _, entry = _load_hook_state(state_path, conv_id)
+            satisfied = _is_agov_find_satisfied(cfg, entry)
+            def _lazy_find(q: str, top_k: int) -> dict[str, Any]:
+                idx = load_or_compile_index(cfg, include_global_skills=include_global_skills, home_dir=home_dir)
+                return find_capabilities(idx, q, cfg=cfg, top_k=top_k, min_score=0.5)
+            diy = check_diy_guard(cfg, tool_name, tool_args, agov_find_called=satisfied, find_fn=_lazy_find)
+            if diy.get("matched"):
+                record_miss(
+                    cfg, miss_type="diy_guard", rule_id=str(diy.get("rule_id") or "DIY_REQUIRES_AGOV_FIND"),
+                    mode=str(diy.get("mode") or "deny"), host=h, caller_mode="interactive",
+                    subject=str(diy.get("path") or tool_name), reason=str(diy.get("reason") or "")[:240],
+                )
+                if diy.get("decision") == "deny":
+                    if h == "agy":
+                        return {"decision": "deny", "reason": str(diy.get("reason") or "")}
+                    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": str(diy.get("reason") or "")}}
+
+        return _maybe_inject_path_trigger(
+            cfg, host=h, event="PreToolUse", state_path=state_path, conv_id=conv_id,
+            tool_name=tool_name, tool_args=tool_args,
+            include_global_skills=include_global_skills, home_dir=home_dir,
         )
-        dec = str(chk.get("decision") or "allow")
-        if dec in {"deny", "ask", "force_ask"}:
-            if h == "agy":
-                return {"decision": dec, "reason": str(chk.get("message") or "")}
-            cl_dec = "deny" if dec == "deny" else "ask"
-            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": cl_dec, "permissionDecisionReason": str(chk.get("message") or "")}}
-        return {}
 
     if ev == "PostToolUse":
         tool_name, tool_args = _extract_tool_info(h, payload)
@@ -375,8 +338,16 @@ def handle_hook(
                 entry["modified_files"].append(mod_p)
             if cmd_line:
                 entry["executed_cmds"].append(cmd_line[:240])
+                if not err_val and is_agov_find_command(cmd_line):
+                    entry["agov_find_called"] = True
+                    entry["agov_find_turn"] = int(entry.get("turn") or 0)
+                    entry["agov_find_at"] = time.time()
             _save_hook_state(state_path, all_st)
-        return {}
+        return _maybe_inject_path_trigger(
+            cfg, host=h, event="PostToolUse", state_path=state_path, conv_id=conv_id,
+            tool_name=tool_name, tool_args=tool_args,
+            include_global_skills=include_global_skills, home_dir=home_dir,
+        )
 
     if ev == "Stop":
         if h == "agy":
@@ -407,8 +378,8 @@ def render_agy_hooks_json() -> dict[str, Any]:
         "agov-capability-guard": {
             "SessionStart": [{"type": "command", "command": "agov hook agy SessionStart", "timeout": 5}],
             "PreInvocation": [{"type": "command", "command": "agov hook agy PreInvocation", "timeout": 3}],
-            "PreToolUse": [{"matcher": "run_command|write_file|edit_file|call_mcp_tool|mcp_.*", "hooks": [{"type": "command", "command": "agov hook agy PreToolUse", "timeout": 3}]}],
-            "PostToolUse": [{"matcher": "run_command|read_file|view_file|call_mcp_tool|mcp_.*", "hooks": [{"type": "command", "command": "agov hook agy PostToolUse", "timeout": 2}]}],
+            "PreToolUse": [{"matcher": "run_command|write_file|edit_file|replace_file_content|multi_replace_file_content|apply_patch|call_mcp_tool|mcp_.*", "hooks": [{"type": "command", "command": "agov hook agy PreToolUse", "timeout": 3}]}],
+            "PostToolUse": [{"matcher": "run_command|read_file|view_file|write_file|edit_file|replace_file_content|multi_replace_file_content|apply_patch|call_mcp_tool|mcp_.*", "hooks": [{"type": "command", "command": "agov hook agy PostToolUse", "timeout": 2}]}],
             "Stop": [{"type": "command", "command": "agov hook agy Stop", "timeout": 5}],
         }
     }
@@ -419,8 +390,8 @@ def render_claude_settings_hooks() -> dict[str, Any]:
     return {
         "SessionStart": [{"hooks": [{"type": "command", "command": "agov hook claude SessionStart", "timeout": 5}]}],
         "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "agov hook claude UserPromptSubmit", "timeout": 3}]}],
-        "PreToolUse": [{"matcher": "Bash|Write|Edit|mcp__.*", "hooks": [{"type": "command", "command": "agov hook claude PreToolUse", "timeout": 3}]}],
-        "PostToolUse": [{"matcher": "Bash|Read|mcp__.*", "hooks": [{"type": "command", "command": "agov hook claude PostToolUse", "timeout": 2}]}],
+        "PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit|mcp__.*", "hooks": [{"type": "command", "command": "agov hook claude PreToolUse", "timeout": 3}]}],
+        "PostToolUse": [{"matcher": "Bash|Read|Write|Edit|MultiEdit|mcp__.*", "hooks": [{"type": "command", "command": "agov hook claude PostToolUse", "timeout": 2}]}],
         "Stop": [{"hooks": [{"type": "command", "command": "agov hook claude Stop", "timeout": 5}]}],
     }
 

@@ -36,6 +36,7 @@ agov find "<what I am about to do>" --repo . --top 5 --json
 # 5. Run deterministic context routing (used by hooks and background pipelines)
 agov route --mode session_start --repo . --json
 agov route --mode turn_intent --text "<user message>" --repo . --json
+agov route --mode path_trigger --path "<repo/rel/path>" --operation read --repo . --json
 agov route --mode task_prefetch --domain "<domain>" --workspace-mode isolated --repo . --json
 
 # 6. Issue, verify, inspect, or prune fail-closed Class A receipts
@@ -58,3 +59,11 @@ agov telemetry report --repo . --days 30 --json
 3. **Keep metadata co-located (Zero Dual-Write)**: Maintain script governance fields (`enforcement`, `intent_tags`, `replaces_diy`, `canonical_cmd`, `preconditions`) directly in the repo's single script registry and skill/card YAML frontmatters; run `agov audit --repo . --json` after adding, renaming, or retiring any tool.
 4. **Shadow-Before-Enforce rollout**: When introducing a new Class A gate to an active repo, start with `mode: warn_only` in `.agent-governor/governor.yaml`, inspect `capability-misses.jsonl` for 3–7 days to close hidden legitimate paths, then switch to `mode: enforce`.
 5. **Cross-machine portability**: Commit `.agent-governor/governor.yaml` and path-free `.agents/hooks.json` in Git; keep compiled index caches, receipts, telemetry logs, and rendered `.claude/settings.json` out of Git and rebuild them on any new machine via `agov sync --repo . --json`.
+
+## v2 Configuration Blocks (Backward-Compatible with `schema_version: 1`)
+
+- **`bypass_guards[].scope`**: Optional list (`["command"]` by default; supports `"command"` and `"file_content"`). Command guards scan both per-segment and full comment-stripped multiline scripts (`re.DOTALL`, catching here-strings and inline interpreters). File-content guards scan code/script writes (`write_file`/`edit_file`/`Write`/`Edit`/`apply_patch`) outside `allow_paths` while skipping documentation extensions by default.
+- **`diy_guard`**: Gates temporary script creation (`enabled`, `mode: off|warn_only|deny`, `target_globs`, `extensions`, `allow_ephemeral_globs`, `require_agov_find_in_turn`, `enforce_ephemeral_subdir`, `top_k`). When an agent attempts to write a matching script before running `agov find`, `PreToolUse` runs a 0-Token lookup and denies with Top-K existing tools; after `agov find`, writes to `allow_ephemeral_globs` pass immediately.
+- **`routing.concept_aliases`**: 0-Token colloquial synonym expansion applied before `route_turn_intent` and `agov find` (accepts `canonical: [alias1, alias2]`, `alias: canonical`, or a list of `{canonical, aliases}` mappings).
+- **`routing.path_triggers`**: Mid-trajectory file read/write triggers (`id`, `domain`, optional `route_id`, `patterns` glob/regex, optional `operations: [read, write]`, `hint`, `boost_ids`, `max_bytes <= 400`) with per-session deduplication across `PreInvocation`, `PreToolUse`, and `PostToolUse`.
+- **Dual-Sensor 4-State Telemetry (`agov telemetry report --json`)**: Combines runtime usage logs with static reachability from `.agent-scheduler/scheduler.yaml` (configurable via `telemetry.scheduler_config`) and Python AST `import`/`subprocess` graphs under `scripts/` to classify capabilities into `ACTIVE_DIRECT`, `ACTIVE_EMBEDDED` (with `embedded_by` and `suggest_hide_from_agent_menu`), `DORMANT_STAGE`, and `TRUE_ZERO_HIT`.
