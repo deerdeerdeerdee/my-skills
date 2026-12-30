@@ -12,7 +12,7 @@ from .config import detect_os_name, hands_home_dir
 from .detect import detect_system_browsers
 from .profiles import validate_profile_allowed
 from .state_store import HandsStateStore
-from .win_health import post_close_and_verify_window
+from .win_health import get_commit_free_info, post_close_and_verify_window
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -118,6 +118,7 @@ def open_warm_window(
     lease_id: str = "",
     generation: int = 0,
     ownership: str = "hands_work_window",
+    memory_probe_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Open URLs in a new detached window of an allowlisted warm Chrome profile & register managed HWNDs."""
     cfg = config or {}
@@ -152,6 +153,26 @@ def open_warm_window(
             "note": "Dry-run only; no window launched.",
         }
 
+    thresholds = cfg.get("commit_free_thresholds") or {}
+    mem = get_commit_free_info(
+        green_gib=float(thresholds.get("green_gib", 6.0)),
+        yellow_gib=float(thresholds.get("yellow_gib", 2.0)),
+        memory_probe_fn=memory_probe_fn,
+    )
+    active_store: HandsStateStore | None = store
+    if active_store is None and (home_dir is not None or (runner_fn is None and popen_fn is None)):
+        active_store = HandsStateStore(home_dir=home_dir)
+    if mem["reap_orphans_first"] and active_store is not None:
+        from .fencing import create_production_fencer
+
+        create_production_fencer(active_store, home_dir=home_dir, memory_probe_fn=memory_probe_fn).reap_ephemeral_resources(
+            only_orphans=True
+        )
+    if not mem["allow_new_chromium"]:
+        raise RuntimeError(
+            f"deferred_low_commit: CommitFree={mem['commit_free_gib']} GiB < {mem['yellow_threshold_gib']} GiB red line; refusing to launch new warm Chrome window."
+        )
+
     if norm_os == "windows":
         tmp_dir = hands_home_dir(home_dir) / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -175,7 +196,8 @@ def open_warm_window(
         }
         before_hwnds: set[int] = set()
         prev_fg = 0
-        if background or win_list_fn is not None:
+        should_track_hwnds = bool(background or win_list_fn is not None or runner_fn is None)
+        if should_track_hwnds:
             list_fn = win_list_fn or _win_list_chromium_hwnds
             fg_fn = win_fg_fn or _win_get_foreground_hwnd
             try:
@@ -196,7 +218,7 @@ def open_warm_window(
 
         new_hwnds: list[int] = []
         lower_info: dict[str, Any] = {}
-        if getattr(r_run, "returncode", 1) == 0 and (background or win_list_fn is not None):
+        if getattr(r_run, "returncode", 1) == 0 and should_track_hwnds:
             list_fn = win_list_fn or _win_list_chromium_hwnds
             lower_fn = win_lower_fn or _win_send_to_bottom_and_restore
             max_polls = 30 if runner_fn is None else 2
@@ -225,7 +247,6 @@ def open_warm_window(
             raise RuntimeError(f"schtasks /Run failed: {err}")
 
         registered_resources: list[str] = []
-        active_store = store or (HandsStateStore(home_dir=home_dir) if new_hwnds and home_dir is not None else None)
         if active_store is not None and new_hwnds:
             for h in new_hwnds:
                 rec = active_store.register_managed_resource(
@@ -249,6 +270,7 @@ def open_warm_window(
             "background": bool(background),
             "launcher": "schtasks_escape",
             "task_name": task_name,
+            "commit_free": mem,
             "note": (
                 "Detached warm Chrome window launched and pushed to HWND_BOTTOM (non-minimized) with foreground restored."
                 if background
@@ -314,7 +336,7 @@ def close_warm_window(
     os_name: str | None = None,
     win_close_fn: Callable[[int], dict[str, Any]] | None = None,
     store: HandsStateStore | None = None,
-    require_managed: bool = False,
+    require_managed: bool = True,
 ) -> dict[str, Any]:
     """Gracefully close ONLY one exact browser window_id; hard-blocks unmanaged windows when store/require_managed is active."""
     hwnd = int(window_id)

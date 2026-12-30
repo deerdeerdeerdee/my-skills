@@ -10,7 +10,7 @@ from . import __version__
 from .commit_gate import CommitGate
 from .config import load_config
 from .detect import build_probe_report
-from .fencing import SurfaceFencer
+from .fencing import create_production_fencer
 from .router import resolve_identity_route
 from .state_store import HandsStateStore
 
@@ -102,7 +102,7 @@ def handle_tool_call(
 ) -> dict[str, Any]:
     store = HandsStateStore(home_dir=home_dir)
     cfg = load_config(home_dir=home_dir)
-    fencer = SurfaceFencer(store)
+    fencer = create_production_fencer(store, home_dir=home_dir)
 
     if name == "hands_acquire":
         probe = build_probe_report(cfg, include_host_scan=False)

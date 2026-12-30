@@ -470,9 +470,11 @@ class NotificationBus:
             )
 
         gap_reasons: list[str] = list(ingest_res.get("gap_reasons") or [])
+        bootstrapped = False
         with self.store.write_tx() as conn:
             crow = conn.execute("SELECT * FROM event_consumers WHERE consumer_id = ?", (cid,)).fetchone()
             if crow is None:
+                bootstrapped = True
                 conn.execute(
                     """
                     INSERT INTO event_consumers (
@@ -528,6 +530,8 @@ class NotificationBus:
         return {
             "ok": True,
             "consumer_id": cid,
+            "bootstrapped": bootstrapped,
+            "watermark_ft": int(ingest_res.get("db_max_ft") or 0),
             "last_acked_seq": last_acked_seq,
             "count": len(events),
             "events": events,

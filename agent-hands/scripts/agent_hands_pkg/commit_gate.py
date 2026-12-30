@@ -5,6 +5,7 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -744,6 +745,9 @@ def evaluate_pre_tool_use_guard(
     commit_token: str = "",
     token_registry: CommitTokenRegistry | None = None,
     protected_surface: bool = False,
+    env: dict[str, str] | None = None,
+    create_time_fn: Callable[[int], int | None] | None = None,
+    now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Four-host PreToolUse anti-bypass gate preventing raw click/Enter/script writes outside hands_commit."""
     tname = (tool_name or "").strip().lower()
@@ -765,14 +769,39 @@ def evaluate_pre_tool_use_guard(
         }
 
     # Determine if this session/call is operating under a write-protected browser/IM context
+    # Context pickup order: explicit ticket_id -> env AHANDS_TICKET -> live active write/prefill surface in state.db
     surface_key = ""
     has_write_context = bool(protected_surface)
-    if ticket_id:
-        tkt = store.get_ticket(ticket_id)
+    env_map = env if env is not None else os.environ
+    eff_ticket_id = str(ticket_id or "").strip() or str(env_map.get("AHANDS_TICKET") or "").strip()
+    if eff_ticket_id:
+        tkt = store.get_ticket(eff_ticket_id)
         if tkt and tkt["status"] == "active":
             surface_key = str(tkt["surface_key"])
             if tkt["allowed_effect"] in ("write", "prefill"):
                 has_write_context = True
+
+    if not has_write_context:
+        now = utc_now(now_utc)
+        for surf in store.list_surface_leases():
+            if surf.get("surface_state") != "active":
+                continue
+            exp = parse_iso_utc(surf.get("expires_at_utc"))
+            if exp is not None and now >= exp:
+                continue
+            opid = int(surf.get("owner_pid") or 0)
+            octime = int(surf.get("owner_create_time_100ns") or 0) or None
+            if opid > 0 and not is_process_alive(opid, octime, create_time_fn=create_time_fn):
+                continue
+            active_tkts = store.list_active_tickets(
+                surface_key=str(surf["surface_key"]),
+                lease_id=str(surf.get("lease_id") or ""),
+                generation=int(surf.get("generation") or 0),
+            )
+            if any(t.get("allowed_effect") in ("write", "prefill") for t in active_tkts):
+                has_write_context = True
+                surface_key = str(surf["surface_key"])
+                break
 
     # Detect direct driver invocation (cua-driver / ego-browser / agent-browser / shell wrapper)
     is_driver_tool = any(

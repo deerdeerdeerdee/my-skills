@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from . import CAPABILITIES, EFFECTS, MODES, V2_MODES
+from . import CAPABILITIES, EFFECTS, MODES, V2_MODES, normalize_surface_key
 from .state_store import HandsStateStore
 from .win_health import get_commit_free_info
 
@@ -434,7 +434,9 @@ def resolve_identity_route(
                     "mode": run_mode,
                     "binding": binding,
                 }
-            surface_key = binding.get("surface_key") or f"surface:{binding['provider']}:{binding.get('container_ref') or 'work'}"
+            surface_key = normalize_surface_key(
+                binding.get("surface_key") or f"surface:{binding['provider']}:{binding.get('container_ref') or 'work'}"
+            )
             return {
                 "ok": True,
                 "allowed": True,
@@ -468,7 +470,7 @@ def resolve_identity_route(
             "provider": prov,
             "driver": "ego-browser" if prov == "ego-lite" else "cua-driver",
             "container_ref": f"space:{space_id}" if prov == "ego-lite" else default_profile,
-            "surface_key": f"surface:{prov}:work",
+            "surface_key": normalize_surface_key(f"surface:{prov}:work"),
             "allow_foreground": False if run_mode == "unattended" else True,
             "requires_hands_commit": eff == "write",
             "unattended_write_graduated": False,

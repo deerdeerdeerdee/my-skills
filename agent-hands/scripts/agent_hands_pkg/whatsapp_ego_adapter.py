@@ -7,13 +7,15 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import time
 from typing import Any
 import uuid
 
 from .config import hands_home_dir
-from .win_health import WindowsJobObject
+from .win_health import WindowsJobObject, terminate_job_and_worker_tree
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -116,6 +118,9 @@ class WhatsAppEgoAdapter:
         session_name: str = "",
         timeout_sec: int = 90,
         job_object: WindowsJobObject | None = None,
+        store: Any | None = None,
+        surface_key: str = "",
+        generation: int = 0,
     ) -> dict[str, Any]:
         self._seq += 1
         tag = f"wa_{int(time.time())}_{self._seq}_{uuid.uuid4().hex[:6]}"
@@ -137,29 +142,67 @@ class WhatsAppEgoAdapter:
             "-e",
             f"await (await import('{file_url}')).default()",
         ]
-        cflags = _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=cflags,
-        )
-        if job_object is not None:
+        own_job: WindowsJobObject | None = None
+        active_job = job_object
+        if active_job is None and sys.platform == "win32":
             try:
-                job_object.assign_pid(proc.pid)
+                own_job = WindowsJobObject(kill_on_close=True)
+                active_job = own_job
+            except Exception:
+                own_job = None
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        if active_job is not None:
+            try:
+                active_job.assign_pid(proc.pid)
+            except Exception:
+                pass
+        if store is not None and surface_key and int(generation or 0) > 0:
+            try:
+                store.register_worker_pid(surface_key, int(generation), proc.pid)
             except Exception:
                 pass
         try:
             stdout, stderr = proc.communicate(timeout=timeout_sec + 10)
             rc = int(proc.returncode or 0)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            stdout, stderr = proc.communicate()
+            if active_job is not None:
+                try:
+                    active_job.terminate_and_wait(timeout_s=3.0)
+                except Exception:
+                    pass
+            try:
+                terminate_job_and_worker_tree("", [proc.pid], timeout_s=3.0)
+            except Exception:
+                try:
+                    if sys.platform != "win32":
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except Exception:
+                    pass
+            try:
+                stdout, stderr = proc.communicate(timeout=3)
+            except Exception:
+                stdout, stderr = "", ""
             return {"ok": False, "error": "subprocess_timeout", "returncode": -1, "stdout": stdout, "stderr": stderr}
+        finally:
+            if own_job is not None:
+                try:
+                    own_job.close()
+                except Exception:
+                    pass
 
         if not out_json.is_file():
             return {
@@ -411,20 +454,36 @@ export default async function main() {{
     for (const t of before || []) {{
       const u = String(t.url || "");
       const title = String(t.title || "");
-      if (PARAMS.tag_marker && (u.includes(PARAMS.tag_marker) || title.includes(PARAMS.tag_marker))) {{
+      const lbl = String(t.label || "");
+      let matched = Boolean(
+        PARAMS.tag_marker && (lbl === PARAMS.tag_marker || u.includes(PARAMS.tag_marker) || title.includes(PARAMS.tag_marker))
+      );
+      let pg = null;
+      let adopted = false;
+      if (!matched && PARAMS.tag_marker && u.includes("web.whatsapp.com")) {{
         try {{
-          const pg = t.label ? task.page(t.label) : await task.adopt(t.page);
+          pg = t.label ? task.page(t.label) : await task.adopt(t.page);
+          adopted = !t.label;
+          const pageTag = await pg.evaluate(() => String(window.__AHANDS_WA_TAG || ""));
+          if (pageTag === PARAMS.tag_marker) matched = true;
+        }} catch {{}}
+      }}
+      if (matched) {{
+        try {{
+          if (!pg) pg = t.label ? task.page(t.label) : await task.adopt(t.page);
           await pg.close();
-          closed.push({{ label: t.label || "", url: u, title }});
+          closed.push({{ label: lbl, url: u, title }});
         }} catch (e) {{
-          closed.push({{ label: t.label || "", url: u, error: String(e) }});
+          closed.push({{ label: lbl, url: u, error: String(e) }});
         }}
+      }} else if (adopted && pg) {{
+        await task.release(pg.label).catch(() => {{}});
       }}
     }}
     await sleep(400);
     const after = await task.tabs();
     const remaining = (after || []).filter(
-      (t) => PARAMS.tag_marker && (String(t.url || "").includes(PARAMS.tag_marker) || String(t.title || "").includes(PARAMS.tag_marker))
+      (t) => PARAMS.tag_marker && (String(t.label || "") === PARAMS.tag_marker || String(t.url || "").includes(PARAMS.tag_marker) || String(t.title || "").includes(PARAMS.tag_marker))
     );
     res.ok = remaining.length === 0;
     res.closed_verified = remaining.length === 0;
@@ -507,6 +566,12 @@ export default async function main() {{
 
     if (PARAMS.draft_text) {{
       await setComposerText(page, PARAMS.draft_text);
+    }}
+
+    if (PARAMS.tag_marker) {{
+      await page.evaluate((m) => {{ window.__AHANDS_WA_TAG = m; }}, PARAMS.tag_marker);
+      res.tab_marker = PARAMS.tag_marker;
+      res.tab_label = page.label || "";
     }}
 
     if (PARAMS.tamper_draft_after_prefill) {{
@@ -681,3 +746,332 @@ export default async function main() {{
             "observed_draft_sha256": obs_hash,
             "expected_content_sha256": expected_content_sha256,
         }
+
+    # ------------------------------------------------------------------
+    # CommitGate 3-stage production methods (never click in Step 1/2!)
+    # ------------------------------------------------------------------
+
+    def prefill_and_verify(
+        self,
+        *,
+        target_ref: str,
+        body_text: str,
+        expected_identity_hint: str = "",
+        expected_content_sha256: str = "",
+        tag: str = "",
+        session_name: str = "",
+        store: Any | None = None,
+        lease_id: str = "",
+        generation: int = 0,
+    ) -> dict[str, Any]:
+        """Step 1/2: Open ephemeral chat tab, fill draft (ZERO click), capture pre.png, and triple-verify DOM.
+
+        Keeps ONLY the tagged temporary tab open if triple-verify succeeds (for Step 3 `dispatch_send_click`);
+        closes the temporary tab immediately if verification fails.
+        """
+        norm_body = (body_text or "").replace("\r\n", "\n").strip()
+        exp_sha = str(expected_content_sha256 or _sha256_text(norm_body)).strip().lower()
+        safe_tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", tag or f"wa_{uuid.uuid4().hex[:8]}")[:48]
+        tab_marker = f"ahands-wa-{safe_tag}-{uuid.uuid4().hex[:6]}"
+        flow = self.run_live_session_flow(
+            phone_digits=_digits_only(target_ref),
+            action="verify_only",
+            draft_text=norm_body,
+            evidence_tag=safe_tag,
+            session_name=session_name or f"{self.session_prefix}-pre",
+            keep_tab_open_for_fencing=True,
+            tag_marker=tab_marker,
+        )
+        tab_label = str(flow.get("tab_label") or "")
+        pre_dom = flow.get("pre_dom") if isinstance(flow.get("pre_dom"), dict) else {}
+        pre_png = str(flow.get("pre_evidence_ref") or "")
+        observed_domain = str(pre_dom.get("domain") or "").strip().lower()
+
+        if not flow.get("ok") or not pre_dom:
+            self.cleanup_prepared_tab(tab_marker=tab_marker, tab_label=tab_label, session_name=session_name)
+            return {
+                "ok": False,
+                "logged_in_identity_ok": False,
+                "recipient_anchor_ok": False,
+                "draft_content_hash_ok": False,
+                "error_code": str(flow.get("error") or "prefill_flow_failed"),
+                "pre_evidence_ref": pre_png,
+                "observed_domain": observed_domain,
+                "tab_marker": tab_marker,
+                "tab_label": tab_label,
+                "tab_kept_open": False,
+                "raw": flow,
+            }
+
+        triple = self.build_triple_verify_result(
+            pre_dom,
+            expected_identity_hint=expected_identity_hint,
+            target_ref=target_ref,
+            expected_content_sha256=exp_sha,
+        )
+        if not triple.get("ok"):
+            self.cleanup_prepared_tab(tab_marker=tab_marker, tab_label=tab_label, session_name=session_name)
+            return {
+                **triple,
+                "pre_evidence_ref": pre_png,
+                "observed_domain": observed_domain,
+                "tab_marker": tab_marker,
+                "tab_label": tab_label,
+                "tab_kept_open": False,
+            }
+
+        resource_id = ""
+        if store is not None:
+            try:
+                rec = store.register_managed_resource(
+                    resource_kind="ego_temp_tab",
+                    provider="ego-lite",
+                    workspace_id=str(self.space_id),
+                    tab_ref=tab_label or tab_marker,
+                    lease_id=lease_id,
+                    generation=int(generation or 0),
+                    ownership="hands_ephemeral",
+                )
+                resource_id = str(rec.get("resource_id") or "")
+            except Exception:
+                resource_id = ""
+
+        return {
+            **triple,
+            "pre_evidence_ref": pre_png,
+            "observed_domain": observed_domain or "web.whatsapp.com",
+            "tab_marker": tab_marker,
+            "tab_label": tab_label,
+            "tab_kept_open": True,
+            "managed_resource_id": resource_id,
+        }
+
+    def dispatch_send_click(
+        self,
+        *,
+        target_ref: str,
+        body_text: str,
+        tag: str = "",
+        commit_token: str = "",
+        tab_marker: str = "",
+        tab_label: str = "",
+        session_name: str = "",
+        store: Any | None = None,
+        surface_key: str = "",
+        generation: int = 0,
+    ) -> dict[str, Any]:
+        """Step 3 (called ONLY inside CommitGate `final_driver_step`): click Send on the prepared tab, verify bubble, capture post.png, and ALWAYS close the temp tab in finally."""
+        norm_body = (body_text or "").replace("\r\n", "\n").strip()
+        safe_tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", tag or f"wa_{uuid.uuid4().hex[:8]}")[:48]
+        post_png = (self.evidence_dir / f"{safe_tag}_post.png").resolve().as_posix()
+        params = {
+            "space_id": self.space_id,
+            "expected_text": norm_body,
+            "tab_marker": str(tab_marker or ""),
+            "tab_label": str(tab_label or ""),
+            "post_png": post_png,
+            "has_commit_token": bool(commit_token),
+        }
+        params_json = json.dumps(params, ensure_ascii=False)
+        mjs = f"""import fs from "node:fs";
+const PARAMS = {params_json};
+const OUT_JSON = "__OUT_JSON__";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function inspectPostDom(page) {{
+  return await page.evaluate(() => {{
+    const composer =
+      document.querySelector('#main footer div[contenteditable="true"][role="textbox"]') ||
+      document.querySelector('#main footer div[contenteditable="true"]');
+    const composerText = composer ? (composer.innerText || "").replace(/\\r\\n/g, "\\n").trim() : "";
+    const rowNodes = Array.from(document.querySelectorAll('#main [role="row"]'));
+    const outNodes = [];
+    for (const row of rowNodes) {{
+      const isLegacyOut = !!row.querySelector("div.message-out, [data-id^='true_']");
+      const isModernOut = !!(
+        row.querySelector('span[aria-label="你："], span[aria-label="You:"], [data-testid="tail-out"], [data-icon="tail-out"], [data-icon*="dblcheck"], [data-icon*="msg-check"], [data-icon*="msg-time"], [data-testid*="dblcheck"], [data-testid*="msg-check"]')
+      );
+      if (isLegacyOut || isModernOut) outNodes.push(row);
+    }}
+    const outgoing = outNodes.slice(-15).map((n) => {{
+      const copyable = n.querySelector(".copyable-text span.selectable-text, span.selectable-text");
+      const rawText = (copyable ? copyable.innerText : n.innerText) || "";
+      return {{
+        text: rawText.replace(/\\r\\n/g, "\\n").trim(),
+        full_text: (n.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 260),
+      }};
+    }});
+    return {{ composer_text: composerText, outgoing_count: outNodes.length, outgoing_tail: outgoing }};
+  }});
+}}
+
+async function clickSendButton(page) {{
+  const btn = await page.evaluate(() => {{
+    const candidates = [
+      document.querySelector('#main footer button[aria-label*="发送"]'),
+      document.querySelector('#main footer button[aria-label*="Send"]'),
+      document.querySelector('#main footer span[data-icon="wds-ic-send-filled"]')?.closest("button"),
+      document.querySelector('#main footer span[data-icon="send"]')?.closest("button"),
+    ].filter(Boolean);
+    for (const b of candidates) {{
+      const r = b.getBoundingClientRect();
+      if (r.width > 4 && r.height > 4) {{
+        const cx = r.x + r.width / 2;
+        const cy = r.y + r.height / 2;
+        const inViewport = cx > 4 && cx < window.innerWidth - 4 && cy > 4 && cy < window.innerHeight - 4;
+        return {{ x: cx, y: cy, inViewport, aria: b.getAttribute("aria-label") || "" }};
+      }}
+    }}
+    return null;
+  }});
+  if (btn && btn.inViewport) {{
+    await page.mouse.click(btn.x, btn.y);
+    return {{ ...btn, method: "mouse_click" }};
+  }}
+  const focused = await page.evaluate(() => {{
+    const el =
+      document.querySelector('#main footer div[contenteditable="true"][role="textbox"]') ||
+      document.querySelector('#main footer div[contenteditable="true"]');
+    if (!el) return false;
+    el.focus();
+    return true;
+  }});
+  if (!focused) throw new Error("send_button_clipped_and_composer_not_found");
+  await sleep(100);
+  await page.keyboard.press("Enter");
+  return {{ ...(btn || {{}}), method: "composer_enter_viewport_clipped_fallback" }};
+}}
+
+export default async function main() {{
+  const res = {{ ok: false, dispatched_click: false, positive_delivery_confirmed: false }};
+  const spaces = await listTaskSpaces();
+  const target = spaces.find((s) => Number(s.id) === PARAMS.space_id) || spaces.find((s) => Number(s.id) > 0);
+  if (!target) {{
+    res.error = "no_non_space0";
+    fs.writeFileSync(OUT_JSON, JSON.stringify(res, null, 2), "utf-8");
+    return;
+  }}
+  let task;
+  try {{ task = await claimTaskSpace(target.id); }} catch {{ task = await takeOverTaskSpace(target.id); }}
+
+  let page = null;
+  try {{
+    const tabs = await task.tabs();
+    for (const t of tabs || []) {{
+      if (PARAMS.tab_label && String(t.label || "") === PARAMS.tab_label) {{
+        page = t.label ? task.page(t.label) : await task.adopt(t.page);
+        break;
+      }}
+    }}
+    if (!page && PARAMS.tab_marker) {{
+      for (const t of tabs || []) {{
+        if (!String(t.url || "").includes("web.whatsapp.com")) continue;
+        let cand = null;
+        let adopted = false;
+        try {{
+          cand = t.label ? task.page(t.label) : await task.adopt(t.page);
+          adopted = !t.label;
+          const mk = await cand.evaluate(() => String(window.__AHANDS_WA_TAG || ""));
+          if (mk === PARAMS.tab_marker) {{
+            page = cand;
+            break;
+          }}
+        }} catch {{}}
+        if (adopted && cand && cand !== page) {{
+          await task.release(cand.label).catch(() => {{}});
+        }}
+      }}
+    }}
+    if (!page) {{
+      res.error = "prepared_temp_tab_not_found";
+      return;
+    }}
+    const clicked = await clickSendButton(page);
+    res.dispatched_click = true;
+    res.clicked_button = clicked;
+    await sleep(3000);
+    const postDom = await inspectPostDom(page);
+    await page.screenshot({{ path: PARAMS.post_png }});
+    const needle = String(PARAMS.expected_text || "").trim();
+    const matched = needle
+      ? (postDom.outgoing_tail || []).filter((m) => m.text.includes(needle) || m.full_text.includes(needle))
+      : [];
+    res.post_dom = postDom;
+    res.post_evidence_ref = PARAMS.post_png;
+    res.positive_delivery_confirmed = matched.length > 0;
+    res.matched_count = matched.length;
+    res.matched_bubbles = matched;
+    res.ok = true;
+  }} catch (err) {{
+    res.error = String(err && err.stack ? err.stack : err);
+  }} finally {{
+    if (page) {{
+      try {{ await page.close(); }} catch {{}}
+    }}
+    fs.writeFileSync(OUT_JSON, JSON.stringify(res, null, 2), "utf-8");
+  }}
+}}
+"""
+        return self._run_mjs(
+            mjs,
+            session_name=session_name or f"{self.session_prefix}-send",
+            store=store,
+            surface_key=surface_key,
+            generation=generation,
+        )
+
+    def verify_outgoing_bubble(
+        self,
+        *,
+        target_ref: str,
+        body_text: str,
+        step_result: dict[str, Any] | None,
+        tag: str = "",
+    ) -> dict[str, Any]:
+        """Evaluate positive outgoing bubble evidence produced by `dispatch_send_click`."""
+        sr = step_result if isinstance(step_result, dict) else {}
+        confirmed = bool(sr.get("positive_delivery_confirmed"))
+        return {
+            "confirmed": confirmed,
+            "matched_count": int(sr.get("matched_count") or 0),
+            "post_evidence_ref": str(sr.get("post_evidence_ref") or ""),
+            "target_ref": target_ref,
+            "tag": tag,
+        }
+
+    def cleanup_prepared_tab(
+        self,
+        *,
+        tab_marker: str = "",
+        tab_label: str = "",
+        session_name: str = "",
+    ) -> dict[str, Any]:
+        """Close a prepared temporary tab if CommitGate aborted before `dispatch_send_click` ran."""
+        marker = str(tab_label or tab_marker or "").strip()
+        if not marker:
+            return {"ok": True, "closed_verified": True, "skipped": True}
+        return self.run_live_session_flow(
+            phone_digits="",
+            action="reap_tagged_tabs",
+            tag_marker=marker,
+            session_name=session_name or f"{self.session_prefix}-reap",
+        )
+
+    def reconcile_readonly(
+        self,
+        *,
+        target_ref: str,
+        body_text: str,
+        tag: str = "",
+        session_name: str = "",
+    ) -> dict[str, Any]:
+        """Pure read-only observer for `CommitGate.reconcile_action` (NEVER touches composer or Send)."""
+        norm_body = (body_text or "").replace("\r\n", "\n").strip()
+        safe_tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", tag or f"wa_rec_{uuid.uuid4().hex[:8]}")[:48]
+        return self.run_live_session_flow(
+            phone_digits=_digits_only(target_ref),
+            action="reconcile_readonly",
+            expected_bubble_text=norm_body,
+            evidence_tag=safe_tag,
+            session_name=session_name or f"{self.session_prefix}-reconcile",
+        )

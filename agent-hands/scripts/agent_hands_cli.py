@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -17,7 +18,7 @@ from agent_hands_pkg.config import config_path, default_config, detect_os_name, 
 from agent_hands_pkg.detect import build_doctor_report, build_probe_report, detect_cli_tools, detect_system_browsers  # noqa: E402
 from agent_hands_pkg.ego_profiler import probe_driver_capability_matrix, probe_ego_readonly_spaces, sample_process_memory  # noqa: E402
 from agent_hands_pkg.events_bus import NotificationBus  # noqa: E402
-from agent_hands_pkg.fencing import SurfaceFencer  # noqa: E402
+from agent_hands_pkg.fencing import SurfaceFencer, create_production_fencer  # noqa: E402
 from agent_hands_pkg.host_sync import ALL_HOSTS, backup_v1_state, restore_v1_backup, sync_hosts  # noqa: E402
 from agent_hands_pkg.launcher import close_warm_window, open_warm_window  # noqa: E402
 from agent_hands_pkg.mcp_server import estimate_schema_tokens, serve_stdio  # noqa: E402
@@ -177,13 +178,14 @@ def _cmd_open_warm(args: argparse.Namespace) -> int:
 
 def _cmd_close_window(args: argparse.Namespace) -> int:
     home_dir = Path(args.home) if args.home else None
-    store = HandsStateStore(home_dir=home_dir) if args.require_managed else None
+    require_managed = not bool(getattr(args, "allow_unmanaged", False))
+    store = HandsStateStore(home_dir=home_dir) if require_managed else None
     try:
         res = close_warm_window(
             int(args.window_id),
             dry_run=bool(args.dry_run),
             store=store,
-            require_managed=bool(args.require_managed),
+            require_managed=require_managed,
         )
     except (PermissionError, ValueError, RuntimeError) as exc:
         _emit({"ok": False, "error": str(exc)}, args.json)
@@ -210,7 +212,7 @@ def _cmd_set_warm_policy(args: argparse.Namespace) -> int:
 def _cmd_lease(args: argparse.Namespace) -> int:
     home_dir = Path(args.home) if args.home else None
     store = HandsStateStore(home_dir=home_dir)
-    fencer = SurfaceFencer(store)
+    fencer = create_production_fencer(store, home_dir=home_dir)
     op = args.lease_cmd
     if op == "acquire":
         res = fencer.acquire_surface(
@@ -282,21 +284,35 @@ def _cmd_commit(args: argparse.Namespace) -> int:
 def _cmd_hook(args: argparse.Namespace) -> int:
     home_dir = Path(args.home) if args.home else None
     store = HandsStateStore(home_dir=home_dir)
-    raw = args.payload_json or sys.stdin.read()
+    raw = args.payload_json or ("" if sys.stdin.isatty() else sys.stdin.read())
     try:
         payload = json.loads(raw) if raw.strip() else {}
     except json.JSONDecodeError:
         payload = {"tool_input": raw}
+    eff_ticket = str(payload.get("ticket_id") or args.ticket_id or os.environ.get("AHANDS_TICKET") or "").strip()
     res = evaluate_pre_tool_use_guard(
         tool_name=str(payload.get("tool_name") or args.tool_name or ""),
         tool_input=payload.get("tool_input") if "tool_input" in payload else payload,
         store=store,
-        ticket_id=str(payload.get("ticket_id") or args.ticket_id or ""),
+        ticket_id=eff_ticket,
         commit_token=str(payload.get("commit_token") or ""),
         protected_surface=bool(payload.get("protected_surface") or args.protected_surface),
     )
-    _emit(res, True)
-    return 0 if res.get("decision") == "allow" else 2
+    if res.get("decision") == "allow":
+        _emit(res, True)
+        return 0
+    reason = str(res.get("reason") or "Blocked by agent-hands PreToolUse guard")
+    out_payload = {
+        **res,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        },
+    }
+    _emit(out_payload, True)
+    print(reason, file=sys.stderr)
+    return 2
 
 
 def _cmd_diag(args: argparse.Namespace) -> int:
@@ -372,15 +388,20 @@ def _cmd_account(args: argparse.Namespace) -> int:
     if args.account_cmd == "list":
         res = {"ok": True, "accounts": store.list_account_bindings()}
     elif args.account_cmd == "bind":
-        res = store.upsert_account_binding(
+        domains = _parse_allow_list(getattr(args, "allowed_domain", []))
+        binding = store.upsert_account_binding(
             args.account,
             provider=args.provider,
             container_ref=args.container_ref,
             driver=args.driver,
+            surface_key=getattr(args, "surface_key", "") or "",
             expected_identity_hint=args.identity_hint or "",
             verified_identity=args.verified_identity or "",
             identity_confidence="verified" if args.verified_identity else "unverified",
+            allowed_domains=domains,
+            allow_unattended_write=bool(getattr(args, "allow_unattended_write", False)),
         )
+        res = {"ok": True, **binding}
     elif args.account_cmd == "begin-cutover":
         res = store.begin_account_cutover(args.account)
     else:
@@ -435,9 +456,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--json", action="store_true")
     p_open.set_defaults(func=_cmd_open_warm)
 
-    p_close = sub.add_parser("close-window", help="Close ONLY one exact Chromium window_id")
+    p_close = sub.add_parser("close-window", help="Close ONLY one exact managed Chromium window_id (blocks unmanaged windows by default)")
     p_close.add_argument("--window-id", type=int, required=True)
-    p_close.add_argument("--require-managed", action="store_true")
+    p_close.add_argument("--require-managed", action="store_true", help="Compatibility flag (managed ledger check is enabled by default)")
+    p_close.add_argument("--allow-unmanaged", action="store_true", help="Explicitly bypass managed_resources check (opt-in only)")
     p_close.add_argument("--dry-run", action="store_true")
     p_close.add_argument("--home", default="")
     p_close.add_argument("--json", action="store_true")
@@ -617,8 +639,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_acb.add_argument("--provider", required=True)
     p_acb.add_argument("--container-ref", required=True)
     p_acb.add_argument("--driver", required=True)
+    p_acb.add_argument("--surface-key", default="")
     p_acb.add_argument("--identity-hint", default="")
     p_acb.add_argument("--verified-identity", default="")
+    p_acb.add_argument("--allowed-domain", action="append", default=[])
+    p_acb.add_argument("--allow-unattended-write", action="store_true")
     p_acb.add_argument("--home", default="")
     p_acb.add_argument("--json", action="store_true")
     p_acb.set_defaults(func=_cmd_account)

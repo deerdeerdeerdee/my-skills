@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-hands"
-version = "2.1.0"
+version = "2.1.1"
 description = "Zero-dependency cross-agent browser, desktop, state-lease, commit-gate, and notification kernel."
 readme = "README.md"
 requires-python = ">=3.12"

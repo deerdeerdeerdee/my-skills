@@ -3,8 +3,14 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
 from typing import Any, Callable
 
+from . import normalize_surface_key
+from .config import hands_home_dir
 from .state_store import HandsStateStore
 from .win_health import (
     get_commit_free_info,
@@ -15,6 +21,9 @@ from .win_health import (
     terminate_job_and_worker_tree,
     utc_now,
 )
+
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
 
 def _default_destroy_driver_session(driver_session_name: str) -> dict[str, Any]:
@@ -37,6 +46,173 @@ def _default_close_resource(resource: dict[str, Any]) -> dict[str, Any]:
     if hwnd > 0 and resource.get("resource_kind") == "browser_window":
         return post_close_and_verify_window(hwnd)
     return {"ok": True, "closed_verified": True, "resource_id": resource.get("resource_id", "")}
+
+
+def _resolve_ego_bin_for_fencing() -> str:
+    found = shutil.which("ego-browser")
+    if found:
+        return found
+    home = Path.home()
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData/Local"))
+    for cand in (
+        home / ".local/share/ego/active_version_dir/ego-browser.exe",
+        home / ".local/bin/ego-browser.exe",
+        local_app / "ego/active_version_dir/ego-browser.exe",
+    ):
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def _run_ego_quiesce_list_spaces(*, timeout_sec: float = 10.0) -> dict[str, Any]:
+    """Lightweight read-only Ego Lite `listTaskSpaces()` probe; timeout or error triggers quarantine."""
+    ego_bin = _resolve_ego_bin_for_fencing()
+    if not ego_bin:
+        return {"ok": False, "quiescent": False, "error": "ego_browser_binary_not_found"}
+    cmd = [
+        ego_bin,
+        "nodejs",
+        "-e",
+        "const spaces = await listTaskSpaces(); console.log('ego-quiesce:' + spaces.length);",
+    ]
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=max(2.0, float(timeout_sec)))
+        rc = int(proc.returncode or 0)
+    except subprocess.TimeoutExpired:
+        terminate_job_and_worker_tree("", [proc.pid], timeout_s=3.0)
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        return {"ok": False, "quiescent": False, "error": "ego_quiesce_probe_timeout"}
+    except Exception as exc:
+        terminate_job_and_worker_tree("", [proc.pid], timeout_s=2.0)
+        return {"ok": False, "quiescent": False, "error": f"ego_quiesce_probe_error:{exc}"}
+    out = f"{stdout or ''}\n{stderr or ''}"
+    if rc == 0 and "ego-quiesce:" in out:
+        return {"ok": True, "quiescent": True, "residual_mutation_detected": False, "probe": "ego_listTaskSpaces"}
+    return {
+        "ok": False,
+        "quiescent": False,
+        "error": f"ego_quiesce_probe_rc_{rc}:{(stderr or stdout or '').strip()[:160]}",
+    }
+
+
+def create_production_fencer(
+    store: HandsStateStore,
+    *,
+    home_dir: Path | None = None,
+    ego_probe_fn: Callable[[str, int, str], dict[str, Any]] | None = None,
+    ego_close_tab_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    memory_probe_fn: Callable[[], dict[str, Any]] | None = None,
+    green_gib: float = 6.0,
+    yellow_gib: float = 2.0,
+) -> SurfaceFencer:
+    """Build a production SurfaceFencer with real Ego temp-tab reaping, session cleanup, and listTaskSpaces() quiesce probe."""
+    resolved_home = hands_home_dir(home_dir)
+
+    def _prod_destroy_session(driver_session_name: str) -> dict[str, Any]:
+        sess = str(driver_session_name or "").strip()
+        cleaned: list[str] = []
+        scratch = resolved_home / "scratch"
+        if sess and scratch.is_dir():
+            for p in scratch.glob(f"*{sess}*"):
+                try:
+                    if p.is_file():
+                        p.unlink(missing_ok=True)
+                        cleaned.append(p.name)
+                except OSError:
+                    pass
+        return {
+            "ok": True,
+            "driver_session_name": sess,
+            "mode": "production_session_cleanup",
+            "cleaned_files": cleaned,
+        }
+
+    def _prod_close_resource(resource: dict[str, Any]) -> dict[str, Any]:
+        kind = str(resource.get("resource_kind") or "")
+        if kind == "browser_window":
+            hwnd = int(resource.get("hwnd") or 0)
+            if hwnd > 0:
+                return post_close_and_verify_window(hwnd)
+            return {"ok": True, "closed_verified": True, "resource_id": resource.get("resource_id", "")}
+        if kind == "ego_temp_tab":
+            if ego_close_tab_fn is not None:
+                return ego_close_tab_fn(resource)
+            tab_ref = str(resource.get("tab_ref") or "").strip()
+            if not tab_ref:
+                return {"ok": True, "closed_verified": True, "resource_id": resource.get("resource_id", "")}
+            try:
+                space_raw = str(resource.get("workspace_id") or "1").strip()
+                space_id = int(space_raw.split(":")[-1]) if space_raw else 1
+            except ValueError:
+                space_id = 1
+            try:
+                from .whatsapp_ego_adapter import WhatsAppEgoAdapter
+
+                adapter = WhatsAppEgoAdapter(home_dir=resolved_home, space_id=space_id)
+                res = adapter.run_live_session_flow(
+                    phone_digits="",
+                    action="reap_tagged_tabs",
+                    tag_marker=tab_ref,
+                    session_name="ahands-fencer-reap",
+                )
+                verified = bool(res.get("ok") and res.get("closed_verified"))
+                return {**res, "closed_verified": verified, "resource_id": resource.get("resource_id", "")}
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "closed_verified": False,
+                    "resource_id": resource.get("resource_id", ""),
+                    "error": str(exc),
+                }
+        return {"ok": True, "closed_verified": True, "resource_id": resource.get("resource_id", "")}
+
+    def _prod_quiesce_probe(surface_key: str, old_gen: int, driver_session_name: str) -> dict[str, Any]:
+        skey = normalize_surface_key(surface_key)
+        if skey.startswith("surface:ego:"):
+            if ego_probe_fn is not None:
+                return ego_probe_fn(skey, old_gen, driver_session_name)
+            res = _run_ego_quiesce_list_spaces(timeout_sec=10.0)
+            return {
+                "surface_key": skey,
+                "old_generation": old_gen,
+                "driver_session_name": driver_session_name,
+                **res,
+            }
+        return {
+            "ok": True,
+            "surface_key": skey,
+            "old_generation": old_gen,
+            "driver_session_name": driver_session_name,
+            "quiescent": True,
+            "residual_mutation_detected": False,
+            "probe": "non_ego_surface",
+        }
+
+    return SurfaceFencer(
+        store,
+        destroy_driver_session_fn=_prod_destroy_session,
+        close_resource_fn=_prod_close_resource,
+        quiesce_probe_fn=_prod_quiesce_probe,
+        memory_probe_fn=memory_probe_fn,
+        green_gib=green_gib,
+        yellow_gib=yellow_gib,
+    )
 
 
 class SurfaceFencer:
@@ -240,6 +416,7 @@ class SurfaceFencer:
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
         """Acquire a surface lease with CommitFree check and mandatory 3-step fencing when reclaiming."""
+        surface_key = normalize_surface_key(surface_key)
         now = utc_now(now_utc)
         mem = get_commit_free_info(
             green_gib=self.green_gib,
@@ -387,6 +564,7 @@ class SurfaceFencer:
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
         """Recover a quarantined surface ONLY if orphan resources are clean and quiesce probe succeeds."""
+        surface_key = normalize_surface_key(surface_key)
         cur = self.store.get_surface_lease(surface_key)
         if cur is None or cur["surface_state"] != "quarantined":
             return {"ok": False, "error_code": "surface_not_quarantined"}

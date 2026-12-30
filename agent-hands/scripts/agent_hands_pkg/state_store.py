@@ -19,6 +19,7 @@ from . import (
     RESOURCE_OWNERSHIP,
     RESOURCE_STATES,
     SURFACE_STATES,
+    normalize_surface_key,
 )
 from .config import state_db_path
 from .win_health import parse_iso_utc, post_close_and_verify_window, to_iso_utc, utc_now
@@ -250,7 +251,7 @@ class HandsStateStore:
         ts = to_iso_utc(now_utc)
         verified_at = ts if identity_confidence == "verified" and verified_identity else ""
         doms_json = json.dumps([str(d).strip().lower() for d in (allowed_domains or []) if str(d).strip()], ensure_ascii=False)
-        eff_surface = surface_key or f"surface:{provider}:{container_ref or 'default'}"
+        eff_surface = normalize_surface_key(surface_key or f"surface:{provider}:{container_ref or 'default'}")
         with self.write_tx() as conn:
             conn.execute(
                 """
@@ -396,7 +397,7 @@ class HandsStateStore:
                     new_provider,
                     new_container_ref,
                     new_driver,
-                    new_surface_key,
+                    normalize_surface_key(new_surface_key),
                     observed_identity,
                     ts,
                     json.dumps(prev_snapshot, ensure_ascii=False),
@@ -445,8 +446,9 @@ class HandsStateStore:
         return d
 
     def get_surface_lease(self, surface_key: str) -> dict[str, Any] | None:
+        skey = normalize_surface_key(surface_key)
         with self.read_conn() as conn:
-            row = conn.execute("SELECT * FROM surface_leases WHERE surface_key = ?", (surface_key,)).fetchone()
+            row = conn.execute("SELECT * FROM surface_leases WHERE surface_key = ?", (skey,)).fetchone()
         return self._decode_surface(row) if row is not None else None
 
     def list_surface_leases(self) -> list[dict[str, Any]]:
@@ -471,6 +473,7 @@ class HandsStateStore:
         """Atomically increment generation, set surface active, and issue root ticket."""
         if allowed_effect not in EFFECTS:
             raise ValueError(f"Invalid allowed_effect: {allowed_effect!r}")
+        surface_key = normalize_surface_key(surface_key)
         now = utc_now(now_utc)
         ts = to_iso_utc(now)
         exp = to_iso_utc(now + dt.timedelta(seconds=max(5, int(ttl_seconds))))
@@ -568,6 +571,7 @@ class HandsStateStore:
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
         """Atomically move an expired/dead active lease into draining_fencing and revoke its tickets."""
+        surface_key = normalize_surface_key(surface_key)
         ts = to_iso_utc(now_utc)
         with self.write_tx() as conn:
             row = conn.execute("SELECT * FROM surface_leases WHERE surface_key = ?", (surface_key,)).fetchone()
@@ -597,6 +601,7 @@ class HandsStateStore:
         reason: str,
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
+        surface_key = normalize_surface_key(surface_key)
         ts = to_iso_utc(now_utc)
         with self.write_tx() as conn:
             conn.execute(
@@ -620,6 +625,7 @@ class HandsStateStore:
         *,
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
+        surface_key = normalize_surface_key(surface_key)
         ts = to_iso_utc(now_utc)
         with self.write_tx() as conn:
             conn.execute(
@@ -638,6 +644,7 @@ class HandsStateStore:
         return {"ok": True, "surface": self._decode_surface(row) if row else None}
 
     def register_worker_pid(self, surface_key: str, generation: int, worker_pid: int) -> dict[str, Any]:
+        surface_key = normalize_surface_key(surface_key)
         pid_i = int(worker_pid or 0)
         if pid_i <= 0:
             return {"ok": False, "error_code": "invalid_pid"}
@@ -701,6 +708,32 @@ class HandsStateStore:
         with self.read_conn() as conn:
             row = conn.execute("SELECT * FROM lease_tickets WHERE ticket_id = ?", (ticket_id,)).fetchone()
         return _row_to_dict(row)
+
+    def list_active_tickets(
+        self,
+        *,
+        surface_key: str = "",
+        lease_id: str = "",
+        generation: int | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["status = 'active'"]
+        params: list[Any] = []
+        if surface_key:
+            clauses.append("surface_key = ?")
+            params.append(normalize_surface_key(surface_key))
+        if lease_id:
+            clauses.append("lease_id = ?")
+            params.append(lease_id)
+        if generation is not None:
+            clauses.append("generation = ?")
+            params.append(int(generation))
+        where = " AND ".join(clauses)
+        with self.read_conn() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM lease_tickets WHERE {where} ORDER BY created_at_utc ASC",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def validate_ticket(
         self,
@@ -898,6 +931,7 @@ class HandsStateStore:
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
         """Re-verify hwnd, account identity, and page domain before resuming from human handoff."""
+        surface_key = normalize_surface_key(surface_key)
         surf = self.get_surface_lease(surface_key)
         if surf is None or surf["surface_state"] != "handed_off_to_human":
             return {"ok": False, "error_code": "surface_not_handed_off"}
@@ -1187,6 +1221,7 @@ class HandsStateStore:
         now_utc: dt.datetime | None = None,
     ) -> list[dict[str, Any]]:
         """During draining_fencing, transition any stranded dispatching actions of old generation to unknown."""
+        surface_key = normalize_surface_key(surface_key)
         ts = to_iso_utc(now_utc)
         affected: list[dict[str, Any]] = []
         with self.write_tx() as conn:

@@ -1,7 +1,7 @@
 """Zero-dependency cross-agent browser, desktop, state-lease, commit-gate, and notification kernel."""
 from __future__ import annotations
 
-__version__ = "2.1.0"
+__version__ = "2.1.1"
 
 CAPABILITIES: tuple[str, ...] = (
     "cap:web-public-batch",
@@ -61,3 +61,31 @@ RESOURCE_STATES: tuple[str, ...] = (
     "closed_verified",
     "orphan_pending_reap",
 )
+
+_EGO_WORK_SURFACE_ALIASES: frozenset[str] = frozenset(
+    {
+        "surface:ego:work",
+        "surface:ego:space1",
+        "surface:ego:space:1",
+        "surface:ego-lite:work",
+        "surface:ego-lite:space1",
+        "surface:ego-lite:space:1",
+        "surface:ego-lite:default",
+        "surface:ego:default",
+    }
+)
+
+
+def normalize_surface_key(surface_key: str) -> str:
+    """Canonicalize legacy Ego non-Space-0 aliases (`surface:ego:space1`, `surface:ego-lite:work`, etc.) to `surface:ego:work`."""
+    raw = str(surface_key or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low in _EGO_WORK_SURFACE_ALIASES:
+        return "surface:ego:work"
+    if low.startswith(("surface:ego:", "surface:ego-lite:")):
+        suffix = low.split(":", 2)[2]
+        if suffix in ("work", "default") or suffix.startswith("space"):
+            return "surface:ego:work"
+    return raw

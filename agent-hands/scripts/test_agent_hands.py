@@ -404,8 +404,11 @@ class TestAgentHandsLauncher(unittest.TestCase):
 
     def test_close_warm_window_dry_run_and_mocked_win32(self) -> None:
         with self.assertRaises(ValueError):
-            close_warm_window(0, dry_run=True, os_name="windows")
-        dr = close_warm_window(5965938, dry_run=True, os_name="windows")
+            close_warm_window(0, dry_run=True, os_name="windows", require_managed=False)
+        # Default require_managed=True blocks unmanaged window when no store/ledger entry exists
+        with self.assertRaises(PermissionError):
+            close_warm_window(5965938, dry_run=True, os_name="windows")
+        dr = close_warm_window(5965938, dry_run=True, os_name="windows", require_managed=False)
         self.assertTrue(dr["ok"])
         self.assertTrue(dr["dry_run"])
         self.assertEqual(dr["window_id"], 5965938)
@@ -416,7 +419,7 @@ class TestAgentHandsLauncher(unittest.TestCase):
             closed.append(hwnd)
             return {"posted": True, "class_name": "Chrome_WidgetWin_1"}
 
-        res = close_warm_window(5965938, dry_run=False, os_name="windows", win_close_fn=fake_close)
+        res = close_warm_window(5965938, dry_run=False, os_name="windows", win_close_fn=fake_close, require_managed=False)
         self.assertTrue(res["ok"])
         self.assertEqual(closed, [5965938])
         self.assertEqual(res["class_name"], "Chrome_WidgetWin_1")
@@ -466,9 +469,17 @@ class TestAgentHandsCLI(unittest.TestCase):
                 self.assertTrue(pol_out["warm_profiles"]["allow_headless_readonly_fallback"])
                 self.assertTrue(pol_out["warm_profiles"]["auto_close_window"])
 
+                # Default close-window enforces managed_resources and rejects unmanaged HWND
+                buf5_deny = io.StringIO()
+                with redirect_stdout(buf5_deny):
+                    rc5_deny = cli.main(["close-window", "--home", str(hdir), "--window-id", "123456", "--dry-run", "--json"])
+                self.assertEqual(rc5_deny, 2)
+                self.assertFalse(json.loads(buf5_deny.getvalue())["ok"])
+
+                # Explicit --allow-unmanaged opt-in allows dry-run close
                 buf5 = io.StringIO()
                 with redirect_stdout(buf5):
-                    rc5 = cli.main(["close-window", "--window-id", "123456", "--dry-run", "--json"])
+                    rc5 = cli.main(["close-window", "--home", str(hdir), "--window-id", "123456", "--allow-unmanaged", "--dry-run", "--json"])
                 self.assertEqual(rc5, 0)
                 self.assertTrue(json.loads(buf5.getvalue())["ok"])
 

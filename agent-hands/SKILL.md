@@ -39,9 +39,9 @@ ahands doctor --json                                        # L0/L1/L2 + CommitF
 ahands route --identity account:whatsapp:main --effect write --mode unattended --json
 
 # Fenced surface leases & delegated parent-child tickets (solves deadlock & premature release)
-ahands lease acquire --surface surface:ego:space1 --project-id myproj --effect write --json
+ahands lease acquire --surface surface:ego:work --project-id myproj --effect write --json
 ahands lease delegate --parent-ticket <tk> --effect write --json
-ahands lease pulse --ticket-id <tk> --ttl 180 --json
+ahands lease pulse --ticket-id <tk> --ttl 300 --json
 ahands lease release --ticket-id <tk> --json                # kills worker tree + reaps temp tabs
 
 # Decoupled cooldowns, commit gate inspection & PreToolUse anti-bypass hook
@@ -54,9 +54,9 @@ ahands hook pre-tool-use --tool-name <tool> --ticket-id <tk> --json
 ahands events poll --consumer myproj --json
 ahands events ack --consumer myproj <event_id...> --json
 
-# Warm window management (managed_resources ledger enforced)
+# Warm window management (managed_resources ledger enforced by default; --allow-unmanaged opt-in only)
 ahands open-warm --profile Default --background --urls "https://example.com" --json
-ahands close-window --window-id <hwnd> --require-managed --json
+ahands close-window --window-id <hwnd> --json
 
 # Four-host Lazy MCP sync, v1 backup & rollback
 ahands backup --backup-dir ~/.agent-hands-v1-backup --json
@@ -69,7 +69,7 @@ ahands mcp                                                  # 5-tool stdio Lazy 
 1. **Stop-Hand Fencing (`draining_fencing`)**: Expired leases or dead PIDs never hand off directly; old worker trees are killed via Win32 JobObject, ephemeral tabs reaped & verified closed, and quiesce-probed before incrementing `generation` (failure enters `quarantined`).
 2. **Atomic Write Gate (`hands_commit`)**: Persists `dispatching` + pre-snapshot before firing the final send click; post-click crash enters `unknown` (never auto-retried — read-only reconcile to `confirmed` or human `unresolved`).
 3. **Rollback Double-Send Immunity**: Queue items entering `dispatching`/`unknown` transition to `pending_reconcile` with v1 approval markers archived so emergency rollback cannot double-send.
-4. **Unmanaged Window Protection**: `close-window --require-managed` hard-blocks any HWND not registered in `managed_resources`.
+4. **Unmanaged Window Protection**: `close-window` enforces `managed_resources` by default (hard-blocking any personal Chrome HWND unless `--allow-unmanaged` is explicitly passed).
 5. **Zero Non-UI Context Bloat**: Headless non-UI tasks strip `agent-hands` & `cua-driver` MCP (`0` token delta); interactive hosts use native Lazy MCP (`<= 600` tokens).
 
 ## References

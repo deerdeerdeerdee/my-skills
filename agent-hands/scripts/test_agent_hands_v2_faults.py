@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from contextlib import redirect_stdout
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -1709,10 +1710,264 @@ class TestH4H5HostSyncAndCrossProjectReuse(unittest.TestCase):
             tk_a = l_a["ticket"]["ticket_id"]
             tk_b = l_b["ticket"]["ticket_id"]
             self.assertNotEqual(tk_a, tk_b)
-            self.assertEqual(l_a["lease"]["surface_key"], "surface:ego:space1")
+            self.assertEqual(l_a["lease"]["surface_key"], "surface:ego:work")
             self.assertEqual(l_b["lease"]["surface_key"], "surface:public:headless")
             self.assertTrue(fencer.release_ticket_with_cleanup(tk_b)["ok"])
             self.assertTrue(fencer.release_ticket_with_cleanup(tk_a)["ok"])
+
+
+class TestV211ProductionClosureFixes(unittest.TestCase):
+    """v2.1.1 acceptance tests: launcher CommitFree+ledger, production fencer, PreToolUse env/DB pickup, surface key normalization, 3-stage WA adapter."""
+
+    def test_surface_key_normalization_prevents_split_brain_ego_locks(self) -> None:
+        from agent_hands_pkg import normalize_surface_key
+
+        self.assertEqual(normalize_surface_key("surface:ego:space1"), "surface:ego:work")
+        self.assertEqual(normalize_surface_key("surface:ego-lite:work"), "surface:ego:work")
+        self.assertEqual(normalize_surface_key("surface:ego-lite:space:1"), "surface:ego:work")
+        self.assertEqual(normalize_surface_key("surface:headless:anonymous"), "surface:headless:anonymous")
+
+        with tempfile.TemporaryDirectory() as td:
+            store = HandsStateStore(home_dir=Path(td))
+            fencer = SurfaceFencer(store, memory_probe_fn=_green_mem)
+            t0 = dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.timezone.utc)
+            acq1 = fencer.acquire_surface("surface:ego:space1", project_id="p1", allowed_effect="write", now_utc=t0)
+            self.assertTrue(acq1["ok"])
+            self.assertEqual(acq1["lease"]["surface_key"], "surface:ego:work")
+
+            # Competing caller using legacy alias surface:ego-lite:work MUST be blocked on the same canonical lock!
+            acq2 = fencer.acquire_surface("surface:ego-lite:work", project_id="p2", allowed_effect="read", now_utc=t0 + dt.timedelta(seconds=5))
+            self.assertFalse(acq2["ok"])
+            self.assertEqual(acq2["error_code"], "deferred_busy")
+            self.assertEqual(acq2["surface_key"], "surface:ego:work")
+
+            # Router also emits canonical surface:ego:work for ego-lite accounts
+            cfg = default_config(os_name="windows")
+            cfg["account_im"]["provider"] = "ego-lite"
+            rt = resolve_identity_route("account:whatsapp:pengbridge", effect="write", mode="unattended", config=cfg, store=store, memory_probe_fn=_green_mem)
+            self.assertEqual(rt["surface_key"], "surface:ego:work")
+
+    def test_open_warm_commit_free_red_reject_and_default_managed_ledger_with_close_protection(self) -> None:
+        from agent_hands_pkg.launcher import open_warm_window
+
+        gib = 1024 ** 3
+        red_mem = lambda: {"supported": True, "source": "mock", "commit_limit_bytes": 32 * gib, "commit_free_bytes": int(1.2 * gib), "commit_used_bytes": int(30.8 * gib), "phys_total_bytes": 16 * gib, "phys_avail_bytes": 2 * gib}
+        cfg = default_config(os_name="windows")
+        cfg["system_browsers"]["chrome"] = r"C:\Mock\chrome.exe"
+        cfg["warm_profiles"] = {"browser": "chrome", "allowed": ["Default"], "default_dir": "Default", "forbidden": [], "max_tabs_per_gate_window": 3}
+
+        with tempfile.TemporaryDirectory() as td:
+            hdir = Path(td)
+            # 1) Red CommitFree (<2 GiB) rejects open_warm_window with deferred_low_commit
+            with self.assertRaises(RuntimeError) as ctx:
+                open_warm_window(
+                    ["https://example.com"],
+                    profile_dir="Default",
+                    config=cfg,
+                    home_dir=hdir,
+                    os_name="windows",
+                    runner_fn=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="OK", stderr=""),
+                    path_exists=lambda _: True,
+                    memory_probe_fn=red_mem,
+                )
+            self.assertIn("deferred_low_commit", str(ctx.exception))
+
+            # 2) Green CommitFree registers new_hwnds in managed_resources; bare CLI close-window rejects personal HWND & allows managed HWND
+            seq = [[1001], [1001, 2222]]
+            res_open = open_warm_window(
+                ["https://example.com"],
+                profile_dir="Default",
+                config=cfg,
+                home_dir=hdir,
+                background=False,
+                os_name="windows",
+                runner_fn=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="OK", stderr=""),
+                path_exists=lambda _: True,
+                win_list_fn=lambda: seq.pop(0) if seq else [1001, 2222],
+                win_fg_fn=lambda: 1001,
+                memory_probe_fn=_green_mem,
+            )
+            self.assertTrue(res_open["ok"])
+            self.assertEqual(res_open["new_window_ids"], [2222])
+            self.assertEqual(len(res_open.get("managed_resource_ids") or []), 1)
+
+            # Personal HWND 1001 is rejected by bare CLI close-window (no --require-managed needed!)
+            buf_p = io.StringIO()
+            with redirect_stdout(buf_p):
+                rc_p = cli.main(["close-window", "--home", str(hdir), "--window-id", "1001", "--dry-run", "--json"])
+            self.assertEqual(rc_p, 2)
+            # --require-managed compat flag still accepted without CLI error
+            buf_compat = io.StringIO()
+            with redirect_stdout(buf_compat):
+                rc_c = cli.main(["close-window", "--home", str(hdir), "--window-id", "2222", "--require-managed", "--dry-run", "--json"])
+            self.assertEqual(rc_c, 0)
+            self.assertTrue(json.loads(buf_compat.getvalue())["ok"])
+
+    def test_production_fencer_reaps_ego_temp_tab_and_quarantines_on_probe_failure(self) -> None:
+        from agent_hands_pkg.fencing import create_production_fencer
+
+        with tempfile.TemporaryDirectory() as td:
+            hdir = Path(td)
+            store = HandsStateStore(home_dir=hdir)
+            t0 = dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.timezone.utc)
+            closed_tabs: list[str] = []
+            probe_should_fail = {"fail": False}
+
+            fencer = create_production_fencer(
+                store,
+                home_dir=hdir,
+                ego_close_tab_fn=lambda rec: closed_tabs.append(rec["tab_ref"]) or {"ok": True, "closed_verified": True},
+                ego_probe_fn=lambda sk, g, s: (
+                    {"ok": False, "quiescent": False, "error": "ego_quiesce_probe_timeout"}
+                    if probe_should_fail["fail"]
+                    else {"ok": True, "quiescent": True, "residual_mutation_detected": False}
+                ),
+                memory_probe_fn=_green_mem,
+            )
+            acq1 = fencer.acquire_surface("surface:ego:work", project_id="ft", allowed_effect="write", ttl_seconds=10, now_utc=t0)
+            self.assertTrue(acq1["ok"])
+            store.register_managed_resource(
+                resource_kind="ego_temp_tab",
+                provider="ego-lite",
+                workspace_id="1",
+                tab_ref="ahands-wa-tmp-1",
+                lease_id=acq1["lease"]["lease_id"],
+                generation=1,
+                ownership="hands_ephemeral",
+                now_utc=t0,
+            )
+
+            # Expire and reclaim with healthy probe -> ego_temp_tab reaped & gen=2 granted
+            acq2 = fencer.acquire_surface("surface:ego:work", project_id="ft", allowed_effect="write", ttl_seconds=10, now_utc=t0 + dt.timedelta(seconds=20))
+            self.assertTrue(acq2["ok"])
+            self.assertEqual(acq2["lease"]["generation"], 2)
+            self.assertEqual(closed_tabs, ["ahands-wa-tmp-1"])
+
+            # Now simulate listTaskSpaces() quiesce probe timeout -> MUST quarantine surface!
+            probe_should_fail["fail"] = True
+            acq3 = fencer.acquire_surface("surface:ego:work", project_id="ft", allowed_effect="read", ttl_seconds=10, now_utc=t0 + dt.timedelta(seconds=40))
+            self.assertFalse(acq3["ok"])
+            self.assertEqual(acq3["error_code"], "surface_quarantined")
+            self.assertEqual(store.get_surface_lease("surface:ego:work")["surface_state"], "quarantined")
+
+    def test_pre_tool_use_hook_auto_picks_up_env_ticket_and_live_db_lease(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hdir = Path(td)
+            store = HandsStateStore(home_dir=hdir)
+            fencer = SurfaceFencer(store, memory_probe_fn=_green_mem)
+            acq = fencer.acquire_surface("surface:ego:work", project_id="ft", allowed_effect="write", ttl_seconds=300)
+            self.assertTrue(acq["ok"])
+            tk = acq["ticket"]["ticket_id"]
+
+            # 1) Payload WITHOUT ticket_id, WITH AHANDS_TICKET env -> blocked
+            r_env = evaluate_pre_tool_use_guard(
+                tool_name="cua-driver:computer",
+                tool_input={"action": "key", "key": "Enter"},
+                store=store,
+                ticket_id="",
+                env={"AHANDS_TICKET": tk},
+            )
+            self.assertEqual(r_env["decision"], "block")
+
+            # 2) Payload WITHOUT ticket_id AND empty env -> falls back to active live-PID write lease in state.db -> blocked!
+            r_db = evaluate_pre_tool_use_guard(
+                tool_name="run_command",
+                tool_input={"CommandLine": 'ego-browser nodejs -e "await page.keyboard.press(\'Enter\')"'},
+                store=store,
+                ticket_id="",
+                env={},
+            )
+            self.assertEqual(r_db["decision"], "block")
+
+            # 3) CLI `hook pre-tool-use` emits host-compatible hookSpecificOutput + Exit 2 on block, Exit 0 on allow
+            payload_blk = json.dumps({"tool_name": "cua-driver:computer", "tool_input": {"action": "click", "target": "Send"}})
+            buf_blk = io.StringIO()
+            err_blk = io.StringIO()
+            with redirect_stdout(buf_blk), mock.patch.object(sys, "stderr", err_blk):
+                rc_blk = cli.main(["hook", "pre-tool-use", "--home", str(hdir), "--payload-json", payload_blk])
+            self.assertEqual(rc_blk, 2)
+            out_blk = json.loads(buf_blk.getvalue())
+            self.assertEqual(out_blk["decision"], "block")
+            self.assertEqual(out_blk["hookSpecificOutput"]["permissionDecision"], "deny")
+
+            payload_ok = json.dumps({"tool_name": "cua-driver:browser", "tool_input": {"action": "snapshot"}})
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                rc_ok = cli.main(["hook", "pre-tool-use", "--home", str(hdir), "--payload-json", payload_ok])
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(json.loads(buf_ok.getvalue())["decision"], "allow")
+
+    def test_account_bind_cli_enables_graduated_unattended_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hdir = Path(td)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main([
+                    "account", "bind",
+                    "--home", str(hdir),
+                    "--account", "account:whatsapp:pengbridge",
+                    "--provider", "ego-lite",
+                    "--container-ref", "space:1",
+                    "--driver", "ego-browser",
+                    "--surface-key", "surface:ego:space1",
+                    "--identity-hint", "8613032859610",
+                    "--verified-identity", "8613032859610",
+                    "--allowed-domain", "web.whatsapp.com",
+                    "--allow-unattended-write",
+                    "--json",
+                ])
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["surface_key"], "surface:ego:work")
+            self.assertTrue(out["allow_unattended_write"])
+            self.assertEqual(out["allowed_domains"], ["web.whatsapp.com"])
+
+    def test_whatsapp_adapter_three_stage_prefill_does_not_click_send(self) -> None:
+        from agent_hands_pkg.whatsapp_ego_adapter import WhatsAppEgoAdapter
+
+        with tempfile.TemporaryDirectory() as td:
+            adapter = WhatsAppEgoAdapter(home_dir=Path(td), space_id=1)
+            actions_seen: list[str] = []
+
+            def fake_flow(**kw):
+                actions_seen.append(kw["action"])
+                if kw["action"] == "verify_only":
+                    return {
+                        "ok": True,
+                        "tab_marker": kw.get("tag_marker", "mk1"),
+                        "tab_label": "tab-temp-1",
+                        "pre_evidence_ref": str(Path(td) / "pre.png"),
+                        "pre_dom": {
+                            "logged_in": True,
+                            "qr_visible": False,
+                            "domain": "web.whatsapp.com",
+                            "last_wid_md": '"8613032859610:4@c.us"',
+                            "header_text": "+447700900888",
+                            "header_spans": ["+447700900888"],
+                            "composer_aria": "Type a message",
+                            "composer_text": kw["draft_text"],
+                        },
+                    }
+                if kw["action"] == "reconcile_readonly":
+                    return {"ok": True, "found_sent_evidence": True, "evidence_ref": str(Path(td) / "rec.png")}
+                return {"ok": True, "closed_verified": True}
+
+            adapter.run_live_session_flow = fake_flow  # type: ignore[method-assign]
+            pre = adapter.prefill_and_verify(
+                target_ref="+447700900888",
+                body_text="Hello from PengBridge",
+                expected_identity_hint="8613032859610",
+                expected_content_sha256=compute_text_sha256("Hello from PengBridge"),
+                tag="test_wa_1",
+            )
+            self.assertTrue(pre["ok"])
+            self.assertEqual(actions_seen, ["verify_only"])
+            self.assertTrue(pre["tab_kept_open"])
+            self.assertEqual(pre["tab_label"], "tab-temp-1")
+
+            rec = adapter.reconcile_readonly(target_ref="+447700900888", body_text="Hello from PengBridge", tag="test_wa_1")
+            self.assertTrue(rec["found_sent_evidence"])
+            self.assertEqual(actions_seen[-1], "reconcile_readonly")
 
 
 if __name__ == "__main__":
