@@ -1,4 +1,4 @@
-"""Machine-local configuration storage for agent-hands (~/.agent-hands/config.json)."""
+"""Machine-local configuration & isolated shadow state paths for agent-hands."""
 from __future__ import annotations
 
 import copy
@@ -32,8 +32,12 @@ def detect_os_name(os_name: str | None = None) -> str:
 
 
 def hands_home_dir(home_dir: Path | None = None) -> Path:
+    """Resolve agent-hands home directory: explicit arg > AHANDS_HOME env > ~/.agent-hands."""
     if home_dir is not None:
         return Path(home_dir)
+    env_home = (os.environ.get("AHANDS_HOME") or "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
     return Path.home() / ".agent-hands"
 
 
@@ -41,9 +45,18 @@ def config_path(home_dir: Path | None = None) -> Path:
     return hands_home_dir(home_dir) / "config.json"
 
 
+def state_db_path(home_dir: Path | None = None) -> Path:
+    return hands_home_dir(home_dir) / "state.db"
+
+
+def evidence_dir(home_dir: Path | None = None) -> Path:
+    return hands_home_dir(home_dir) / "evidence"
+
+
 def default_config(os_name: str | None = None) -> dict[str, Any]:
     return {
         "schema_version": 1,
+        "kernel_version": "2.1",
         "os": detect_os_name(os_name),
         "system_browsers": {
             "chrome": "",
@@ -83,6 +96,31 @@ def default_config(os_name: str | None = None) -> dict[str, Any]:
             "keep_background_tabs": False,
             "detach_window": True,
         },
+        "commit_free_thresholds": {
+            "green_gib": 6.0,
+            "yellow_gib": 2.0,
+        },
+        "lease_defaults": {
+            "ttl_seconds": 180,
+            "quiesce_probe_seconds": 5.0,
+        },
+        "notifications": {
+            "enabled": True,
+            "bootstrap_lookback_minutes": 5,
+            "max_poll_gap_seconds": 1800,
+            "browser_handler_patterns": ["chrome", "ego", "msedge", "edge", "brave", "firefox"],
+            "native_business_handlers": ["whatsapp", "aliworkbench", "aliim", "qianniu", "wangwang"],
+            "allowed_origins": [
+                "web.whatsapp.com",
+                "whatsapp.com",
+                "air.1688.com",
+                "1688.com",
+                "facebook.com",
+                "business.facebook.com",
+                "instagram.com",
+                "linkedin.com",
+            ],
+        },
     }
 
 
@@ -119,7 +157,7 @@ def load_config(
 
 
 def save_config(cfg: dict[str, Any], home_dir: Path | None = None) -> Path:
-    """Atomically write UTF-8 JSON config into ~/.agent-hands/config.json."""
+    """Atomically write UTF-8 JSON config into <home_dir>/config.json."""
     target = config_path(home_dir)
     target.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"

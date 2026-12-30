@@ -1,9 +1,11 @@
-"""Deterministic 2x5 capability router with soft-probed graceful degradation."""
+"""Deterministic v1 capability router + v2.1 three-party identity/effect/mode router."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
-from . import CAPABILITIES, MODES
+from . import CAPABILITIES, EFFECTS, MODES, V2_MODES
+from .state_store import HandsStateStore
+from .win_health import get_commit_free_info
 
 
 def _best_system_browser(config: dict[str, Any], probe: dict[str, Any]) -> str:
@@ -345,3 +347,218 @@ def resolve_route(
         "fallback_chain": [],
         "notes": "Open on-demand detached warm Chrome window (<= max_tabs), prefill up to gate, never auto-close on idle.",
     }
+
+
+def resolve_identity_route(
+    identity: str,
+    *,
+    effect: str = "read",
+    mode: str = "interactive",
+    config: dict[str, Any] | None = None,
+    probe: dict[str, Any] | None = None,
+    store: HandsStateStore | None = None,
+    memory_probe_fn: Callable[[], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """v2.1 three-party deterministic router (Section 2.2 & 2.3): identity x effect x mode -> surface & driver."""
+    ident = (identity or "").strip()
+    eff = (effect or "read").strip().lower()
+    run_mode = (mode or "interactive").strip().lower()
+    if eff not in EFFECTS:
+        raise ValueError(f"Unknown effect {effect!r}. Valid: {list(EFFECTS)}")
+    if run_mode not in V2_MODES:
+        raise ValueError(f"Unknown mode {mode!r}. Valid: {list(V2_MODES)}")
+
+    cfg = config or {}
+    pr = probe or {}
+    sys_browser = _best_system_browser(cfg, pr)
+    tools = pr.get("cli_tools") or {}
+    has_ab = bool(tools.get("agent-browser"))
+    has_cua = _has_cua(pr)
+    wp = cfg.get("warm_profiles") or {}
+    default_profile = str(wp.get("default_dir") or "Default").strip() or "Default"
+    thresholds = cfg.get("commit_free_thresholds") or {}
+    mem = get_commit_free_info(
+        green_gib=float(thresholds.get("green_gib", 6.0)),
+        yellow_gib=float(thresholds.get("yellow_gib", 2.0)),
+        memory_probe_fn=memory_probe_fn,
+    )
+
+    # 1. anonymous (zero private cookies)
+    if ident == "anonymous":
+        if not mem["allow_new_chromium"]:
+            return {
+                "ok": True,
+                "allowed": True,
+                "status": "degraded_low_commit",
+                "identity": ident,
+                "effect": eff,
+                "mode": run_mode,
+                "provider": "web-gateway" if eff == "read" else "deferred_low_commit",
+                "surface_key": "surface:headless:anonymous",
+                "requires_new_chromium": False,
+                "allow_foreground": False,
+                "commit_free": mem,
+                "notes": "CommitFree < 2 GiB red line: anonymous read degraded to web-gateway HTTP; new Chromium blocked.",
+            }
+        return {
+            "ok": True,
+            "allowed": True,
+            "status": "ready" if (has_ab and sys_browser) else "degraded",
+            "identity": ident,
+            "effect": eff,
+            "mode": run_mode,
+            "provider": "agent-browser" if has_ab else "web-gateway",
+            "driver": "agent-browser" if has_ab else "web-gateway",
+            "executable": sys_browser,
+            "surface_key": "surface:headless:anonymous",
+            "requires_new_chromium": bool(has_ab),
+            "serialize_headless": bool(mem["serialize_headless"]),
+            "allow_foreground": False,
+            "private_cookies_allowed": False,
+            "requires_hands_commit": eff == "write",
+            "commit_free": mem,
+        }
+
+    # 2. account:<platform>:<ref>
+    if ident.startswith("account:"):
+        binding = store.get_account_binding(ident) if store is not None else None
+        if binding is not None:
+            if binding["cutover_state"] != "active" and eff == "write":
+                return {
+                    "ok": False,
+                    "allowed": False,
+                    "status": "blocked_cutover",
+                    "error_code": f"account_cutover_{binding['cutover_state']}",
+                    "identity": ident,
+                    "effect": eff,
+                    "mode": run_mode,
+                    "binding": binding,
+                }
+            surface_key = binding.get("surface_key") or f"surface:{binding['provider']}:{binding.get('container_ref') or 'work'}"
+            return {
+                "ok": True,
+                "allowed": True,
+                "status": "ready" if binding["health_state"] == "healthy" else binding["health_state"],
+                "identity": ident,
+                "effect": eff,
+                "mode": run_mode,
+                "provider": binding["provider"],
+                "driver": binding.get("driver") or ("ego-browser" if binding["provider"] == "ego-lite" else "cua-driver"),
+                "container_ref": binding.get("container_ref", ""),
+                "surface_key": surface_key,
+                "allow_foreground": False if run_mode == "unattended" else True,
+                "requires_hands_commit": eff == "write",
+                "unattended_write_graduated": bool(binding.get("allow_unattended_write")),
+                "requires_new_chromium": False,
+                "commit_free": mem,
+                "binding": binding,
+            }
+
+        # Fallback to configured account_im when no explicit account_bindings row exists yet
+        im_cfg = cfg.get("account_im") or {}
+        prov = str(im_cfg.get("provider") or "ego-lite")
+        space_id = int(im_cfg.get("ego_space_id") or 1)
+        return {
+            "ok": True,
+            "allowed": True,
+            "status": "ready",
+            "identity": ident,
+            "effect": eff,
+            "mode": run_mode,
+            "provider": prov,
+            "driver": "ego-browser" if prov == "ego-lite" else "cua-driver",
+            "container_ref": f"space:{space_id}" if prov == "ego-lite" else default_profile,
+            "surface_key": f"surface:{prov}:work",
+            "allow_foreground": False if run_mode == "unattended" else True,
+            "requires_hands_commit": eff == "write",
+            "unattended_write_graduated": False,
+            "requires_new_chromium": False,
+            "commit_free": mem,
+        }
+
+    # 3. user_daily (Chrome Default managed window isolation boundary)
+    if ident == "user_daily":
+        if run_mode == "unattended":
+            if eff != "read" or not bool(wp.get("allow_headless_readonly_fallback")):
+                return {
+                    "ok": False,
+                    "allowed": False,
+                    "status": "denied",
+                    "error_code": "user_daily_unattended_write_denied",
+                    "identity": ident,
+                    "effect": eff,
+                    "mode": run_mode,
+                    "notes": "Unattended writes on user_daily (Chrome Default) are denied by default to protect personal cookies/sessions.",
+                }
+            return {
+                "ok": True,
+                "allowed": True,
+                "status": "ready" if (sys_browser and has_cua) else "degraded",
+                "identity": ident,
+                "effect": "read",
+                "mode": run_mode,
+                "provider": "chrome-default-managed-hwnd",
+                "driver": "cua-driver",
+                "profile_dir": default_profile,
+                "surface_key": f"surface:chrome:{default_profile}:work_win",
+                "allow_foreground": False,
+                "launch_background": True,
+                "auto_close_managed_hwnd": True,
+                "requires_new_chromium": True,
+                "commit_free": mem,
+            }
+        return {
+            "ok": True,
+            "allowed": True,
+            "status": "ready" if sys_browser else "degraded",
+            "identity": ident,
+            "effect": eff,
+            "mode": run_mode,
+            "provider": "chrome-default-managed-hwnd",
+            "driver": "cua-driver" if has_cua else "warm-chrome-manual",
+            "profile_dir": default_profile,
+            "surface_key": f"surface:chrome:{default_profile}:work_win",
+            "allow_foreground": run_mode == "explicit_assist",
+            "launch_background": True,
+            "requires_hands_commit": eff == "write",
+            "requires_new_chromium": True,
+            "commit_free": mem,
+        }
+
+    # 4. desktop_app:<target>
+    if ident.startswith("desktop_app:"):
+        target = ident.split(":", 1)[1].strip()
+        if run_mode == "explicit_assist" and not target:
+            raise ValueError("desktop_app:<target> requires a non-empty target app or hwnd.")
+        if run_mode == "unattended" and eff != "read":
+            return {
+                "ok": False,
+                "allowed": False,
+                "status": "denied",
+                "error_code": "desktop_unattended_write_denied",
+                "identity": ident,
+                "effect": eff,
+                "mode": run_mode,
+            }
+        return {
+            "ok": True,
+            "allowed": True,
+            "status": "ready" if has_cua else "degraded",
+            "identity": ident,
+            "effect": eff,
+            "mode": run_mode,
+            "provider": "cua-driver",
+            "driver": "cua-driver",
+            "target": target,
+            "surface_key": "surface:desktop:input" if run_mode == "explicit_assist" else f"surface:desktop:{target or 'bg'}",
+            "delivery_mode": "background" if run_mode == "unattended" else "background_first",
+            "allow_foreground": run_mode == "explicit_assist",
+            "stop_on_user_input_takeover": run_mode == "explicit_assist",
+            "requires_hands_commit": eff == "write",
+            "requires_new_chromium": False,
+            "commit_free": mem,
+        }
+
+    raise ValueError(
+        f"Unknown identity {identity!r}. Expected 'anonymous', 'user_daily', 'account:<platform>:<ref>', or 'desktop_app:<target>'."
+    )

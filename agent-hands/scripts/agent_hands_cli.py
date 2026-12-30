@@ -1,4 +1,4 @@
-"""CLI entry point for agent-hands (alias: ahands)."""
+"""CLI entry point for agent-hands v2.1 (alias: ahands)."""
 from __future__ import annotations
 
 import argparse
@@ -12,11 +12,18 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 import agent_hands_pkg as pkg  # noqa: E402
+from agent_hands_pkg.commit_gate import CommitGate, evaluate_pre_tool_use_guard  # noqa: E402
 from agent_hands_pkg.config import config_path, default_config, detect_os_name, load_config, save_config  # noqa: E402
 from agent_hands_pkg.detect import build_doctor_report, build_probe_report, detect_cli_tools, detect_system_browsers  # noqa: E402
+from agent_hands_pkg.ego_profiler import probe_driver_capability_matrix, probe_ego_readonly_spaces, sample_process_memory  # noqa: E402
+from agent_hands_pkg.events_bus import NotificationBus  # noqa: E402
+from agent_hands_pkg.fencing import SurfaceFencer  # noqa: E402
 from agent_hands_pkg.launcher import close_warm_window, open_warm_window  # noqa: E402
+from agent_hands_pkg.mcp_server import estimate_schema_tokens, serve_stdio  # noqa: E402
 from agent_hands_pkg.profiles import list_chrome_profiles  # noqa: E402
-from agent_hands_pkg.router import resolve_route  # noqa: E402
+from agent_hands_pkg.router import resolve_identity_route, resolve_route  # noqa: E402
+from agent_hands_pkg.state_store import HandsStateStore  # noqa: E402
+from agent_hands_pkg.win_health import get_commit_free_info  # noqa: E402
 
 
 def _emit(payload: dict[str, Any], as_json: bool) -> None:
@@ -100,6 +107,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     home_dir = Path(args.home) if args.home else None
     cfg = load_config(home_dir=home_dir)
     report = build_doctor_report(cfg)
+    report["commit_free"] = get_commit_free_info()
+    report["mcp_schema_tokens_est"] = estimate_schema_tokens()
     _emit(report, args.json)
     return 0 if report.get("ok") else 1
 
@@ -108,6 +117,7 @@ def _cmd_probe(args: argparse.Namespace) -> int:
     home_dir = Path(args.home) if args.home else None
     cfg = load_config(home_dir=home_dir)
     report = build_probe_report(cfg)
+    report["commit_free"] = get_commit_free_info()
     _emit({"ok": True, "config_path": str(config_path(home_dir)), **report}, args.json)
     return 0
 
@@ -125,6 +135,18 @@ def _cmd_route(args: argparse.Namespace) -> int:
     cfg = load_config(home_dir=home_dir)
     probe = build_probe_report(cfg)
     try:
+        if args.identity:
+            store = HandsStateStore(home_dir=home_dir)
+            res = resolve_identity_route(
+                args.identity,
+                effect=args.effect,
+                mode=args.mode,
+                config=cfg,
+                probe=probe,
+                store=store,
+            )
+            _emit(res, args.json)
+            return 0 if res.get("ok") else 2
         res = resolve_route(args.cap, mode=args.mode, config=cfg, probe=probe)
     except ValueError as exc:
         _emit({"ok": False, "error": str(exc)}, args.json)
@@ -153,10 +175,14 @@ def _cmd_open_warm(args: argparse.Namespace) -> int:
 
 
 def _cmd_close_window(args: argparse.Namespace) -> int:
+    home_dir = Path(args.home) if args.home else None
+    store = HandsStateStore(home_dir=home_dir) if args.require_managed else None
     try:
         res = close_warm_window(
             int(args.window_id),
             dry_run=bool(args.dry_run),
+            store=store,
+            require_managed=bool(args.require_managed),
         )
     except (PermissionError, ValueError, RuntimeError) as exc:
         _emit({"ok": False, "error": str(exc)}, args.json)
@@ -176,76 +202,295 @@ def _cmd_set_warm_policy(args: argparse.Namespace) -> int:
     if args.lock_scope:
         wp["headless_lock_scope"] = str(args.lock_scope).strip()
     out_path = save_config(cfg, home_dir=home_dir)
-    _emit(
-        {
-            "ok": True,
-            "config_path": str(out_path),
-            "warm_profiles": wp,
-        },
-        args.json,
-    )
+    _emit({"ok": True, "config_path": str(out_path), "warm_profiles": wp}, args.json)
     return 0
+
+
+def _cmd_lease(args: argparse.Namespace) -> int:
+    home_dir = Path(args.home) if args.home else None
+    store = HandsStateStore(home_dir=home_dir)
+    fencer = SurfaceFencer(store)
+    op = args.lease_cmd
+    if op == "acquire":
+        res = fencer.acquire_surface(
+            args.surface,
+            project_id=args.project_id,
+            holder_host=args.host,
+            allowed_effect=args.effect,
+            ttl_seconds=int(args.ttl),
+            requires_new_chromium=bool(args.requires_new_chromium),
+        )
+    elif op == "delegate":
+        res = store.delegate_ticket(args.parent_ticket, allowed_effect=args.effect)
+    elif op == "pulse":
+        res = store.pulse_ticket(args.ticket_id, extend_seconds=int(args.ttl))
+    elif op == "release":
+        res = fencer.release_ticket_with_cleanup(args.ticket_id)
+    elif op == "status":
+        res = {
+            "ok": True,
+            "surfaces": store.list_surface_leases(),
+            "commit_free": get_commit_free_info(),
+        }
+    else:
+        res = {"ok": False, "error": f"Unknown lease command: {op}"}
+    _emit(res, args.json)
+    return 0 if res.get("ok") else 2
+
+
+def _cmd_events(args: argparse.Namespace) -> int:
+    home_dir = Path(args.home) if args.home else None
+    cfg = load_config(home_dir=home_dir)
+    store = HandsStateStore(home_dir=home_dir)
+    wpn_p = Path(args.db_path) if getattr(args, "db_path", "") else None
+    bus = NotificationBus(store=store, config=cfg, wpn_db_path=wpn_p)
+    if args.events_cmd == "poll":
+        res = bus.poll_events(
+            args.consumer,
+            limit=int(args.limit),
+            include_recent_minutes=args.include_recent_minutes,
+        )
+    elif args.events_cmd == "ack":
+        res = bus.ack_events(args.consumer, list(args.event_ids))
+    else:
+        res = {"ok": False, "error": f"Unknown events command: {args.events_cmd}"}
+    _emit(res, args.json)
+    return 0 if res.get("ok") else 2
+
+
+def _cmd_commit(args: argparse.Namespace) -> int:
+    home_dir = Path(args.home) if args.home else None
+    store = HandsStateStore(home_dir=home_dir)
+    gate = CommitGate(store)
+    if args.commit_cmd == "status":
+        act = store.get_action_by_idempotency_key(args.idempotency_key)
+        res = {"ok": act is not None, "action": act}
+    elif args.commit_cmd == "resolve":
+        res = gate.resolve_unresolved_action(
+            idempotency_key=args.idempotency_key,
+            human_decision=args.decision,
+            operator=args.operator,
+            note=args.note,
+        )
+    else:
+        res = {"ok": False, "error": f"Unknown commit command: {args.commit_cmd}"}
+    _emit(res, args.json)
+    return 0 if res.get("ok") else 2
+
+
+def _cmd_hook(args: argparse.Namespace) -> int:
+    home_dir = Path(args.home) if args.home else None
+    store = HandsStateStore(home_dir=home_dir)
+    raw = args.payload_json or sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        payload = {"tool_input": raw}
+    res = evaluate_pre_tool_use_guard(
+        tool_name=str(payload.get("tool_name") or args.tool_name or ""),
+        tool_input=payload.get("tool_input") if "tool_input" in payload else payload,
+        store=store,
+        ticket_id=str(payload.get("ticket_id") or args.ticket_id or ""),
+        commit_token=str(payload.get("commit_token") or ""),
+        protected_surface=bool(payload.get("protected_surface") or args.protected_surface),
+    )
+    _emit(res, True)
+    return 0 if res.get("decision") == "allow" else 2
+
+
+def _cmd_diag(args: argparse.Namespace) -> int:
+    if args.diag_cmd == "ego-memory":
+        res = sample_process_memory()
+        if args.probe_spaces:
+            res["ego_spaces"] = probe_ego_readonly_spaces()
+        _emit(res, args.json)
+        return 0
+    if args.diag_cmd == "driver-matrix":
+        res = probe_driver_capability_matrix()
+        _emit(res, args.json)
+        return 0
+    if args.diag_cmd == "commit-free":
+        _emit({"ok": True, **get_commit_free_info()}, args.json)
+        return 0
+    return 2
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    home_dir = Path(args.home) if args.home else None
+    return serve_stdio(home_dir=home_dir)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agent-hands",
-        description="Zero-dependency cross-agent browser & desktop capability router.",
+        description="Zero-dependency cross-agent browser, desktop, state-lease, commit-gate, and notification kernel.",
     )
     parser.add_argument("--version", action="version", version=f"agent-hands {pkg.__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Detect local browsers/profiles and write ~/.agent-hands/config.json")
-    p_init.add_argument("--allow-profile", action="append", default=[], help="Allowlisted Chrome profile dir (repeatable or comma-separated)")
-    p_init.add_argument("--account-im-provider", choices=("ego-lite", "chrome-profile"), default="", help="Override persistent account/IM provider")
-    p_init.add_argument("--im-chrome-profile", default="", help="Dedicated Chrome profile dir for account_im fallback")
-    p_init.add_argument("--ego-space-id", type=int, default=1, help="Workspace ID when using ego-lite (default: 1)")
-    p_init.add_argument("--max-tabs", type=int, default=5, help="Max tabs per on-demand human-gate window")
-    p_init.add_argument("--home", default="", help="Override config home dir")
+    p_init = sub.add_parser("init", help="Detect local browsers/profiles and write config.json")
+    p_init.add_argument("--allow-profile", action="append", default=[])
+    p_init.add_argument("--account-im-provider", choices=("ego-lite", "chrome-profile"), default="")
+    p_init.add_argument("--im-chrome-profile", default="")
+    p_init.add_argument("--ego-space-id", type=int, default=1)
+    p_init.add_argument("--max-tabs", type=int, default=5)
+    p_init.add_argument("--home", default="")
     p_init.add_argument("--json", action="store_true")
     p_init.set_defaults(func=_cmd_init)
 
     for name, help_txt, fn in (
-        ("doctor", "Read-only L0/L1/L2 health check and OS-specific install hints", _cmd_doctor),
+        ("doctor", "Read-only L0/L1/L2 health check and CommitFree status", _cmd_doctor),
         ("probe", "Fast probe of installed browsers, CLI tools, and profiles", _cmd_probe),
         ("profiles", "List Chrome profiles with allowlist policy labels (read-only)", _cmd_profiles),
     ):
         p = sub.add_parser(name, help=help_txt)
-        p.add_argument("--home", default="", help="Override config home dir")
+        p.add_argument("--home", default="")
         p.add_argument("--json", action="store_true")
         p.set_defaults(func=fn)
 
-    p_route = sub.add_parser("route", help="Resolve primary provider and fallback chain for a capability + mode")
-    p_route.add_argument("--cap", required=True, choices=pkg.CAPABILITIES)
-    p_route.add_argument("--mode", default="interactive", choices=pkg.MODES)
-    p_route.add_argument("--home", default="", help="Override config home dir")
+    p_route = sub.add_parser("route", help="Resolve v1 capability route OR v2 identity+effect+mode route")
+    p_route.add_argument("--cap", default="", choices=("",) + pkg.CAPABILITIES)
+    p_route.add_argument("--identity", default="")
+    p_route.add_argument("--effect", default="read", choices=pkg.EFFECTS)
+    p_route.add_argument("--mode", default="interactive")
+    p_route.add_argument("--home", default="")
     p_route.add_argument("--json", action="store_true")
     p_route.set_defaults(func=_cmd_route)
 
     p_open = sub.add_parser("open-warm", help="Open URLs in a detached new window of an allowlisted warm Chrome profile")
-    p_open.add_argument("--profile", default="", help="Allowlisted Chrome profile directory name")
-    p_open.add_argument("--urls", nargs="+", required=True, help="One or more http/https URLs")
-    p_open.add_argument("--background", action="store_true", help="Push newly created window to HWND_BOTTOM (non-minimized) and restore previous foreground window")
+    p_open.add_argument("--profile", default="")
+    p_open.add_argument("--urls", nargs="+", required=True)
+    p_open.add_argument("--background", action="store_true")
     p_open.add_argument("--dry-run", action="store_true")
-    p_open.add_argument("--home", default="", help="Override config home dir")
+    p_open.add_argument("--home", default="")
     p_open.add_argument("--json", action="store_true")
     p_open.set_defaults(func=_cmd_open_warm)
 
-    p_close = sub.add_parser("close-window", help="Close ONLY one exact Chromium window_id (never touches sibling windows)")
-    p_close.add_argument("--window-id", type=int, required=True, help="Exact native window_id (HWND) from open-warm new_window_ids or the host Computer-Use MCP")
+    p_close = sub.add_parser("close-window", help="Close ONLY one exact Chromium window_id")
+    p_close.add_argument("--window-id", type=int, required=True)
+    p_close.add_argument("--require-managed", action="store_true")
     p_close.add_argument("--dry-run", action="store_true")
+    p_close.add_argument("--home", default="")
     p_close.add_argument("--json", action="store_true")
     p_close.set_defaults(func=_cmd_close_window)
 
-    p_pol = sub.add_parser("set-warm-policy", help="Toggle opt-in Tier-3 read-only warm Chrome fallback policy in ~/.agent-hands/config.json")
+    p_pol = sub.add_parser("set-warm-policy", help="Toggle opt-in Tier-3 read-only warm Chrome fallback policy")
     p_pol.add_argument("--allow-headless-readonly", dest="allow_headless_readonly", action="store_true", default=None)
     p_pol.add_argument("--no-headless-readonly", dest="allow_headless_readonly", action="store_false")
     p_pol.add_argument("--auto-close", dest="auto_close", action="store_true", default=None)
     p_pol.add_argument("--no-auto-close", dest="auto_close", action="store_false")
-    p_pol.add_argument("--lock-scope", default="", help="Serialized lease scope for headless warm Chrome (default: resource:warm-chrome)")
-    p_pol.add_argument("--home", default="", help="Override config home dir")
+    p_pol.add_argument("--lock-scope", default="")
+    p_pol.add_argument("--home", default="")
     p_pol.add_argument("--json", action="store_true")
     p_pol.set_defaults(func=_cmd_set_warm_policy)
+
+    # v2 lease subcommands
+    p_lease = sub.add_parser("lease", help="Manage fenced surface leases and delegated tickets")
+    lsub = p_lease.add_subparsers(dest="lease_cmd", required=True)
+    p_la = lsub.add_parser("acquire")
+    p_la.add_argument("--surface", required=True)
+    p_la.add_argument("--project-id", required=True)
+    p_la.add_argument("--host", default="cli")
+    p_la.add_argument("--effect", default="read", choices=pkg.EFFECTS)
+    p_la.add_argument("--ttl", type=int, default=180)
+    p_la.add_argument("--requires-new-chromium", action="store_true")
+    p_la.add_argument("--home", default="")
+    p_la.add_argument("--json", action="store_true")
+    p_la.set_defaults(func=_cmd_lease)
+
+    p_ld = lsub.add_parser("delegate")
+    p_ld.add_argument("--parent-ticket", required=True)
+    p_ld.add_argument("--effect", default="read", choices=pkg.EFFECTS)
+    p_ld.add_argument("--home", default="")
+    p_ld.add_argument("--json", action="store_true")
+    p_ld.set_defaults(func=_cmd_lease)
+
+    p_lp = lsub.add_parser("pulse")
+    p_lp.add_argument("--ticket-id", required=True)
+    p_lp.add_argument("--ttl", type=int, default=180)
+    p_lp.add_argument("--home", default="")
+    p_lp.add_argument("--json", action="store_true")
+    p_lp.set_defaults(func=_cmd_lease)
+
+    p_lr = lsub.add_parser("release")
+    p_lr.add_argument("--ticket-id", required=True)
+    p_lr.add_argument("--home", default="")
+    p_lr.add_argument("--json", action="store_true")
+    p_lr.set_defaults(func=_cmd_lease)
+
+    p_ls = lsub.add_parser("status")
+    p_ls.add_argument("--home", default="")
+    p_ls.add_argument("--json", action="store_true")
+    p_ls.set_defaults(func=_cmd_lease)
+
+    # v2 events bus subcommands
+    p_ev = sub.add_parser("events", help="Lock-free Persist-Then-ACK notification bus")
+    esub = p_ev.add_subparsers(dest="events_cmd", required=True)
+    p_ep = esub.add_parser("poll")
+    p_ep.add_argument("--consumer", required=True)
+    p_ep.add_argument("--limit", type=int, default=50)
+    p_ep.add_argument("--db-path", default="")
+    p_ep.add_argument("--include-recent-minutes", type=int, default=None)
+    p_ep.add_argument("--home", default="")
+    p_ep.add_argument("--json", action="store_true")
+    p_ep.set_defaults(func=_cmd_events)
+
+    p_ea = esub.add_parser("ack")
+    p_ea.add_argument("--consumer", required=True)
+    p_ea.add_argument("event_ids", nargs="+")
+    p_ea.add_argument("--home", default="")
+    p_ea.add_argument("--json", action="store_true")
+    p_ea.set_defaults(func=_cmd_events)
+
+    # v2 commit status/resolve subcommands
+    p_cm = sub.add_parser("commit", help="Inspect or resolve hands_commit actions")
+    csub = p_cm.add_subparsers(dest="commit_cmd", required=True)
+    p_cs = csub.add_parser("status")
+    p_cs.add_argument("--idempotency-key", required=True)
+    p_cs.add_argument("--home", default="")
+    p_cs.add_argument("--json", action="store_true")
+    p_cs.set_defaults(func=_cmd_commit)
+
+    p_cr = csub.add_parser("resolve")
+    p_cr.add_argument("--idempotency-key", required=True)
+    p_cr.add_argument("--decision", required=True, choices=("force_mark_not_performed", "human_confirmed_sent"))
+    p_cr.add_argument("--operator", default="boss")
+    p_cr.add_argument("--note", default="")
+    p_cr.add_argument("--home", default="")
+    p_cr.add_argument("--json", action="store_true")
+    p_cr.set_defaults(func=_cmd_commit)
+
+    # v2 PreToolUse anti-bypass hook
+    p_hk = sub.add_parser("hook", help="PreToolUse anti-bypass guard evaluator")
+    hsub = p_hk.add_subparsers(dest="hook_cmd", required=True)
+    p_hpre = hsub.add_parser("pre-tool-use")
+    p_hpre.add_argument("--tool-name", default="")
+    p_hpre.add_argument("--ticket-id", default="")
+    p_hpre.add_argument("--protected-surface", action="store_true")
+    p_hpre.add_argument("--payload-json", default="")
+    p_hpre.add_argument("--home", default="")
+    p_hpre.set_defaults(func=_cmd_hook)
+
+    # v2 diagnostics (Ego memory & driver capability matrix)
+    p_dg = sub.add_parser("diag", help="Read-only diagnostics (Ego memory attribution, driver matrix, CommitFree)")
+    dsub = p_dg.add_subparsers(dest="diag_cmd", required=True)
+    p_de = dsub.add_parser("ego-memory")
+    p_de.add_argument("--probe-spaces", action="store_true")
+    p_de.add_argument("--json", action="store_true")
+    p_de.set_defaults(func=_cmd_diag)
+
+    p_dm = dsub.add_parser("driver-matrix")
+    p_dm.add_argument("--json", action="store_true")
+    p_dm.set_defaults(func=_cmd_diag)
+
+    p_dc = dsub.add_parser("commit-free")
+    p_dc.add_argument("--json", action="store_true")
+    p_dc.set_defaults(func=_cmd_diag)
+
+    # v2 stdio Lazy MCP server
+    p_mcp = sub.add_parser("mcp", help="Run zero-dependency stdio JSON-RPC 2.0 Lazy MCP server")
+    p_mcp.add_argument("--home", default="")
+    p_mcp.set_defaults(func=_cmd_mcp)
 
     return parser
 

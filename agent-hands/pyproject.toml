@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-hands"
-version = "0.2.0"
-description = "Zero-dependency cross-agent browser & desktop capability router with Chrome profile allowlists, soft probing, and detached warm-window launch."
+version = "2.1.0a1"
+description = "Zero-dependency cross-agent browser, desktop, state-lease, commit-gate, and notification kernel."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
@@ -34,4 +34,5 @@ only-include = [
   "scripts/agent_hands_cli.py",
   "scripts/agent_hands_pkg",
   "scripts/test_agent_hands.py",
+  "scripts/test_agent_hands_v2_faults.py",
 ]

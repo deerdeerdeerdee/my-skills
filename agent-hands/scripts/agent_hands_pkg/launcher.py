@@ -1,4 +1,4 @@
-"""Detached warm Chrome window launcher (escapes caller Job Object on Windows)."""
+"""Detached warm Chrome window launcher & managed-window-only closer."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -11,6 +11,8 @@ import uuid
 from .config import detect_os_name, hands_home_dir
 from .detect import detect_system_browsers
 from .profiles import validate_profile_allowed
+from .state_store import HandsStateStore
+from .win_health import post_close_and_verify_window
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -112,8 +114,12 @@ def open_warm_window(
     win_list_fn: Callable[[], list[int]] | None = None,
     win_fg_fn: Callable[[], int] | None = None,
     win_lower_fn: Callable[[list[int], int], dict[str, Any]] | None = None,
+    store: HandsStateStore | None = None,
+    lease_id: str = "",
+    generation: int = 0,
+    ownership: str = "hands_work_window",
 ) -> dict[str, Any]:
-    """Open URLs in a new detached window of an allowlisted warm Chrome profile."""
+    """Open URLs in a new detached window of an allowlisted warm Chrome profile & register managed HWNDs."""
     cfg = config or {}
     norm_os = detect_os_name(os_name or cfg.get("os"))
     wp = cfg.get("warm_profiles") or {}
@@ -217,6 +223,21 @@ def open_warm_window(
         if getattr(r_run, "returncode", 1) != 0:
             err = (getattr(r_run, "stderr", "") or getattr(r_run, "stdout", "")).strip()
             raise RuntimeError(f"schtasks /Run failed: {err}")
+
+        registered_resources: list[str] = []
+        active_store = store or (HandsStateStore(home_dir=home_dir) if new_hwnds and home_dir is not None else None)
+        if active_store is not None and new_hwnds:
+            for h in new_hwnds:
+                rec = active_store.register_managed_resource(
+                    resource_kind="browser_window",
+                    provider=f"chrome:{chosen_profile}",
+                    hwnd=int(h),
+                    lease_id=lease_id,
+                    generation=generation,
+                    ownership=ownership,
+                )
+                registered_resources.append(rec["resource_id"])
+
         out: dict[str, Any] = {
             "ok": True,
             "dry_run": False,
@@ -236,6 +257,8 @@ def open_warm_window(
         }
         if new_hwnds:
             out["new_window_ids"] = new_hwnds
+        if registered_resources:
+            out["managed_resource_ids"] = registered_resources
         if lower_info:
             out["background_result"] = lower_info
         return out
@@ -264,7 +287,7 @@ def open_warm_window(
 
 
 def _win_post_close_chromium_hwnd(window_id: int) -> dict[str, Any]:
-    """Send WM_CLOSE only to a verified Chromium top-level HWND (never touches other windows)."""
+    """Send WM_CLOSE only to a verified Chromium top-level HWND and verify it disappeared."""
     import ctypes
 
     user32 = ctypes.windll.user32
@@ -278,11 +301,10 @@ def _win_post_close_chromium_hwnd(window_id: int) -> dict[str, Any]:
         raise PermissionError(
             f"Refusing to close non-Chromium window {hwnd} (class={cls_name!r})."
         )
-    wm_close = 0x0010
-    posted = bool(user32.PostMessageW(hwnd, wm_close, 0, 0))
-    if not posted:
-        raise RuntimeError(f"PostMessageW(WM_CLOSE) failed for window_id={hwnd}.")
-    return {"posted": True, "class_name": cls_name}
+    res = post_close_and_verify_window(hwnd)
+    if not res.get("ok"):
+        raise RuntimeError(f"WM_CLOSE failed or window {hwnd} remained open.")
+    return {"posted": True, "class_name": cls_name, "closed_verified": bool(res.get("closed_verified"))}
 
 
 def close_warm_window(
@@ -291,12 +313,38 @@ def close_warm_window(
     dry_run: bool = False,
     os_name: str | None = None,
     win_close_fn: Callable[[int], dict[str, Any]] | None = None,
+    store: HandsStateStore | None = None,
+    require_managed: bool = False,
 ) -> dict[str, Any]:
-    """Gracefully close ONLY one exact browser window_id (never terminates the browser process)."""
+    """Gracefully close ONLY one exact browser window_id; hard-blocks unmanaged windows when store/require_managed is active."""
     hwnd = int(window_id)
     if hwnd <= 0:
         raise ValueError(f"window_id must be a positive integer, got: {window_id!r}")
     norm_os = detect_os_name(os_name)
+
+    if store is not None or require_managed:
+        if store is None:
+            raise PermissionError(f"Refusing to close unmanaged window {hwnd}: managed resource ledger unavailable.")
+
+        def _wrapped_close(h: int) -> dict[str, Any]:
+            if win_close_fn is not None:
+                raw = win_close_fn(h)
+                return {"closed_verified": bool(raw.get("closed_verified", raw.get("posted", True))), **raw}
+            return _win_post_close_chromium_hwnd(h)
+
+        mres = store.close_managed_window(hwnd, dry_run=dry_run, close_fn=_wrapped_close)
+        return {
+            "ok": bool(mres.get("ok")),
+            "dry_run": bool(dry_run),
+            "os": norm_os,
+            "window_id": hwnd,
+            "action": "wm_close" if norm_os == "windows" else "close_window",
+            "managed_resource_id": mres.get("resource_id", ""),
+            "state": mres.get("state", ""),
+            "closed_verified": bool(mres.get("closed_verified", False)),
+            "note": "Closed managed Hands window and verified disappearance; personal windows remain untouched.",
+        }
+
     if dry_run:
         return {
             "ok": True,
