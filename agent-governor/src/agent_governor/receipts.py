@@ -267,9 +267,9 @@ def verify_receipt(
                 """
                 SELECT * FROM capability_receipts
                 WHERE gate_kind = ? AND subject_key = ? AND verdict = 'pass' AND expires_at_utc > ?
-                ORDER BY created_at_utc DESC LIMIT 1
+                ORDER BY (CASE WHEN content_hash = ? THEN 1 ELSE 0 END) DESC, created_at_utc DESC, rowid DESC LIMIT 1
                 """,
-                (gkind, eff_subject, ref_iso),
+                (gkind, eff_subject, ref_iso, eff_hash),
             ).fetchone()
 
             if row is None:
