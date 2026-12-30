@@ -1,7 +1,7 @@
 """Zero-dependency cross-agent browser, desktop, state-lease, commit-gate, and notification kernel."""
 from __future__ import annotations
 
-__version__ = "2.1.0a1"
+__version__ = "2.1.0"
 
 CAPABILITIES: tuple[str, ...] = (
     "cap:web-public-batch",

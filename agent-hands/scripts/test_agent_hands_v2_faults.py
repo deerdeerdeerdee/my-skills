@@ -1544,5 +1544,176 @@ class TestH3WhatsAppAdapterMouseTakeoverAndV1RollbackGuard(unittest.TestCase):
         self.assertEqual(restored["approved_at"], "2026-12-30T10:00:00Z")
 
 
+class TestH4H5HostSyncAndCrossProjectReuse(unittest.TestCase):
+    def test_sync_hosts_four_hosts_idempotent_backup_and_restore(self) -> None:
+        from agent_hands_pkg.detect import detect_host_mcps
+        from agent_hands_pkg.host_sync import backup_v1_state, restore_v1_backup, sync_hosts
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            uhome = root / "home"
+            hhome = root / "hands_home"
+            repo = root / "sample_repo"
+            bdir = root / "v1_backup"
+
+            # Seed realistic 4-host configs + v1 hands config
+            (hhome).mkdir(parents=True, exist_ok=True)
+            (hhome / "config.json").write_text(json.dumps({"version": 1, "os": "windows"}), encoding="utf-8")
+
+            agy_mcp = uhome / ".gemini" / "config" / "mcp_config.json"
+            agy_mcp.parent.mkdir(parents=True, exist_ok=True)
+            agy_mcp.write_text(json.dumps({"mcpServers": {"web-gateway": {"command": "wg", "args": ["mcp"]}}}), encoding="utf-8")
+
+            claude_json = uhome / ".claude.json"
+            claude_json.write_text(json.dumps({"userTheme": "dark", "mcpServers": {"web-gateway": {"type": "stdio", "command": "wg", "args": ["mcp"]}}}), encoding="utf-8")
+
+            codex_toml = uhome / ".codex" / "config.toml"
+            codex_toml.parent.mkdir(parents=True, exist_ok=True)
+            codex_toml.write_text('model = "group/gpt-6.3-astra"\n\n[mcp_servers.cua-driver]\ncommand = "cua"\nargs = ["mcp"]\n', encoding="utf-8")
+
+            for prof in ("headless", "web", "desktop"):
+                yp = uhome / ".dsh" / "profiles" / prof / "cordis.patch.yml"
+                yp.parent.mkdir(parents=True, exist_ok=True)
+                yp.write_text(
+                    "- insert:\n"
+                    "    - id: mcp-web-gateway\n"
+                    '      name: "@deepseek-ai/dsh-mcp-client"\n'
+                    "      config:\n"
+                    "        transport: stdio\n"
+                    "        serverName: web-gateway\n"
+                    '        command: "wg"\n'
+                    "        args:\n"
+                    '          - "mcp"\n',
+                    encoding="utf-8",
+                )
+
+            # Existing agov hook must be preserved alongside agent-hands PreToolUse hook
+            (repo / ".agents").mkdir(parents=True, exist_ok=True)
+            (repo / ".agents" / "hooks.json").write_text(
+                json.dumps({"agov-capability-guard": {"PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "agov hook agy PreToolUse"}]}]}}),
+                encoding="utf-8",
+            )
+
+            # 1) Dry-run modifies zero files
+            dry = sync_hosts(
+                user_home=uhome,
+                hands_home=hhome,
+                repo_root=repo,
+                binary_path="/usr/local/bin/agent-hands",
+                include_repo_hooks=True,
+                dry_run=True,
+            )
+            self.assertTrue(dry["ok"])
+            self.assertFalse(detect_host_mcps(user_home=uhome)["antigravity"]["mcps"]["agent-hands"])
+
+            # 2) Backup v1 + apply sync-hosts across all 4 hosts
+            res1 = sync_hosts(
+                user_home=uhome,
+                hands_home=hhome,
+                repo_root=repo,
+                binary_path="/usr/local/bin/agent-hands",
+                backup_dir=bdir,
+                include_repo_hooks=True,
+                dry_run=False,
+            )
+            self.assertTrue(res1["ok"])
+            self.assertTrue(res1["backup"]["ok"])
+            self.assertGreaterEqual(res1["backup"]["backed_up_count"], 7)
+
+            # All 4 hosts now report agent-hands MCP mounted
+            mcps = detect_host_mcps(user_home=uhome)
+            for hkey in ("antigravity", "claude", "codex", "dsh"):
+                self.assertTrue(mcps[hkey]["mcps"]["agent-hands"], f"{hkey} missing agent-hands MCP")
+            # Claude user settings preserved
+            cl_after = json.loads(claude_json.read_text(encoding="utf-8"))
+            self.assertEqual(cl_after["userTheme"], "dark")
+            # Repo hooks preserve agov AND add agent-hands
+            agy_hooks = json.loads((repo / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertIn("agov-capability-guard", agy_hooks)
+            self.assertIn("agent-hands-commit-guard", agy_hooks)
+            self.assertTrue((repo / ".claude" / "settings.json").is_file())
+            self.assertTrue((repo / ".codex" / "hooks.json").is_file())
+
+            # 3) Second run is 100% idempotent (zero changes)
+            res2 = sync_hosts(
+                user_home=uhome,
+                hands_home=hhome,
+                repo_root=repo,
+                binary_path="/usr/local/bin/agent-hands",
+                include_repo_hooks=True,
+                dry_run=False,
+            )
+            self.assertTrue(res2["ok"])
+            for hname, hres in res2["hosts"].items():
+                self.assertFalse(hres["changed"], f"{hname} was not idempotent")
+            self.assertEqual(res2["repo_hooks"]["written"], [])
+
+            # 4) Restore v1 backup reverts 4-host configs cleanly while preserving v2 state.db
+            store = HandsStateStore(home_dir=hhome)
+            self.assertTrue(store.db_path.is_file())
+            rest = restore_v1_backup(bdir, dry_run=False)
+            self.assertTrue(rest["ok"])
+            self.assertTrue(rest["state_db_preserved"])
+            self.assertTrue(store.db_path.is_file())
+            mcps_after = detect_host_mcps(user_home=uhome)
+            for hkey in ("antigravity", "claude", "codex", "dsh"):
+                self.assertFalse(mcps_after[hkey]["mcps"]["agent-hands"], f"{hkey} not reverted by restore")
+
+    def test_second_project_cross_repo_reuse_and_isolated_event_cursors(self) -> None:
+        """H5 acceptance: an independent second project shares state.db & events_bus with zero foreign-trade coupling."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hhome = root / "ahands_shared"
+            wpn = root / "wpndatabase.db"
+            conn_w = sqlite3.connect(str(wpn))
+            try:
+                conn_w.execute("CREATE TABLE NotificationHandler (RecordId INTEGER PRIMARY KEY, PrimaryId TEXT)")
+                conn_w.execute("CREATE TABLE Notification (Id INTEGER PRIMARY KEY, Type TEXT, HandlerId INTEGER, ArrivalTime INTEGER, Payload BLOB)")
+                conn_w.execute("INSERT INTO NotificationHandler VALUES (1, 'egolite.browser'), (2, 'chrome.desktop')")
+                conn_w.execute(
+                    "INSERT INTO Notification VALUES (1, 'toast', 1, ?, ?)",
+                    (134100000000000000, b"<toast><text>Buyer Alpha</text><text>Sent quote inquiry</text><text placement='attribution'>web.whatsapp.com</text></toast>"),
+                )
+                conn_w.execute(
+                    "INSERT INTO Notification VALUES (2, 'toast', 2, ?, ?)",
+                    (134100000100000000, b"<toast><text>Ops Alert</text><text>Supplier replied</text><text placement='attribution'>air.1688.com</text></toast>"),
+                )
+                conn_w.commit()
+            finally:
+                conn_w.close()
+            store = HandsStateStore(home_dir=hhome)
+            fencer = SurfaceFencer(store)
+            bus = NotificationBus(store=store, wpn_db_path=wpn)
+
+            # Project A (foreign-trade) polls & ACKs only event 1
+            p_a1 = bus.poll_events("foreign-trade", include_recent_minutes=60 * 24 * 365 * 20)
+            self.assertEqual(len(p_a1["events"]), 2)
+            bus.ack_events("foreign-trade", [p_a1["events"][0]["event_id"]])
+
+            # Independent Project B (demo-second-project) sees BOTH events independently without touching foreign-trade
+            p_b1 = bus.poll_events("demo-second-project", include_recent_minutes=60 * 24 * 365 * 20)
+            self.assertEqual(len(p_b1["events"]), 2)
+            bus.ack_events("demo-second-project", [e["event_id"] for e in p_b1["events"]])
+            p_b2 = bus.poll_events("demo-second-project")
+            self.assertEqual(p_b2["events"], [])
+
+            # Project A still sees its un-ACKed event 2
+            p_a2 = bus.poll_events("foreign-trade")
+            self.assertEqual(len(p_a2["events"]), 1)
+
+            # Project B acquires an anonymous read-only surface concurrently while Project A holds account IM surface
+            l_a = fencer.acquire_surface("surface:ego:space1", project_id="foreign-trade", holder_host="agy", allowed_effect="write")
+            l_b = fencer.acquire_surface("surface:public:headless", project_id="demo-second-project", holder_host="claude", allowed_effect="read")
+            self.assertTrue(l_a["ok"])
+            self.assertTrue(l_b["ok"])
+            tk_a = l_a["ticket"]["ticket_id"]
+            tk_b = l_b["ticket"]["ticket_id"]
+            self.assertNotEqual(tk_a, tk_b)
+            self.assertEqual(l_a["lease"]["surface_key"], "surface:ego:space1")
+            self.assertEqual(l_b["lease"]["surface_key"], "surface:public:headless")
+            self.assertTrue(fencer.release_ticket_with_cleanup(tk_b)["ok"])
+            self.assertTrue(fencer.release_ticket_with_cleanup(tk_a)["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

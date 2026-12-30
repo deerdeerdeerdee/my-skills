@@ -18,6 +18,7 @@ from agent_hands_pkg.detect import build_doctor_report, build_probe_report, dete
 from agent_hands_pkg.ego_profiler import probe_driver_capability_matrix, probe_ego_readonly_spaces, sample_process_memory  # noqa: E402
 from agent_hands_pkg.events_bus import NotificationBus  # noqa: E402
 from agent_hands_pkg.fencing import SurfaceFencer  # noqa: E402
+from agent_hands_pkg.host_sync import ALL_HOSTS, backup_v1_state, restore_v1_backup, sync_hosts  # noqa: E402
 from agent_hands_pkg.launcher import close_warm_window, open_warm_window  # noqa: E402
 from agent_hands_pkg.mcp_server import estimate_schema_tokens, serve_stdio  # noqa: E402
 from agent_hands_pkg.profiles import list_chrome_profiles  # noqa: E402
@@ -320,6 +321,74 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     return serve_stdio(home_dir=home_dir)
 
 
+def _cmd_sync_hosts(args: argparse.Namespace) -> int:
+    hosts = list(ALL_HOSTS) if args.all else _parse_allow_list(args.hosts) or list(ALL_HOSTS)
+    res = sync_hosts(
+        hosts=hosts,
+        user_home=Path(args.user_home) if args.user_home else None,
+        hands_home=Path(args.home) if args.home else None,
+        repo_root=Path(args.repo_root) if args.repo_root else None,
+        binary_path=args.binary or "",
+        backup_dir=Path(args.backup_dir) if args.backup_dir else None,
+        include_repo_hooks=bool(args.include_repo_hooks),
+        dry_run=bool(args.dry_run),
+    )
+    _emit(res, args.json)
+    return 0 if res.get("ok") else 2
+
+
+def _cmd_backup(args: argparse.Namespace) -> int:
+    res = backup_v1_state(
+        Path(args.backup_dir),
+        user_home=Path(args.user_home) if args.user_home else None,
+        hands_home=Path(args.home) if args.home else None,
+    )
+    _emit(res, args.json)
+    return 0 if res.get("ok") else 2
+
+
+def _cmd_restore(args: argparse.Namespace) -> int:
+    res = restore_v1_backup(Path(args.backup_dir), dry_run=bool(args.dry_run))
+    _emit(res, args.json)
+    return 0 if res.get("ok") else 2
+
+
+def _cmd_cooldown(args: argparse.Namespace) -> int:
+    home_dir = Path(args.home) if args.home else None
+    store = HandsStateStore(home_dir=home_dir)
+    if args.cooldown_cmd == "check":
+        res = store.check_cooldown(args.account)
+    elif args.cooldown_cmd == "set":
+        res = store.record_cooldown(args.account, cooldown_seconds=int(args.seconds), last_action_id=args.action_id or "")
+    else:
+        res = {"ok": False, "error": f"Unknown cooldown command: {args.cooldown_cmd}"}
+    _emit(res, args.json)
+    return 0 if res.get("ok") else 2
+
+
+def _cmd_account(args: argparse.Namespace) -> int:
+    home_dir = Path(args.home) if args.home else None
+    store = HandsStateStore(home_dir=home_dir)
+    if args.account_cmd == "list":
+        res = {"ok": True, "accounts": store.list_account_bindings()}
+    elif args.account_cmd == "bind":
+        res = store.upsert_account_binding(
+            args.account,
+            provider=args.provider,
+            container_ref=args.container_ref,
+            driver=args.driver,
+            expected_identity_hint=args.identity_hint or "",
+            verified_identity=args.verified_identity or "",
+            identity_confidence="verified" if args.verified_identity else "unverified",
+        )
+    elif args.account_cmd == "begin-cutover":
+        res = store.begin_account_cutover(args.account)
+    else:
+        res = {"ok": False, "error": f"Unknown account command: {args.account_cmd}"}
+    _emit(res, args.json)
+    return 0 if res.get("ok") else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agent-hands",
@@ -491,6 +560,74 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp = sub.add_parser("mcp", help="Run zero-dependency stdio JSON-RPC 2.0 Lazy MCP server")
     p_mcp.add_argument("--home", default="")
     p_mcp.set_defaults(func=_cmd_mcp)
+
+    # v2.1 four-host sync, v1 backup & rollback
+    p_sh = sub.add_parser("sync-hosts", help="Sync agent-hands Lazy MCP across agy/claude/codex/dsh")
+    p_sh.add_argument("--all", action="store_true")
+    p_sh.add_argument("--hosts", action="append", default=[])
+    p_sh.add_argument("--user-home", default="")
+    p_sh.add_argument("--home", default="")
+    p_sh.add_argument("--repo-root", default="")
+    p_sh.add_argument("--binary", default="")
+    p_sh.add_argument("--backup-dir", default="")
+    p_sh.add_argument("--include-repo-hooks", action="store_true")
+    p_sh.add_argument("--dry-run", action="store_true")
+    p_sh.add_argument("--json", action="store_true")
+    p_sh.set_defaults(func=_cmd_sync_hosts)
+
+    p_bk = sub.add_parser("backup", help="Create read-only SHA-256 snapshot of v1 config and 4-host configs")
+    p_bk.add_argument("--backup-dir", required=True)
+    p_bk.add_argument("--user-home", default="")
+    p_bk.add_argument("--home", default="")
+    p_bk.add_argument("--json", action="store_true")
+    p_bk.set_defaults(func=_cmd_backup)
+
+    p_rs = sub.add_parser("restore", help="Restore v1 host configs from backup (preserves state.db audit trail)")
+    p_rs.add_argument("--backup-dir", required=True)
+    p_rs.add_argument("--dry-run", action="store_true")
+    p_rs.add_argument("--json", action="store_true")
+    p_rs.set_defaults(func=_cmd_restore)
+
+    # v2.1 decoupled channel cooldowns & account bindings
+    p_cd = sub.add_parser("cooldown", help="Check or record channel rate-limit cooldowns decoupled from surface lock")
+    cdsub = p_cd.add_subparsers(dest="cooldown_cmd", required=True)
+    p_cdc = cdsub.add_parser("check")
+    p_cdc.add_argument("--account", required=True)
+    p_cdc.add_argument("--home", default="")
+    p_cdc.add_argument("--json", action="store_true")
+    p_cdc.set_defaults(func=_cmd_cooldown)
+
+    p_cds = cdsub.add_parser("set")
+    p_cds.add_argument("--account", required=True)
+    p_cds.add_argument("--seconds", type=int, required=True)
+    p_cds.add_argument("--action-id", default="")
+    p_cds.add_argument("--home", default="")
+    p_cds.add_argument("--json", action="store_true")
+    p_cds.set_defaults(func=_cmd_cooldown)
+
+    p_ac = sub.add_parser("account", help="Inspect or manage account container bindings and cutover state")
+    acsub = p_ac.add_subparsers(dest="account_cmd", required=True)
+    p_acl = acsub.add_parser("list")
+    p_acl.add_argument("--home", default="")
+    p_acl.add_argument("--json", action="store_true")
+    p_acl.set_defaults(func=_cmd_account)
+
+    p_acb = acsub.add_parser("bind")
+    p_acb.add_argument("--account", required=True)
+    p_acb.add_argument("--provider", required=True)
+    p_acb.add_argument("--container-ref", required=True)
+    p_acb.add_argument("--driver", required=True)
+    p_acb.add_argument("--identity-hint", default="")
+    p_acb.add_argument("--verified-identity", default="")
+    p_acb.add_argument("--home", default="")
+    p_acb.add_argument("--json", action="store_true")
+    p_acb.set_defaults(func=_cmd_account)
+
+    p_acc = acsub.add_parser("begin-cutover")
+    p_acc.add_argument("--account", required=True)
+    p_acc.add_argument("--home", default="")
+    p_acc.add_argument("--json", action="store_true")
+    p_acc.set_defaults(func=_cmd_account)
 
     return parser
 

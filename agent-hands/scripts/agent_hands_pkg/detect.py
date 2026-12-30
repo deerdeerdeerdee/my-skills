@@ -115,7 +115,7 @@ def _scan_text_for_mcp(paths: list[Path], markers: tuple[str, ...]) -> tuple[boo
 def detect_host_mcps(*, user_home: Path | None = None) -> dict[str, dict[str, Any]]:
     """Read-only presence check for MCP server names across the 4 agent hosts (never reads secrets)."""
     home = Path(user_home) if user_home is not None else Path.home()
-    markers = ("cua-driver", "web-gateway", "contact-gateway")
+    markers = ("agent-hands", "cua-driver", "web-gateway", "contact-gateway")
     host_targets: dict[str, list[Path]] = {
         "antigravity": [
             home / ".gemini" / "antigravity" / "mcp",
