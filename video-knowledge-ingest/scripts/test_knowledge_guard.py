@@ -993,14 +993,14 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertEqual(cc_out["decision"], "block")
         self.assertIn("check-handoff", cc_out["reason"])
 
-        # Transcript containing check-handoff after lastUserInput passes {}
+        # Conversation-text bypass (L3010) is REMOVED: transcript mentioning check-handoff or swarm MUST NOT unlock Stop
         transcript = self.tmp / "transcript.jsonl"
         transcript.write_text(
             '{"role":"user","text":"finish learning batch 1"}\n'
             '{"role":"assistant","tool":"knowledge-guard check-handoff --report x.md"}\n',
             encoding="utf-8",
         )
-        done_out = run_hook(
+        blocked_text_bypass = run_hook(
             {
                 "cwd": str(repo),
                 "hookEventName": "Stop",
@@ -1010,9 +1010,18 @@ class TestKnowledgeGuard(unittest.TestCase):
             },
             "?? 视频学习/demo.md",
         )
-        self.assertEqual(done_out, {})
+        self.assertEqual(blocked_text_bypass["decision"], "continue")
 
-        # Failed check-handoff or >=2 L2 files without --require-deep still blocks stop
+        # Non-NO_TOOL_CALL terminationReason (e.g. USER_CANCELLED) cleanly escapes Stop without looping
+        self.assertEqual(
+            run_hook(
+                {"cwd": str(repo), "hookEventName": "Stop", "terminationReason": "USER_CANCELLED"},
+                "?? 视频学习/demo.md",
+            ),
+            {},
+        )
+
+        # Failed check-handoff or >=2 L2 files without verified receipt still blocks stop
         fail_transcript = self.tmp / "fail_transcript.jsonl"
         fail_transcript.write_text(
             '{"role":"user","text":"finish batch 2"}\n'
@@ -1031,14 +1040,14 @@ class TestKnowledgeGuard(unittest.TestCase):
         )
         self.assertEqual(still_blocked["decision"], "continue")
 
-        # Dispatched external Swarm via agent-scheduler once add unlocks intermediate pause cleanly
+        # Transcript mentioning agent-scheduler once add alone MUST NOT bypass Stop either
         swarm_transcript = self.tmp / "swarm_transcript.jsonl"
         swarm_transcript.write_text(
             '{"role":"user","text":"finish batch 2"}\n'
             '{"role":"assistant","tool":"agent-scheduler once add --repo demo --id sw1 --run-now --json","output":"{\\"ok\\": true, \\"status\\": \\"dispatched_via_tick\\"}"}\n',
             encoding="utf-8",
         )
-        swarm_ok = run_hook(
+        swarm_blocked = run_hook(
             {
                 "cwd": str(repo),
                 "hookEventName": "Stop",
@@ -1048,7 +1057,7 @@ class TestKnowledgeGuard(unittest.TestCase):
             },
             "?? 视频学习/a.md\n?? 视频学习/b.md",
         )
-        self.assertEqual(swarm_ok, {})
+        self.assertEqual(swarm_blocked["decision"], "continue")
 
     def test_hook_stop_session_scope_and_workspace_receipt(self) -> None:
         from unittest import mock
@@ -1131,11 +1140,24 @@ class TestKnowledgeGuard(unittest.TestCase):
         still_blocked = run_hook({"cwd": str(repo), "hookEventName": "Stop", "transcriptPath": str(agy_wr)}, dirty_two)
         self.assertEqual(still_blocked["decision"], "continue")
 
-        # 5. Workspace receipt written with require_deep=True unlocks subsequent turns before git commit
+        # 5. Workspace receipt written with require_deep=True uses schema_version=2 topics[slot] and unlocks turns
         with mock.patch.object(kg, "_run_cmd", return_value=(0, dirty_two, "")):
-            kg._write_handoff_receipt(repo, require_deep=True)
+            kg._write_handoff_receipt(repo, require_deep=True, topic_key="topic-a")
+            kg._write_handoff_receipt(repo, require_deep=True, topic_key="topic-b")
+        hv_data = json.loads((repo / ".agents" / ".handoff-verified.json").read_text(encoding="utf-8"))
+        self.assertEqual(hv_data["schema_version"], 2)
+        self.assertIn("topic-a", hv_data["topics"])
+        self.assertIn("topic-b", hv_data["topics"])
         unlocked = run_hook({"cwd": str(repo), "hookEventName": "Stop", "transcriptPath": str(agy_wr)}, dirty_two)
         self.assertEqual(unlocked, {})
+
+        # 5b. Corrupt .handoff-verified.json triggers fail-closed CORRUPT_DERIVED_PROJECTION
+        (repo / ".agents" / ".handoff-verified.json").write_text("{corrupt_json", encoding="utf-8")
+        corrupt_block = run_hook({"cwd": str(repo), "hookEventName": "Stop", "transcriptPath": str(agy_wr)}, dirty_two)
+        self.assertEqual(corrupt_block["decision"], "continue")
+        self.assertIn("CORRUPT_DERIVED_PROJECTION", corrupt_block["reason"])
+        with mock.patch.object(kg, "_run_cmd", return_value=(0, dirty_two, "")):
+            kg._write_handoff_receipt(repo, require_deep=True, topic_key="topic-a")
 
         # 6. Further editing v1.md invalidates the fingerprint receipt and re-arms the hook
         l2_a.write_text("# v1 updated\n", encoding="utf-8")
@@ -1476,7 +1498,7 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertEqual(d_ok["stage_counts"]["stage_0_1"], 2)
         self.assertEqual(d_ok["stage_counts"]["stage_1_10"], 1)
 
-        # Tiered check-handoff: linking verified atomic card in playbooks/cards/ closes cleanly without heavy Swarm
+        # Single-card shortcut (L2635) is REMOVED: linking 1 atomic card alone MUST NOT bypass --require-deep
         (repo / "项目管理").mkdir(parents=True)
         (repo / "视频学习" / "抖音-样例").mkdir(parents=True)
         for i in (1, 2, 3):
@@ -1498,8 +1520,8 @@ class TestKnowledgeGuard(unittest.TestCase):
             "check-handoff", "--report", str(tiered_review), "--section", "分级收口",
             "--repo-root", str(repo), "--strict", "--require-deep",
         ])
-        self.assertEqual(rc_tier, 0, msg=f"Expected tiered atomic-card closure pass, got: {d_tier}")
-        self.assertIn("playbooks/cards/negotiation/neg-price-split-4dim.md", d_tier["verified_deliverables"])
+        self.assertEqual(rc_tier, 1, msg=f"Expected single-card bypass to be rejected, got: {d_tier}")
+        self.assertIn("MISSING_SWARM_OR_MULTIDOMAIN_SIGNAL", {e["code"] for e in d_tier["errors"]})
 
 
 if __name__ == "__main__":

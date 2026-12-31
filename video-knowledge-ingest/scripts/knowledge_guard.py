@@ -15,7 +15,9 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -23,9 +25,11 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import unquote
 
 if sys.version_info < (3, 12):
@@ -726,6 +730,135 @@ def _extract_source_tokens(raw_value: str) -> set[str]:
     return tokens
 
 
+@contextmanager
+def _ledger_file_lock(root: Path, *, wait_sec: float = 15.0) -> Iterator[Path]:
+    lock_path = root / ".agents" / ".video-triage-ledger.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(1.0, float(wait_sec))
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            os.write(fd, f"pid={os.getpid()} ts={time.time():.3f}\n".encode("utf-8"))
+            break
+        except FileExistsError:
+            try:
+                if (time.time() - lock_path.stat().st_mtime) > 120.0:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out acquiring lock: {lock_path}")
+            time.sleep(0.03)
+    try:
+        yield lock_path
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _atomic_write_json_fsync(path: Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    try:
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _resolve_repo_state_dir(repo_root: Path, explicit: str = "") -> Path:
+    if explicit and explicit.strip():
+        return Path(explicit).expanduser().resolve()
+    env_s = (os.environ.get("SOHO_STATE_DIR") or "").strip()
+    if env_s:
+        return Path(env_s).expanduser().resolve()
+    gov_yaml = repo_root / ".agent-governor" / "governor.yaml"
+    share_wt = True
+    state_rel = ".soho-state"
+    if gov_yaml.is_file():
+        try:
+            in_proj = False
+            for raw in gov_yaml.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
+                s = raw.strip()
+                if not s or s.startswith("#"):
+                    continue
+                if not raw.startswith((" ", "\t")):
+                    in_proj = s.startswith("project:")
+                    continue
+                if not in_proj:
+                    continue
+                if s.startswith("share_state_across_worktrees:"):
+                    v = s.split(":", 1)[1].strip().strip("'\"").lower()
+                    if v in {"false", "0", "no", "off"}:
+                        share_wt = False
+                elif s.startswith("state_dir:"):
+                    v = s.split(":", 1)[1].strip().strip("'\"")
+                    if v:
+                        state_rel = v
+        except OSError:
+            pass
+    p_rel = Path(state_rel)
+    if not share_wt:
+        return (p_rel if p_rel.is_absolute() else (repo_root / p_rel)).resolve()
+    return (p_rel if p_rel.is_absolute() else (repo_root / p_rel)).resolve()
+
+
+def _load_repo_a9_gate(repo_root: Path) -> Any | None:
+    gate_path = repo_root / "scripts" / "alignment" / "a9_evidence_gate.py"
+    if not gate_path.is_file():
+        return None
+    scripts_dir = str((repo_root / "scripts").resolve())
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    mod_name = f"_pb_a9_gate_{hashlib.sha1(str(gate_path.resolve()).encode('utf-8')).hexdigest()[:10]}"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, gate_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _discover_bundle_id_for_handoff(
+    repo_root: Path,
+    report_path: Path | None,
+    explicit_bundle_id: str = "",
+) -> str:
+    if explicit_bundle_id and explicit_bundle_id.strip():
+        return explicit_bundle_id.strip()
+    if report_path is not None:
+        for cand_dir in (report_path.resolve().parent, report_path.resolve().parent.parent):
+            mfile = cand_dir / "manifest.json"
+            if mfile.is_file():
+                try:
+                    mobj = json.loads(_read_utf8(mfile))
+                    if isinstance(mobj, dict) and str(mobj.get("bundle_id") or "").strip():
+                        return str(mobj["bundle_id"]).strip()
+                except (OSError, json.JSONDecodeError):
+                    pass
+        return report_path.resolve().parent.name or "default"
+    return "default"
+
+
 def cmd_triage_ledger(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     ledger_path = root / ".agents" / ".video-triage-ledger.json"
@@ -768,14 +901,46 @@ def cmd_triage_ledger(args: argparse.Namespace) -> int:
         topic_val = (getattr(args, "topic", "") or "").strip()
         if topic_val:
             entry_obj["topic"] = topic_val
+        bundle_val = (getattr(args, "bundle_id", "") or "").strip()
         entries[key] = entry_obj
+        a9_synced = False
         if not args.dry_run:
-            ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            ledger_path.write_text(
-                json.dumps({"version": 1, "entries": entries}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        payload = {"ok": True, "action": "record", "source_id": key, "entry": entries[key], "ledger": str(ledger_path), "dry_run": args.dry_run}
+            a9_gate = _load_repo_a9_gate(root)
+            if a9_gate is not None:
+                sdir = _resolve_repo_state_dir(root, getattr(args, "state_dir", "") or "")
+                a9_gate.record_a9_triage_entry(
+                    root,
+                    sdir,
+                    source_id=key,
+                    status=args.status,
+                    title=entry_obj["title"],
+                    topic=topic_val,
+                    reason=entry_obj["reason"],
+                    bundle_id=bundle_val,
+                    updated_at=today_val.isoformat(),
+                )
+                a9_synced = True
+            else:
+                with _ledger_file_lock(root):
+                    cur_entries: dict[str, Any] = {}
+                    if ledger_path.is_file():
+                        try:
+                            cur_loaded = json.loads(_read_utf8(ledger_path))
+                            if isinstance(cur_loaded, dict) and isinstance(cur_loaded.get("entries"), dict):
+                                cur_entries = cur_loaded["entries"]
+                        except (OSError, json.JSONDecodeError):
+                            cur_entries = {}
+                    cur_entries[key] = entry_obj
+                    _atomic_write_json_fsync(ledger_path, {"version": 1, "entries": cur_entries})
+        payload = {
+            "ok": True,
+            "action": "record",
+            "source_id": key,
+            "entry": entries[key],
+            "ledger": str(ledger_path),
+            "a9_db_synced": a9_synced,
+            "dry_run": args.dry_run,
+        }
         return _emit(payload, [f"[triage-ledger] recorded {key} status={args.status} ({today_val.isoformat()})"], args.json, 0)
 
     if args.action == "filter":
@@ -860,8 +1025,8 @@ def cmd_triage_ledger(args: argparse.Namespace) -> int:
                 pass
         kept[k] = v
     if pruned and not args.dry_run:
-        ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        ledger_path.write_text(json.dumps({"version": 1, "entries": kept}, ensure_ascii=False, indent=2), encoding="utf-8")
+        with _ledger_file_lock(root):
+            _atomic_write_json_fsync(ledger_path, {"version": 1, "entries": kept})
     payload = {"ok": True, "action": "prune", "pruned_count": len(pruned), "pruned": pruned, "remaining": len(kept), "dry_run": args.dry_run}
     return _emit(payload, [f"[triage-ledger] pruned={len(pruned)} (skipped > {args.older_than_days}d) | remaining={len(kept)}"], args.json, 0)
 
@@ -2607,9 +2772,70 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
                     "detail": sw_err,
                 })
 
+    a9_closure_eval: dict[str, Any] | None = None
+    a9_shadow_eval: dict[str, Any] | None = None
+    a9_gate_active = False
+
     require_swarm = bool(getattr(args, "require_swarm", False))
     min_l2_for_swarm = int(getattr(args, "min_l2_for_swarm", 3))
     if getattr(args, "require_deep", False) and not has_valid_no_gap_reason:
+        # Resolve A9 deep-evidence gate if repo has A9 governance enabled
+        eff_root = Path(args.repo_root).resolve() if args.repo_root else None
+        if eff_root is None and report_path is not None:
+            for parent in (report_path.resolve().parent, *report_path.resolve().parent.parents):
+                if (parent / ".git").exists() or (parent / ".agents").is_dir():
+                    eff_root = parent
+                    break
+        a9_gate = _load_repo_a9_gate(eff_root) if eff_root is not None else None
+        a9_enforced_pass = False
+        a9_tactical_mode = False
+        if a9_gate is not None and eff_root is not None:
+            a9_gate_active = True
+            sdir = _resolve_repo_state_dir(eff_root, getattr(args, "state_dir", "") or "")
+            a9_pol = a9_gate.get_a9_policy(state_dir=sdir)
+            pilot_mode = (getattr(args, "pilot_mode", "") or a9_pol["a9_pilot_mode"]).strip().lower()
+            p_active = (getattr(args, "policy_version", "") or a9_pol["active_policy_version"]).strip()
+            bundle_id = _discover_bundle_id_for_handoff(
+                eff_root,
+                report_path,
+                getattr(args, "bundle_id", "") or "",
+            )
+            ev = a9_gate.evaluate_learning_closure(
+                bundle_id,
+                p_active,
+                repo_root=eff_root,
+                state_dir=sdir,
+            )
+            a9_closure_eval = ev
+            if pilot_mode == "shadow":
+                a9_shadow_eval = {
+                    "mode": "shadow",
+                    "bundle_id": bundle_id,
+                    "would_pass": bool(ev.get("closure_complete")),
+                    "decision_valid": bool(ev.get("decision_valid")),
+                    "projection_synced": bool(ev.get("projection_synced")),
+                    "error_code": str(ev.get("error_code") or ""),
+                    "error": str(ev.get("error") or ""),
+                }
+                a9_gate.append_shadow_event(
+                    sdir,
+                    {
+                        "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "action": "check-handoff",
+                        **a9_shadow_eval,
+                    },
+                )
+            elif pilot_mode == "enforce":
+                if ev.get("closure_complete"):
+                    a9_enforced_pass = True
+                    a9_tactical_mode = str(ev.get("applicability_mode") or "") == "tactical_zero_external_shard"
+                else:
+                    errors.append({
+                        "code": str(ev.get("error_code") or "MISSING_A9_COMMITTED_DECISION"),
+                        "location": location_label,
+                        "detail": str(ev.get("error") or "A9 deep-evidence closure incomplete (DECISION_VALID and PROJECTION_SYNCED both required)."),
+                    })
+
         scope_text = buckets.get("active_push", "") or check_text
         if not (_DEEP_CORE_TRACK_RE.search(scope_text) and _DEEP_EXPLORE_TRACK_RE.search(scope_text)):
             errors.append({
@@ -2618,9 +2844,6 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
                 "detail": "--require-deep requires explicit dual-track actions (`主营提效轨` + `全域探索与行动轨`, or `Core Track` + `Exploration Track`) in the Gap Fixes & Experiments bucket.",
             })
         has_swarm_exec = bool(_DEEP_SWARM_EXEC_RE.search(check_text)) or bool(swarm_evidence and swarm_evidence.get("summary_ok"))
-        has_atomic_card_deliverable = any(
-            rel.startswith(("playbooks/cards/", "evals/")) for rel in verified_non_l2_deliverables
-        )
         has_single_escape = bool(_SINGLE_DOMAIN_ESCAPE_RE.search(check_text))
         domain_hit_count = sum(1 for pat in _FIVE_DOMAIN_HITS_RE if pat.search(check_text))
         is_batch_learning = len(verified_l2_study_links) >= min_l2_for_swarm
@@ -2633,22 +2856,21 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
                         "location": location_label,
                         "detail": "--require-swarm requires verified `--swarm-dir` disk evidence or concrete external Swarm + cross-model Red-Team execution (no `单域说明` bypass).",
                     })
-        elif has_atomic_card_deliverable:
-            # Tiered v2 closure: tactical/negotiation/risk lessons distilled into verified atomic cards
-            # (`playbooks/cards/`) or regression evals (`evals/`) close cleanly without forcing a heavy 5-way Swarm.
+        elif a9_enforced_pass:
+            # Gate A9 authoritative closure (`DECISION_VALID ∧ PROJECTION_SYNCED`) verified both standard and tactical_zero_external_shard modes.
             pass
         elif is_batch_learning and has_single_escape and not (swarm_evidence and swarm_evidence.get("deliverable_md_count", 0) > 0):
             errors.append({
                 "code": "BATCH_SWARM_REQUIRED",
                 "location": location_label,
-                "detail": f"Batch learning with >={min_l2_for_swarm} L2 study docs ({len(verified_l2_study_links)} linked) cannot bypass Stage-2 external Swarm via `单域说明`/`SINGLE_DOMAIN_REASON`; dispatch external `agent-scheduler` Swarm + cross-model Red-Team and pass `--swarm-dir` or link verified atomic cards / deliverables.",
+                "detail": f"Batch learning with >={min_l2_for_swarm} L2 study docs ({len(verified_l2_study_links)} linked) cannot bypass Stage-2 external Swarm or A9 closure via `单域说明`/`SINGLE_DOMAIN_REASON` or single atomic card.",
             })
         elif not has_swarm_exec:
             if not (has_single_escape and domain_hit_count >= 2):
                 errors.append({
                     "code": "MISSING_SWARM_OR_MULTIDOMAIN_SIGNAL",
                     "location": location_label,
-                    "detail": "--require-deep requires verified `playbooks/cards/` atomic card deliverables, concrete Swarm/cross-model Red-Team execution, or a grounded `SINGLE_DOMAIN_REASON`/`单域说明` after scanning >=2 domains.",
+                    "detail": "--require-deep requires verified Gate A9 closure (`close-learning-a9`), concrete Swarm/cross-model Red-Team execution, or a grounded `SINGLE_DOMAIN_REASON`/`单域说明` after scanning >=2 domains (single-card shortcut removed).",
                 })
         elif has_single_escape and _LAZY_STAGE_EXCUSE_RE.search(check_text) and not (swarm_evidence and swarm_evidence.get("deliverable_md_count", 0) > 0):
             errors.append({
@@ -2660,7 +2882,7 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
         has_real_deliverable = bool(verified_non_l2_deliverables) or bool(
             swarm_evidence and swarm_evidence.get("deliverable_md_count", 0) > 0
         )
-        if args.repo_root and not has_real_deliverable:
+        if args.repo_root and not has_real_deliverable and not a9_enforced_pass:
             errors.append({
                 "code": "MISSING_VERIFIABLE_DELIVERABLE",
                 "location": location_label,
@@ -2668,7 +2890,7 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
             })
 
     ok = len(errors) == 0
-    if ok:
+    if ok and not a9_gate_active:
         receipt_root = Path(args.repo_root).resolve() if args.repo_root else None
         if receipt_root is None and args.report:
             cand_root = Path(args.report).resolve().parent
@@ -2680,6 +2902,7 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
             _write_handoff_receipt(
                 receipt_root,
                 require_deep=bool(getattr(args, "require_deep", False)),
+                topic_key=getattr(args, "bundle_id", "") or "default",
             )
     remedies = [f"{e['location']}: {e['detail']}" for e in errors]
     lines = [
@@ -2689,21 +2912,21 @@ def cmd_check_handoff(args: argparse.Namespace) -> int:
         lines.append(f"  [ERROR] ({e['code']}) {e['location']}: {e['detail']}")
     for w in warnings:
         lines.append(f"  [WARN ] ({w['code']}) {w['location']}: {w['detail']}")
-    return _emit(
-        {
-            "ok": ok,
-            "buckets_found": sorted(buckets.keys()),
-            "verified_deliverables": verified_non_l2_deliverables,
-            "l2_study_links_count": len(verified_l2_study_links),
-            "swarm_evidence": swarm_evidence,
-            "errors": errors,
-            "warnings": warnings,
-            "remedies": remedies,
-        },
-        lines,
-        args.json,
-        0 if ok else 1,
-    )
+    out_payload: dict[str, Any] = {
+        "ok": ok,
+        "buckets_found": sorted(buckets.keys()),
+        "verified_deliverables": verified_non_l2_deliverables,
+        "l2_study_links_count": len(verified_l2_study_links),
+        "swarm_evidence": swarm_evidence,
+        "errors": errors,
+        "warnings": warnings,
+        "remedies": remedies,
+    }
+    if a9_closure_eval is not None:
+        out_payload["a9_closure"] = a9_closure_eval
+    if a9_shadow_eval is not None:
+        out_payload["a9_shadow"] = a9_shadow_eval
+    return _emit(out_payload, lines, args.json, 0 if ok else 1)
 
 
 def _is_learning_artifact_path(rel_path: str) -> bool:
@@ -2959,7 +3182,7 @@ def _handoff_receipt_path(root: Path) -> Path:
     return root / ".agents" / ".handoff-verified.json"
 
 
-def _write_handoff_receipt(root: Path, *, require_deep: bool) -> None:
+def _write_handoff_receipt(root: Path, *, require_deep: bool, topic_key: str = "default") -> None:
     agents_dir = root / ".agents"
     if not agents_dir.is_dir():
         return
@@ -2976,8 +3199,17 @@ def _write_handoff_receipt(root: Path, *, require_deep: bool) -> None:
         p for p in dirty_learning
         if p.lower().endswith(".md") and Path(p).name.lower() != "readme.md" and "排期表" not in p
     ]
-    receipt = {
-        "schema_version": 1,
+    rpath = _handoff_receipt_path(root)
+    topics: dict[str, Any] = {}
+    if rpath.is_file():
+        try:
+            existing = json.loads(rpath.read_text(encoding="utf-8"))
+            if isinstance(existing, dict) and int(existing.get("schema_version") or 0) == 2 and isinstance(existing.get("topics"), dict):
+                topics = dict(existing["topics"])
+        except (OSError, json.JSONDecodeError):
+            topics = {}
+    slot_key = (topic_key or "default").strip() or "default"
+    topics[slot_key] = {
         "fingerprint": _compute_dirty_learning_fingerprint(root, dirty_learning),
         "dirty_count": len(dirty_learning),
         "dirty_l2_count": len(dirty_l2_docs),
@@ -2985,10 +3217,8 @@ def _write_handoff_receipt(root: Path, *, require_deep: bool) -> None:
         "verified_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     try:
-        _handoff_receipt_path(root).write_text(
-            json.dumps(receipt, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        with _ledger_file_lock(root):
+            _atomic_write_json_fsync(rpath, {"schema_version": 2, "topics": topics})
     except OSError:
         pass
 
@@ -3001,36 +3231,20 @@ def _receipt_matches_dirty_learning(root: Path, dirty_learning: list[str], *, di
         data = json.loads(rpath.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or int(data.get("schema_version") or 0) != 2:
         return False
-    if dirty_l2_count >= 2 and not data.get("require_deep"):
+    topics = data.get("topics")
+    if not isinstance(topics, dict) or not topics:
         return False
     expected_fp = _compute_dirty_learning_fingerprint(root, dirty_learning)
-    return data.get("fingerprint") == expected_fp
-
-
-def _turn_already_verified_handoff(payload: dict[str, Any], *, dirty_l2_count: int = 0) -> bool:
-    tail = _read_transcript_tail(payload, max_bytes=65536)
-    if tail is None:
-        return False
-    last_input = payload.get("lastUserInput") or payload.get("prompt")
-    if isinstance(last_input, str) and len(last_input.strip()) >= 6:
-        idx = tail.rfind(last_input.strip()[:48])
-        if idx != -1:
-            tail = tail[idx:]
-    # Allow clean intermediate pause when an external Swarm was dispatched in this turn
-    if "agent-scheduler once add" in tail and ("dispatched_via_tick" in tail or '"ok": true' in tail):
-        return True
-    if "check-handoff" not in tail:
-        return False
-    # Inspect text after the last check-handoff invocation; a failed check never unlocks stop.
-    after_last = tail[tail.rfind("check-handoff") :]
-    if '"ok": false' in after_last or "[check-handoff] FAIL" in after_last:
-        return False
-    if dirty_l2_count >= 2:
-        if "--require-deep" not in after_last:
-            return False
-    return True
+    for slot in topics.values():
+        if not isinstance(slot, dict):
+            continue
+        if dirty_l2_count >= 2 and not slot.get("require_deep"):
+            continue
+        if slot.get("fingerprint") == expected_fp:
+            return True
+    return False
 
 
 def _parse_yaml_frontmatter_and_body(text: str) -> tuple[dict[str, Any] | None, str, str | None]:
@@ -3398,7 +3612,7 @@ def cmd_check_cards(args: argparse.Namespace) -> int:
 
 
 def cmd_hook_stop(args: argparse.Namespace) -> int:
-    """Dual-host Stop hook (Antigravity + Claude Code): fail-open on errors, guard learning edits until check-handoff runs."""
+    """Dual-host Stop hook (Antigravity + Claude Code): authoritative A9 closure check (no conversation-text bypass)."""
     if args.dry_run_payload:
         raw_stdin = _read_utf8(Path(args.dry_run_payload))
     else:
@@ -3410,6 +3624,7 @@ def cmd_hook_stop(args: argparse.Namespace) -> int:
     if not isinstance(payload, dict):
         payload = {}
 
+    # Preserve native single-turn anti-loop & non-normal termination escape
     if payload.get("continuationActive") or payload.get("stop_hook_active"):
         print("{}")
         return 0
@@ -3429,9 +3644,45 @@ def cmd_hook_stop(args: argparse.Namespace) -> int:
         print("{}")
         return 0
 
+    is_claude = "hook_event_name" in payload and "hookEventName" not in payload
+    decision_key = "block" if is_claude else "continue"
+
+    # Authoritative Gate A9 path: query outreach.db `CLOSURE_COMPLETE := DECISION_VALID ∧ PROJECTION_SYNCED`
+    a9_gate = _load_repo_a9_gate(root)
+    if a9_gate is not None:
+        sdir = _resolve_repo_state_dir(root, getattr(args, "state_dir", "") or "")
+        a9_pol = a9_gate.get_a9_policy(state_dir=sdir)
+        ws = a9_gate.evaluate_workspace_learning_closure(
+            repo_root=root,
+            state_dir=sdir,
+            active_policy_version=a9_pol["active_policy_version"],
+        )
+        if not ws.get("ok"):
+            ecode = str(ws.get("error_code") or "MISSING_A9_COMMITTED_DECISION")
+            reason = (
+                f"[A9:{ecode}] 检测到未结案的精学债务或派生投影异常（不采信孤立 .handoff-verified.json 或对话文本）。"
+                "请完成 `freeze-pack` → 异家族隔离 `review-pack` → `close-learning-a9`（或运行 `outreach_state.py reconcile --apply` 修复派生）后再结束。"
+            )
+            print(json.dumps({"decision": decision_key, "reason": reason}, ensure_ascii=False))
+            return 0
+        # All DB bundles & triage entries are CLOSURE_COMPLETE (or zero learning debt exists).
+        print("{}")
+        return 0
+
+    # Standalone repo fallback (no scripts/alignment/a9_evidence_gate.py):
     if not ((root / "视频学习").is_dir() or (root / ".agents" / ".video-triage-ledger.json").is_file()):
         print("{}")
         return 0
+
+    # Fail-closed on corrupt derived JSON files
+    for derived_p in (root / ".agents" / ".video-triage-ledger.json", _handoff_receipt_path(root)):
+        if derived_p.is_file():
+            try:
+                json.loads(derived_p.read_text(encoding="utf-8-sig"))
+            except (OSError, json.JSONDecodeError):
+                reason = f"[CORRUPT_DERIVED_PROJECTION] 派生文件 `{derived_p.name}` 损坏，禁止放行。"
+                print(json.dumps({"decision": decision_key, "reason": reason}, ensure_ascii=False))
+                return 0
 
     rc, git_out, _ = _run_cmd(
         ["git", "-c", "core.quotepath=false", "-C", str(root), "status", "--porcelain", "-uall"],
@@ -3446,7 +3697,6 @@ def cmd_hook_stop(args: argparse.Namespace) -> int:
         print("{}")
         return 0
 
-    # 1. Session-scoped guard: ignore dirty learning files produced by other parallel sessions.
     if _session_touched_learning_artifacts(payload) is False:
         print("{}")
         return 0
@@ -3455,29 +3705,20 @@ def cmd_hook_stop(args: argparse.Namespace) -> int:
         p for p in dirty_learning
         if p.lower().endswith(".md") and Path(p).name.lower() != "readme.md" and "排期表" not in p
     ]
-    # 2. Current-turn verification (check-handoff or dispatched Swarm).
-    if _turn_already_verified_handoff(payload, dirty_l2_count=len(dirty_l2_docs)):
-        print("{}")
-        return 0
-
-    # 3. Workspace-level verified-handoff receipt (same dirty file fingerprint already passed check-handoff).
     if _receipt_matches_dirty_learning(root, dirty_learning, dirty_l2_count=len(dirty_l2_docs)):
         print("{}")
         return 0
 
     extra_deep = (
-        "（本轮含 >=2 篇 L2 入库，必须加 `--require-deep` 并完成 5 大类扫描或通过 `agent-scheduler once add` 派发外部并发 Swarm + 异模型红队）"
+        "（本轮含 >=2 篇 L2 入库，必须加 `--require-deep` 并完成阶段二实证闭环）"
         if len(dirty_l2_docs) >= 2
         else ""
     )
     reason = (
-        f"检测到知识入库改动（{', '.join(dirty_learning[:3])}），但本轮尚未跑通 `knowledge-guard check-handoff` 收口门禁{extra_deep}。"
-        "请先对照实时项目状态与在途队列、同步核查 `prompts/` 与项目技能/脚本等实际执行栈，写出四栏交账"
-        "（已顺手落地 / 当下查漏补缺与探索小实验 / 已备好待触发 / 需老板拍板）并跑通 `knowledge-guard check-handoff --require-deep` 后再结束。"
+        f"检测到知识入库改动（{', '.join(dirty_learning[:3])}），但本轮尚未跑通 `knowledge-guard check-handoff` 收口门禁{extra_deep}（已废除对话文本放行）。"
+        "请先完成四栏交账与阶段二实证并跑通 `knowledge-guard check-handoff --require-deep` 后再结束。"
     )
-    is_claude = "hook_event_name" in payload and "hookEventName" not in payload
-    out_obj = {"decision": "block" if is_claude else "continue", "reason": reason}
-    print(json.dumps(out_obj, ensure_ascii=False))
+    print(json.dumps({"decision": decision_key, "reason": reason}, ensure_ascii=False))
     return 0
 
 
@@ -3541,6 +3782,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--older-than-days", type=int, default=365, help="Prune 'skipped' records older than N days")
     p_tr.add_argument("--limit", type=int, default=20, help="Max entries to show in list (default: 20)")
     p_tr.add_argument("--today", help="Override YYYY-MM-DD date for deterministic pruning/recording")
+    p_tr.add_argument("--bundle-id", default="", help="Optional A9 bundle_id to associate with this triage entry")
+    p_tr.add_argument("--state-dir", default="", help="Optional override for A9 state directory")
     p_tr.add_argument("--dry-run", action="store_true", help="Preview changes without modifying ledger")
     p_tr.add_argument("--json", action="store_true", help="Emit JSON output")
     p_tr.set_defaults(func=cmd_triage_ledger)
@@ -3653,11 +3896,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum linked L2 study docs in a handoff that triggers mandatory Swarm under --require-deep (default: 3)",
     )
     p_ho.add_argument("--emit-template", choices=["zh", "en"], help="Print a compliant 4-bucket handoff template and exit")
+    p_ho.add_argument("--bundle-id", default="", help="Optional A9 bundle_id for authoritative closure verification")
+    p_ho.add_argument("--state-dir", default="", help="Optional override for A9 state directory")
+    p_ho.add_argument("--pilot-mode", default="", help="Optional override for A9 pilot mode (shadow|enforce|off)")
+    p_ho.add_argument("--policy-version", default="", help="Optional override for active A9 policy_version")
     p_ho.add_argument("--json", action="store_true", help="Emit JSON output")
     p_ho.set_defaults(func=cmd_check_handoff)
 
     p_hs = sub.add_parser("hook-stop", help="Dual-host Stop hook entrypoint reading JSON on stdin")
     p_hs.add_argument("--dry-run-payload", help="Optional JSON file path to simulate stdin payload")
+    p_hs.add_argument("--state-dir", default="", help="Optional override for A9 state directory")
     p_hs.set_defaults(func=cmd_hook_stop)
 
     return parser
