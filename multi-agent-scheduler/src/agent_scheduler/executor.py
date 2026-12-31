@@ -56,17 +56,25 @@ def check_output_contract(payload: dict[str, Any] | None, contract: dict[str, An
     return [f"Missing required key '{k}' in output JSON" for k in (contract.get("required_keys") or []) if k not in payload]
 
 
+def _extract_valid_contract_bytes(output_path: Path, output_contract: dict[str, Any] | None) -> tuple[bytes, dict[str, Any] | None]:
+    try:
+        raw = output_path.read_bytes()
+    except OSError:
+        return b"", None
+    if not raw:
+        return b"", None
+    parsed = extract_json_output(output_path, "")
+    if isinstance(parsed, dict) and not check_output_contract(parsed, output_contract):
+        return raw, parsed
+    return raw, None
+
+
 def _acquire_agent_slot(
     store: SchedulerStore, agent_name: str, max_concurrency: int, owner_run_id: str, wait_seconds: float,
     ttl_seconds: int, *, priority: str = "normal", reserved_realtime_slots: int = 1, now_utc: dt.datetime | None = None,
 ) -> tuple[str, int]:
     total, res_rt, prio = max(1, int(max_concurrency)), max(0, int(reserved_realtime_slots)), str(priority or "normal").strip().lower()
-    if prio == "background_batch" and total > 1 and res_rt > 0:
-        slot_indices = list(range(max(1, total - res_rt)))
-    elif prio == "realtime":
-        slot_indices = list(reversed(range(total)))
-    else:
-        slot_indices = list(range(total))
+    slot_indices = list(range(max(1, total - res_rt))) if (prio == "background_batch" and total > 1 and res_rt > 0) else (list(reversed(range(total))) if prio == "realtime" else list(range(total)))
     deadline = time.monotonic() + max(0.0, float(wait_seconds))
     while True:
         for idx in slot_indices:
@@ -88,7 +96,7 @@ def execute_tier_step(
     kind: str = "agent", allow_timeout_recovery: bool = False, idle_timeout_seconds: int | None = None,
     liveness: dict[str, Any] | None = None, watch_paths: list[str | Path] | tuple[Path, ...] | None = None,
     max_cost_usd: float = 0.0, renew_locks: list[str] | None = None,
-    renew_lock_leases: list[tuple[str, int]] | None = None, extra_renew_fn: Callable[[], bool] | None = None,
+    renew_lock_leases: list[tuple[str, int]] | None = None, extra_renew_fn: Callable[[], Any] | None = None,
     abort_failover_check: Callable[[], str] | None = None, progress_callback: Callable[[str], None] | None = None,
     allow_elite: bool | None = None, budget_scope_id: str = "", priority: str = "normal",
     parent_deadline_utc: dt.datetime | None = None, input_fingerprint: str = "",
@@ -128,6 +136,8 @@ def execute_tier_step(
     loop_rep, loop_err = int(rt_cfg.get("loop_repeat_threshold", 4)), int(rt_cfg.get("loop_error_threshold", 6))
     attempts_log: list[dict[str, Any]] = []
     error_parts: list[str] = []
+    prev_att_dir, prev_was_lease_lost = None, False
+    last_valid_snap: tuple[bytes, dict[str, Any]] | None = None
     all_breaker_open = bool(candidates) and all(
         store.is_breaker_open(str(c["agent"]).strip().lower(), resolve_model_alias(machine_cfg, str(c["model"]).strip()), now_utc=now_utc) is not None
         for c in candidates
@@ -263,8 +273,10 @@ def execute_tier_step(
                 for rl in renew_locks or []:
                     if not store.renew_lock(rl, run_id, ttl_seconds=300):
                         ok_all = False
-                if callable(extra_renew_fn) and not extra_renew_fn():
-                    ok_all = False
+                if callable(extra_renew_fn):
+                    rv = extra_renew_fn()
+                    if (isinstance(rv, dict) and not bool(rv.get("ok", True))) or (not isinstance(rv, dict) and rv is False):
+                        ok_all = False
             except Exception:
                 ok_all = False
             if not ok_all:
@@ -274,6 +286,13 @@ def execute_tier_step(
 
         try:
             if ws.output_path.is_file():
+                if prev_att_dir is not None and not prev_was_lease_lost:
+                    raw_prev, prev_parsed = _extract_valid_contract_bytes(ws.output_path, output_contract)
+                    if raw_prev:
+                        prev_att_dir.mkdir(parents=True, exist_ok=True)
+                        (prev_att_dir / "partial-output.json").write_bytes(raw_prev)
+                        if prev_parsed is not None:
+                            last_valid_snap = (raw_prev, prev_parsed)
                 ws.output_path.unlink()
             safe_step = re.sub(r"[^A-Za-z0-9._-]+", "_", step_id).strip("_") or "step"
             att_dir = ws.run_dir / f"attempt-{safe_step}-{retry_index}-{seq}"
@@ -300,12 +319,14 @@ def execute_tier_step(
         finally:
             store.release_lock(slot_lock, slot_owner, lease_epoch=slot_epoch)
 
+        prev_att_dir = att_dir
+        prev_was_lease_lost = bool(lease_lost[0] or res.error_kind == "lease_lost")
         recovered_after_timeout = False
         if lease_lost[0] or res.error_kind == "lease_lost":
             payload = None
         elif res.ok:
             payload = extract_json_output(ws.output_path, res.output_text)
-        elif allow_timeout_recovery and res.error_kind == "timeout" and ws.output_path.is_file():
+        elif allow_timeout_recovery and res.error_kind in ("timeout", "lease_expired") and ws.output_path.is_file():
             salvaged = extract_json_output(ws.output_path, "")
             recovered_after_timeout = isinstance(salvaged, dict) and not check_output_contract(salvaged, output_contract)
             payload = salvaged if recovered_after_timeout else None
@@ -314,7 +335,7 @@ def execute_tier_step(
 
         contract_errs = check_output_contract(payload, output_contract) if ((res.ok or recovered_after_timeout) and not lease_lost[0]) else []
         att_ok = (res.ok or recovered_after_timeout) and (not contract_errs) and (not lease_lost[0])
-        rec_msg = f"recovered valid OUTPUT_PATH JSON after {res.elapsed_seconds:.0f}s timeout"
+        rec_msg = f"recovered valid OUTPUT_PATH JSON after {res.elapsed_seconds:.0f}s {res.error_kind}"
         if lease_lost[0] or res.error_kind == "lease_lost":
             err_kind, raw_err, rc_eff = "lease_lost", (res.raw_error or "lost slot or business claim lease"), -10
         elif recovered_after_timeout:
@@ -351,17 +372,12 @@ def execute_tier_step(
         })
         if att_ok:
             st_status = "needs_human" if (isinstance(payload, dict) and str(payload.get("status") or "").upper() == "NEEDS_HUMAN") else "succeeded"
-            store.finish_step_run(
-                step_run_id, status=st_status, output_path=str(ws.output_path) if ws.output_path.is_file() else "",
-                elapsed_seconds=time.monotonic() - t_step, adopted_attempt_id=attempt_id,
-                adopted_family=cand_family, output_sha256=out_sha, now_utc=now_utc,
-            )
-            usage_tot = {k: (round(sum(float(a.get(k) or 0) for a in attempts_log), 6) if k == "est_cost_usd" else sum(int(a.get(k) or 0) for a in attempts_log)) for k in ("input_tokens", "output_tokens", "cache_read_tokens", "est_cost_usd")}
+            store.finish_step_run(step_run_id, status=st_status, output_path=str(ws.output_path) if ws.output_path.is_file() else "", elapsed_seconds=time.monotonic() - t_step, adopted_attempt_id=attempt_id, adopted_family=cand_family, output_sha256=out_sha, now_utc=now_utc)
             return {
                 "ok": True, "status": st_status, "recovered_after_timeout": recovered_after_timeout,
                 "step_run_id": step_run_id, "output_sha256": out_sha,
                 "winner": {"attempt_id": attempt_id, "agent": agent_name, "model": resolved_model, "family": cand_family, "effort": effort, "session_id": res.session_id, "cost_pool": cost_pool, "output_sha256": out_sha},
-                "output_text": res.output_text, "output_json": payload, "attempts": attempts_log, "usage": usage_tot,
+                "output_text": res.output_text, "output_json": payload, "attempts": attempts_log, "usage": _sum_usage(attempts_log),
             }
         error_parts.append(f"{agent_name}/{resolved_model}: {raw_err or f'exit={rc_eff}'}")
         if err_kind == "lease_lost":
@@ -385,9 +401,19 @@ def execute_tier_step(
         final_fail_status = "deferred_quota"
     else:
         final_fail_status = "failed"
-    store.finish_step_run(step_run_id, status=final_fail_status, error_summary=joined_err, elapsed_seconds=time.monotonic() - t_step, now_utc=now_utc)
-    usage_tot = {k: (round(sum(float(a.get(k) or 0) for a in attempts_log), 6) if k == "est_cost_usd" else sum(int(a.get(k) or 0) for a in attempts_log)) for k in ("input_tokens", "output_tokens", "cache_read_tokens", "est_cost_usd")}
-    return {"ok": False, "status": final_fail_status, "step_run_id": step_run_id, "error": joined_err, "attempts": attempts_log, "usage": usage_tot}
+    partial_restored = False
+    if final_fail_status != "aborted_lease_lost" and last_valid_snap is not None:
+        _, cur_parsed = _extract_valid_contract_bytes(ws.output_path, output_contract) if ws.output_path.is_file() else (b"", None)
+        if cur_parsed is None:
+            ws.output_path.parent.mkdir(parents=True, exist_ok=True)
+            ws.output_path.write_bytes(last_valid_snap[0])
+            partial_restored = True
+    store.finish_step_run(step_run_id, status=final_fail_status, output_path=str(ws.output_path) if partial_restored else "", error_summary=joined_err, elapsed_seconds=time.monotonic() - t_step, now_utc=now_utc)
+    return {"ok": False, "status": final_fail_status, "step_run_id": step_run_id, "error": joined_err, "attempts": attempts_log, "usage": _sum_usage(attempts_log), "partial_output_restored": partial_restored, "output_json": last_valid_snap[1] if partial_restored else None}
+
+
+def _sum_usage(attempts_log: list[dict[str, Any]]) -> dict[str, Any]:
+    return {k: (round(sum(float(a.get(k) or 0) for a in attempts_log), 6) if k == "est_cost_usd" else sum(int(a.get(k) or 0) for a in attempts_log)) for k in ("input_tokens", "output_tokens", "cache_read_tokens", "est_cost_usd")}
 
 
 def exec_tier(
@@ -403,25 +429,19 @@ def exec_tier(
     concurrency_wait_seconds: float | None = None, allow_timeout_recovery: bool = False,
     abort_failover_check: Callable[[], str] | None = None, allow_elite: bool | None = None,
     budget_scope_id: str = "", priority: str = "normal", parent_deadline_utc: dt.datetime | None = None,
-    extra_renew_fn: Callable[[], bool] | None = None, heartbeat_tick_interval: float = 60.0,
+    extra_renew_fn: Callable[[], Any] | None = None, heartbeat_tick_interval: float = 60.0,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Unified single-step Agent execution primitive (`agent-scheduler exec`)."""
-    m_cfg = load_machine_config(home_dir).data
-    r_cfg = load_repo_config(repo_root).data
-    store = SchedulerStore(home_dir)
-    repo_id = str((r_cfg.get("project") or {}).get("id") or Path(repo_root).name)
-    tz_name = str((r_cfg.get("project") or {}).get("timezone") or "UTC")
+    m_cfg, r_cfg, store = load_machine_config(home_dir).data, load_repo_config(repo_root).data, SchedulerStore(home_dir)
+    repo_id, tz_name = str((r_cfg.get("project") or {}).get("id") or Path(repo_root).name), str((r_cfg.get("project") or {}).get("timezone") or "UTC")
     ws_mode = workspace_mode or str((r_cfg.get("defaults") or {}).get("workspace") or "repo")
     timeout_s = int(timeout_seconds or (m_cfg.get("runtime") or {}).get("default_timeout_seconds", 900))
-    bscope = resolve_budget_scope_id(budget_scope_id, repo_id=repo_id, task_id=task_id)
-    eff_deadline = parent_deadline_utc or resolve_parent_deadline(None, timeout_seconds=0, now_utc=now_utc)
-
+    bscope, eff_deadline = resolve_budget_scope_id(budget_scope_id, repo_id=repo_id, task_id=task_id), (parent_deadline_utc or resolve_parent_deadline(None, timeout_seconds=0, now_utc=now_utc))
     run_id = f"run-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
     ws = prepare_workspace(repo_root=repo_root, run_id=run_id, mode=ws_mode, input_data=input_data, explicit_output_path=explicit_output_path, explicit_cwd=explicit_cwd)
     store.create_run(run_id=run_id, repo_id=repo_id, task_id=task_id, trigger_kind="exec", run_dir=str(ws.run_dir), output_path=str(ws.output_path), artifacts_dir=str(ws.artifacts_dir), budget_scope_id=bscope, now_utc=now_utc)
-    acquired_locks: list[tuple[str, int]] = []
-    t0 = time.monotonic()
+    acquired_locks, t0 = [], time.monotonic()
     try:
         for lname in locks or []:
             if str(priority or "").strip().lower() == "background_batch" and "account-im" in str(lname).lower():
@@ -437,29 +457,12 @@ def exec_tier(
         tier_hint = str(((r_cfg.get("tiers") or {}).get(tier_name) or {}).get("prompt_hint") or "")
         assembled = build_prompt(base_prompt=prompt_text, ws=ws, tier_prompt_hint=tier_hint, preload_skills=preload_skills, output_contract=output_contract, timeout_seconds=timeout_s, now_utc=now_utc, timezone_name=tz_name) if assemble_prompt else prompt_text
         with budget_scope_context(bscope):
-            step_res = execute_tier_step(
-                store=store, machine_cfg=m_cfg, repo_cfg=r_cfg, run_id=run_id, step_id="exec", tier_name=tier_name,
-                prompt_text=assembled, ws=ws, timeout_seconds=timeout_s, forbid_agents=set(forbid_agents or []),
-                forbid_families=set(forbid_families or []), required_mcps=required_mcps, output_contract=output_contract,
-                adapters=adapters, concurrency_wait_seconds=concurrency_wait_seconds, allow_timeout_recovery=allow_timeout_recovery,
-                idle_timeout_seconds=idle_timeout_seconds, liveness=liveness, watch_paths=watch_paths, max_cost_usd=max_cost_usd,
-                renew_lock_leases=acquired_locks, extra_renew_fn=extra_renew_fn, abort_failover_check=abort_failover_check,
-                allow_elite=allow_elite, budget_scope_id=bscope, priority=priority, parent_deadline_utc=eff_deadline,
-                heartbeat_tick_interval=heartbeat_tick_interval, now_utc=now_utc,
-            )
+            step_res = execute_tier_step(store=store, machine_cfg=m_cfg, repo_cfg=r_cfg, run_id=run_id, step_id="exec", tier_name=tier_name, prompt_text=assembled, ws=ws, timeout_seconds=timeout_s, forbid_agents=set(forbid_agents or []), forbid_families=set(forbid_families or []), required_mcps=required_mcps, output_contract=output_contract, adapters=adapters, concurrency_wait_seconds=concurrency_wait_seconds, allow_timeout_recovery=allow_timeout_recovery, idle_timeout_seconds=idle_timeout_seconds, liveness=liveness, watch_paths=watch_paths, max_cost_usd=max_cost_usd, renew_lock_leases=acquired_locks, extra_renew_fn=extra_renew_fn, abort_failover_check=abort_failover_check, allow_elite=allow_elite, budget_scope_id=bscope, priority=priority, parent_deadline_utc=eff_deadline, heartbeat_tick_interval=heartbeat_tick_interval, now_utc=now_utc)
         elapsed, ws_meta = time.monotonic() - t0, finalize_workspace(ws)
         final_status = str(step_res.get("status") or ("succeeded" if step_res["ok"] else "failed"))
         summary = f"winner={step_res['winner']['agent']}/{step_res['winner']['model']}" if step_res["ok"] else str(step_res.get("error") or "failed")
         store.finish_run(run_id, status=final_status, summary=summary, elapsed_seconds=elapsed, now_utc=now_utc)
-        result = {
-            "ok": bool(step_res["ok"]), "run_id": run_id, "repo_id": repo_id, "budget_scope_id": bscope,
-            "status": final_status, "elapsed_seconds": round(elapsed, 3), "run_dir": str(ws.run_dir),
-            "output_path": str(ws.output_path), "artifacts_dir": str(ws.artifacts_dir), "workspace": ws_meta,
-            "winner": step_res.get("winner"), "output_text": step_res.get("output_text", ""), "output_json": step_res.get("output_json"),
-            "usage": step_res.get("usage") or {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "est_cost_usd": 0.0},
-            "summary": summary, "attempts": step_res.get("attempts") or [],
-            "next_action": "Read output_path to review structured results." if step_res["ok"] else "Inspect attempts[].raw_error or rerun with a stronger tier.",
-        }
+        result = {"ok": bool(step_res["ok"]), "run_id": run_id, "repo_id": repo_id, "budget_scope_id": bscope, "status": final_status, "elapsed_seconds": round(elapsed, 3), "run_dir": str(ws.run_dir), "output_path": str(ws.output_path), "artifacts_dir": str(ws.artifacts_dir), "workspace": ws_meta, "winner": step_res.get("winner"), "output_text": step_res.get("output_text", ""), "output_json": step_res.get("output_json"), "usage": step_res.get("usage") or {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "est_cost_usd": 0.0}, "summary": summary, "attempts": step_res.get("attempts") or [], "next_action": "Read output_path to review structured results." if step_res["ok"] else "Inspect attempts[].raw_error or rerun with a stronger tier."}
         write_trace(ws, result)
         return result
     finally:
@@ -478,13 +481,7 @@ def exec_single_prompt(
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     lv = liveness if isinstance(liveness, dict) else {}
-    return exec_tier(
-        repo_root=repo_root, tier_name=tier_name, prompt_text=prompt_text, home_dir=home_dir, task_id=task_id,
-        workspace_mode=workspace, forbid_agents=forbid_agents, forbid_families=forbid_families, required_mcps=required_mcps,
-        output_contract=output_contract, timeout_seconds=int(lv.get("hard_ceiling_sec") or lv.get("soft_lease_sec") or 900),
-        liveness=lv, watch_paths=watch_paths, max_cost_usd=max_cost_usd, assemble_prompt=assemble_prompt, adapters=adapters,
-        allow_elite=allow_elite, budget_scope_id=budget_scope_id, priority=priority, parent_deadline_utc=parent_deadline_utc, now_utc=now_utc,
-    )
+    return exec_tier(repo_root=repo_root, tier_name=tier_name, prompt_text=prompt_text, home_dir=home_dir, task_id=task_id, workspace_mode=workspace, forbid_agents=forbid_agents, forbid_families=forbid_families, required_mcps=required_mcps, output_contract=output_contract, timeout_seconds=int(lv.get("hard_ceiling_sec") or lv.get("soft_lease_sec") or 900), liveness=lv, watch_paths=watch_paths, max_cost_usd=max_cost_usd, assemble_prompt=assemble_prompt, adapters=adapters, allow_elite=allow_elite, budget_scope_id=budget_scope_id, priority=priority, parent_deadline_utc=parent_deadline_utc, now_utc=now_utc)
 
 
 invoke_role_step = exec_single_prompt

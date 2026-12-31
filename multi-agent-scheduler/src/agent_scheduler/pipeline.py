@@ -7,7 +7,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .adapters import AgentAdapter, build_adapters
 from .budget import budget_scope_context, normalize_model_family, resolve_budget_scope_id
@@ -93,42 +93,30 @@ def run_task(
     slot_key: str = "", tier_override: str = "", resume_from: str = "", budget_scope_id: str = "",
     allow_elite: bool | None = None, priority: str = "", parent_deadline_utc: dt.datetime | None = None,
     adapters: dict[str, AgentAdapter] | None = None, concurrency_wait_seconds: float | None = None,
-    now_utc: dt.datetime | None = None,
+    extra_renew_fn: Callable[[], Any] | None = None, heartbeat_tick_interval: float = 60.0, now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    r_cfg = load_repo_config(repo_root).data
     root = Path(repo_root).expanduser().resolve()
-    task_obj = next((t for t in (r_cfg.get("tasks") or []) if t.get("id") == task_id), None)
+    task_obj = next((t for t in (load_repo_config(root).data.get("tasks") or []) if t.get("id") == task_id), None)
     if not isinstance(task_obj, dict):
         raise ValueError(f"Task '{task_id}' not found in {root}/.agent-scheduler/scheduler.yaml")
-    return _execute_task_spec(
-        repo_root=root, task_obj=task_obj, home_dir=home_dir, trigger_kind=trigger_kind, slot_key=slot_key,
-        tier_override=tier_override, resume_from=resume_from, budget_scope_id=budget_scope_id,
-        allow_elite=allow_elite, priority=priority, parent_deadline_utc=parent_deadline_utc,
-        adapters=adapters, concurrency_wait_seconds=concurrency_wait_seconds, now_utc=now_utc,
-    )
+    return _execute_task_spec(repo_root=root, task_obj=task_obj, home_dir=home_dir, trigger_kind=trigger_kind, slot_key=slot_key, tier_override=tier_override, resume_from=resume_from, budget_scope_id=budget_scope_id, allow_elite=allow_elite, priority=priority, parent_deadline_utc=parent_deadline_utc, adapters=adapters, concurrency_wait_seconds=concurrency_wait_seconds, extra_renew_fn=extra_renew_fn, heartbeat_tick_interval=heartbeat_tick_interval, now_utc=now_utc)
 
 
 def run_workflow_spec(
     *, repo_root: str | Path, spec: dict[str, Any], home_dir: str | Path | None = None, trigger_kind: str = "workflow",
     resume_from: str = "", budget_scope_id: str = "", allow_elite: bool | None = None, priority: str = "",
     parent_deadline_utc: dt.datetime | None = None, adapters: dict[str, AgentAdapter] | None = None,
-    concurrency_wait_seconds: float | None = None, now_utc: dt.datetime | None = None,
+    concurrency_wait_seconds: float | None = None, extra_renew_fn: Callable[[], Any] | None = None,
+    heartbeat_tick_interval: float = 60.0, now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     if not isinstance(spec, dict) or not isinstance(spec.get("steps"), list) or not spec["steps"]:
         raise ValueError("Workflow spec must be an object with a non-empty 'steps' list")
     root = Path(repo_root).expanduser().resolve()
-    m_cfg, r_cfg = load_machine_config(home_dir).data, load_repo_config(root).data
-    chk = validate_workflow_spec(spec, repo_root=root, machine_cfg=m_cfg, repo_cfg=r_cfg, adapters=adapters)
+    chk = validate_workflow_spec(spec, repo_root=root, machine_cfg=load_machine_config(home_dir).data, repo_cfg=load_repo_config(root).data, adapters=adapters)
     if not chk["ok"]:
         raise ValueError("Invalid workflow spec: " + "; ".join(chk["errors"]))
-    task_obj = dict(spec)
-    task_obj.setdefault("id", f"wf-{uuid.uuid4().hex[:6]}")
-    return _execute_task_spec(
-        repo_root=root, task_obj=task_obj, home_dir=home_dir, trigger_kind=trigger_kind, slot_key="",
-        tier_override="", resume_from=resume_from, budget_scope_id=budget_scope_id, allow_elite=allow_elite,
-        priority=priority, parent_deadline_utc=parent_deadline_utc, adapters=adapters,
-        concurrency_wait_seconds=concurrency_wait_seconds, now_utc=now_utc,
-    )
+    task_obj = {**spec, "id": spec.get("id") or f"wf-{uuid.uuid4().hex[:6]}"}
+    return _execute_task_spec(repo_root=root, task_obj=task_obj, home_dir=home_dir, trigger_kind=trigger_kind, slot_key="", tier_override="", resume_from=resume_from, budget_scope_id=budget_scope_id, allow_elite=allow_elite, priority=priority, parent_deadline_utc=parent_deadline_utc, adapters=adapters, concurrency_wait_seconds=concurrency_wait_seconds, extra_renew_fn=extra_renew_fn, heartbeat_tick_interval=heartbeat_tick_interval, now_utc=now_utc)
 
 
 def _execute_task_spec(
@@ -136,6 +124,7 @@ def _execute_task_spec(
     slot_key: str = "", tier_override: str = "", resume_from: str = "", budget_scope_id: str = "",
     allow_elite: bool | None = None, priority: str = "", parent_deadline_utc: dt.datetime | None = None,
     adapters: dict[str, AgentAdapter] | None = None, concurrency_wait_seconds: float | None = None,
+    extra_renew_fn: Callable[[], Any] | None = None, heartbeat_tick_interval: float = 60.0,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     m_cfg, r_cfg, store, root = load_machine_config(home_dir).data, load_repo_config(repo_root).data, SchedulerStore(home_dir), repo_root
@@ -259,6 +248,10 @@ def _execute_task_spec(
                     if kind in ("agent", "review"):
                         last_agent_step = step
                     step_hashes[sid] = out_sha
+                    snap_out_p = step_outputs.get(sid)
+                    eff_out_p = str(snap_out_p) if (snap_out_p and snap_out_p.is_file()) else (str(ws.output_path) if ws.output_path.is_file() else "")
+                    srid_res = store.create_step_run(run_id=run_id, step_id=sid, kind=kind, tier_used=str(pst.get("tier_used") or step.get("tier") or default_tier or ""), input_fingerprint=cur_fp, now_utc=now_utc)
+                    store.finish_step_run(srid_res, status="succeeded", output_path=eff_out_p, adopted_family=",".join(prev_fams), output_sha256=out_sha, elapsed_seconds=0.0, now_utc=now_utc)
                     plan["steps"][sid] = {"input_fingerprint": cur_fp, "output_sha256": out_sha, "adopted_families": prev_fams, "shards": list(prior_st_meta.get("shards") or [])}
                     save_workflow_plan(ws.run_dir, plan)
                     last_step_id = sid
@@ -329,6 +322,7 @@ def _execute_task_spec(
                                 output_contract=last_agent_step.get("output_contract"), required_mcps=list(last_agent_step.get("required_mcps") or task_req_mcps),
                                 adapters=adapter_map, concurrency_wait_seconds=concurrency_wait_seconds, liveness=retry_lv,
                                 watch_paths=retry_wp, max_cost_usd=retry_mc, renew_lock_leases=acquired_locks,
+                                extra_renew_fn=extra_renew_fn, heartbeat_tick_interval=heartbeat_tick_interval,
                                 allow_elite=step_allow_elite, budget_scope_id=bscope, priority=eff_priority,
                                 parent_deadline_utc=eff_deadline, now_utc=now_utc,
                             )
@@ -384,7 +378,8 @@ def _execute_task_spec(
                         required_mcps=step_req_mcps, output_contract=step.get("output_contract"), adapters=adapter_map,
                         concurrency_wait_seconds=concurrency_wait_seconds, kind=kind, allow_timeout_recovery=step_recover,
                         idle_timeout_seconds=step_idle_s, liveness=step_liveness, watch_paths=[ws.output_path, *step_watch_paths],
-                        max_cost_usd=step_max_cost_usd, renew_lock_leases=acquired_locks, allow_elite=step_allow_elite,
+                        max_cost_usd=step_max_cost_usd, renew_lock_leases=acquired_locks, extra_renew_fn=extra_renew_fn,
+                        heartbeat_tick_interval=heartbeat_tick_interval, allow_elite=step_allow_elite,
                         budget_scope_id=bscope, priority=eff_priority, parent_deadline_utc=eff_deadline,
                         input_fingerprint=cur_fp, now_utc=now_utc,
                     )
@@ -405,7 +400,7 @@ def _execute_task_spec(
                     step_summaries.append({"step_id": sid, "kind": kind, "status": a_res["status"], "winner": win})
                     if a_res.get("status") == "needs_human":
                         store.finish_run(run_id, status="needs_human", summary="Paused for human verification", elapsed_seconds=time.monotonic() - t0, now_utc=now_utc)
-                        return {"ok": True, "run_id": run_id, "budget_scope_id": bscope, "status": "needs_human", "output_path": str(ws.output_path), "steps": step_summaries}
+                        return {"ok": True, "run_id": run_id, "run_dir": str(ws.run_dir), "budget_scope_id": bscope, "status": "needs_human", "output_path": str(ws.output_path), "steps": step_summaries}
 
                 elif kind == "parallel":
                     par_res = run_parallel_step(
@@ -420,6 +415,7 @@ def _execute_task_spec(
                         prior_steps=prior_steps, prior_plan_steps=prior_plan_steps, plan=plan,
                         acquired_locks=acquired_locks, adapter_map=adapter_map,
                         concurrency_wait_seconds=concurrency_wait_seconds, now_utc=now_utc,
+                        extra_renew_fn=extra_renew_fn, heartbeat_tick_interval=heartbeat_tick_interval,
                         adopted_from_prior=_adopted_from_prior, step_liveness_opts=_step_liveness_opts,
                         snapshot_step=_snapshot_step, step_outputs=step_outputs, t0=t0,
                     )
@@ -442,7 +438,8 @@ def _execute_task_spec(
                         base_env=base_env, prior_steps=prior_steps, adapter_map=adapter_map,
                         concurrency_wait_seconds=concurrency_wait_seconds, now_utc=now_utc, try_parse_json=_try_parse_json,
                         step_liveness=step_liveness, step_watch_paths=step_watch_paths, step_max_cost_usd=step_max_cost_usd,
-                        renew_lock_leases=acquired_locks, allow_elite=step_allow_elite, budget_scope_id=bscope,
+                        renew_lock_leases=acquired_locks, extra_renew_fn=extra_renew_fn,
+                        heartbeat_tick_interval=heartbeat_tick_interval, allow_elite=step_allow_elite, budget_scope_id=bscope,
                         priority=eff_priority, parent_deadline_utc=eff_deadline,
                     )
                     if not rel_res["ok"]:
@@ -454,7 +451,7 @@ def _execute_task_spec(
                     snap = _snapshot_step(ws, sid, step_outputs, src_path=ws.output_path)
                     if rel_res["status"] == "needs_human":
                         store.finish_run(run_id, status="needs_human", summary=f"Relay '{sid}' paused at baton '{rel_res.get('baton_id')}' for human action", elapsed_seconds=time.monotonic() - t0, now_utc=now_utc)
-                        return {"ok": True, "run_id": run_id, "budget_scope_id": bscope, "status": "needs_human", "output_path": str(ws.output_path), "steps": step_summaries}
+                        return {"ok": True, "run_id": run_id, "run_dir": str(ws.run_dir), "budget_scope_id": bscope, "status": "needs_human", "output_path": str(ws.output_path), "steps": step_summaries}
                     out_sha = sha256_file(snap or ws.output_path)
                     srid_rel = store.create_step_run(run_id=run_id, step_id=sid, kind="relay", tier_used=str(rel_res.get("step_tier") or default_tier), input_fingerprint=cur_fp, now_utc=now_utc)
                     store.finish_step_run(srid_rel, status="succeeded", output_path=str(snap or ws.output_path), output_sha256=out_sha, elapsed_seconds=time.monotonic() - t0, now_utc=now_utc)

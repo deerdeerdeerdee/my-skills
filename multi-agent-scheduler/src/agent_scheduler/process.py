@@ -227,7 +227,7 @@ def run_process_tree(
             init_lease = float(soft_lease_seconds) if (soft_lease_seconds is not None and soft_lease_seconds > 0) else float(timeout_seconds)
             deadline = t0 + max(0.2, init_lease)
             hard_deadline = t0 + max(0.2, max(init_lease, float(hard_ceiling_seconds or timeout_seconds)))
-            last_hb, hb_iv, poll_iv = t0, max(0.2, float(heartbeat_tick_interval)), max(0.02, min(0.5, float(poll_interval_seconds)))
+            last_hb, hb_iv, poll_iv = t0, max(0.02, float(heartbeat_tick_interval)), max(0.02, min(0.5, float(poll_interval_seconds)))
             timed_out = aborted = False
             while proc.poll() is None:
                 now = time.monotonic()

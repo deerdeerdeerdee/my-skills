@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .adapters import AgentAdapter, build_adapters
 from .executor import execute_tier_step
@@ -317,7 +317,8 @@ def run_relay_step(
     concurrency_wait_seconds: float | None, now_utc: Any, try_parse_json: Any,
     step_liveness: dict[str, Any] | None = None, step_watch_paths: list[Path] | None = None,
     step_max_cost_usd: float = 0.0, renew_locks: list[str] | None = None,
-    renew_lock_leases: list[tuple[str, int]] | None = None, allow_elite: bool | None = None,
+    renew_lock_leases: list[tuple[str, int]] | None = None, extra_renew_fn: Callable[[], Any] | None = None,
+    heartbeat_tick_interval: float = 60.0, allow_elite: bool | None = None,
     budget_scope_id: str = "", priority: str = "normal", parent_deadline_utc: Any = None,
 ) -> dict[str, Any]:
     """Execute a serial relay step with 5-field handoff gate, retry/escalation, and early DONE_ALL exit."""
@@ -386,7 +387,8 @@ def run_relay_step(
                 concurrency_wait_seconds=concurrency_wait_seconds, kind="relay", allow_timeout_recovery=step_recover,
                 idle_timeout_seconds=b_idle,
                 liveness=b_liveness, watch_paths=b_watch, max_cost_usd=b_max_cost, renew_locks=renew_locks,
-                renew_lock_leases=renew_lock_leases, allow_elite=allow_elite, budget_scope_id=budget_scope_id,
+                renew_lock_leases=renew_lock_leases, extra_renew_fn=extra_renew_fn,
+                heartbeat_tick_interval=heartbeat_tick_interval, allow_elite=allow_elite, budget_scope_id=budget_scope_id,
                 priority=priority, parent_deadline_utc=parent_deadline_utc,
                 progress_callback=lambda lbl, bi=b_idx, bt=len(raw_batons): store.update_run_progress(run_id, f"接力 {sid}：第 {bi}/{bt} 棒 · {lbl}"),
                 now_utc=now_utc,

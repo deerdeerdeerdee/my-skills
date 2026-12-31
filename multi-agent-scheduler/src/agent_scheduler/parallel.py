@@ -56,6 +56,8 @@ def run_parallel_step(
     adapter_map: dict[str, AgentAdapter],
     concurrency_wait_seconds: float | None,
     now_utc: Any,
+    extra_renew_fn: Callable[[], Any] | None = None,
+    heartbeat_tick_interval: float = 60.0,
     adopted_from_prior: Callable[[dict[str, Any]], tuple[str, str]],
     step_liveness_opts: Callable[..., tuple[dict[str, Any] | None, list[Path], float]],
     snapshot_step: Callable[..., Path | None],
@@ -148,7 +150,8 @@ def run_parallel_step(
                     concurrency_wait_seconds=concurrency_wait_seconds, kind="parallel",
                     allow_timeout_recovery=step_recover, idle_timeout_seconds=sh_idle,
                     liveness=sh_liveness, watch_paths=sh_watch, max_cost_usd=sh_max_cost,
-                    renew_lock_leases=acquired_locks, allow_elite=step_allow_elite,
+                    renew_lock_leases=acquired_locks, extra_renew_fn=extra_renew_fn,
+                    heartbeat_tick_interval=heartbeat_tick_interval, allow_elite=step_allow_elite,
                     budget_scope_id=bscope, priority=eff_priority, parent_deadline_utc=eff_deadline,
                     input_fingerprint=sh_fp, progress_callback=lambda _: _emit_par_prog(), now_utc=now_utc,
                 )
