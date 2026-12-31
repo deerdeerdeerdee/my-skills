@@ -816,6 +816,21 @@ def _resolve_repo_state_dir(repo_root: Path, explicit: str = "") -> Path:
     p_rel = Path(state_rel)
     if not share_wt:
         return (p_rel if p_rel.is_absolute() else (repo_root / p_rel)).resolve()
+    git_marker = repo_root / ".git"
+    if git_marker.is_file():
+        try:
+            first_line = git_marker.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+            if first_line.lower().startswith("gitdir:"):
+                raw_gd = first_line.split(":", 1)[1].strip()
+                gd_path = Path(raw_gd)
+                if not gd_path.is_absolute():
+                    gd_path = (repo_root / gd_path).resolve()
+                if gd_path.parent.name == "worktrees" and gd_path.parent.parent.name == ".git":
+                    main_state = gd_path.parent.parent.parent / p_rel
+                    if main_state.is_dir():
+                        return main_state.resolve()
+        except OSError:
+            pass
     return (p_rel if p_rel.is_absolute() else (repo_root / p_rel)).resolve()
 
 

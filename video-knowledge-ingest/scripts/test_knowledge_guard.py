@@ -1523,6 +1523,38 @@ class TestKnowledgeGuard(unittest.TestCase):
         self.assertEqual(rc_tier, 1, msg=f"Expected single-card bypass to be rejected, got: {d_tier}")
         self.assertIn("MISSING_SWARM_OR_MULTIDOMAIN_SIGNAL", {e["code"] for e in d_tier["errors"]})
 
+    def test_resolve_repo_state_dir_env_and_worktree_isolation(self) -> None:
+        import os
+        from unittest import mock
+
+        main_repo = self.tmp / "main_repo"
+        (main_repo / ".soho-state").mkdir(parents=True)
+        (main_repo / ".git" / "worktrees" / "wt1").mkdir(parents=True)
+        wt_repo = self.tmp / "wt1"
+        (wt_repo / ".agent-governor").mkdir(parents=True)
+        (wt_repo / ".git").write_text(f"gitdir: {(main_repo / '.git' / 'worktrees' / 'wt1').as_posix()}\n", encoding="utf-8")
+
+        # 1. share_state_across_worktrees: false -> stays in worktree .soho-state-pilot
+        (wt_repo / ".agent-governor" / "governor.yaml").write_text(
+            "project:\n  state_dir: .soho-state-pilot\n  share_state_across_worktrees: false\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"SOHO_STATE_DIR": ""}):
+            self.assertEqual(kg._resolve_repo_state_dir(wt_repo), (wt_repo / ".soho-state-pilot").resolve())
+
+        # 2. share_state_across_worktrees: true -> resolves main repo .soho-state
+        (wt_repo / ".agent-governor" / "governor.yaml").write_text(
+            "project:\n  state_dir: .soho-state\n  share_state_across_worktrees: true\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"SOHO_STATE_DIR": ""}):
+            self.assertEqual(kg._resolve_repo_state_dir(wt_repo), (main_repo / ".soho-state").resolve())
+
+        # 3. SOHO_STATE_DIR overrides governor.yaml regardless of share_state_across_worktrees
+        iso = (self.tmp / "env_iso_state").resolve()
+        with mock.patch.dict(os.environ, {"SOHO_STATE_DIR": str(iso)}):
+            self.assertEqual(kg._resolve_repo_state_dir(wt_repo), iso)
+
 
 if __name__ == "__main__":
     unittest.main()
