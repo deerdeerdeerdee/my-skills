@@ -60,16 +60,24 @@ class RunRequest:
     max_cost_usd: float = 0.0
     watch_paths: tuple[Path, ...] = ()
     on_heartbeat_tick: Callable[[float], None] | None = field(default=None, compare=False)
+    on_monitor_ready: Callable[[StreamMonitor], None] | None = field(default=None, compare=False)
+    heartbeat_tick_interval: float = 60.0
 
 
 def build_stream_monitor(req: RunRequest) -> StreamMonitor:
-    return StreamMonitor(
+    mon = StreamMonitor(
         idle_timeout_seconds=req.idle_timeout_seconds, first_event_grace_seconds=req.first_event_grace_seconds,
         loop_repeat_threshold=req.loop_repeat_threshold, loop_error_threshold=req.loop_error_threshold,
         window_size=req.window_size, consecutive_error_limit=req.consecutive_error_limit,
         max_steps_without_output=req.max_steps_without_output, max_cost_usd=req.max_cost_usd,
         watch_paths=req.watch_paths, on_progress=req.on_progress,
     )
+    if callable(req.on_monitor_ready):
+        try:
+            req.on_monitor_ready(mon)
+        except Exception:
+            pass
+    return mon
 
 
 def monitor_process_kwargs(req: RunRequest, mon: StreamMonitor, parse_line: Callable[[str], StreamEvent | None]) -> dict[str, Any]:
@@ -80,12 +88,14 @@ def monitor_process_kwargs(req: RunRequest, mon: StreamMonitor, parse_line: Call
     }
     if req.on_heartbeat_tick is not None:
         kw["on_heartbeat_tick"] = req.on_heartbeat_tick
+        if req.heartbeat_tick_interval > 0:
+            kw["heartbeat_tick_interval"] = float(req.heartbeat_tick_interval)
     if req.soft_lease_seconds > 0:
         ext_s = req.lease_extend_seconds if req.lease_extend_seconds > 0 else 300
         kw.update(
             soft_lease_seconds=req.soft_lease_seconds, lease_extend_seconds=ext_s,
             hard_ceiling_seconds=max(req.hard_ceiling_seconds, req.timeout_seconds, req.soft_lease_seconds),
-            can_extend_lease=lambda: mon.has_forward_progress(window_seconds=max(120.0, float(ext_s))),
+            can_extend_lease=lambda: mon.consume_lease_progress(window_seconds=max(120.0, float(ext_s))),
         )
     return kw
 
@@ -140,7 +150,7 @@ _ERROR_SIGNAL_RE = re.compile(r"(error|exception|failed|fatal|refused|timed\s*ou
 
 
 def classify_error(text: str, *, timed_out: bool = False, stop_reason: str = "") -> str:
-    if stop_reason in ("stalled", "loop_detected", "zero_yield_drift", "cost_fuse", "lease_expired"):
+    if stop_reason in ("stalled", "loop_detected", "zero_yield_drift", "cost_fuse", "lease_expired", "lease_lost"):
         return stop_reason
     if timed_out:
         return "timeout"

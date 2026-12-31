@@ -55,6 +55,7 @@ def default_machine_config() -> dict[str, Any]:
             "loop_error_threshold": 6,
             "run_retention_days": 14,
             "db_retention_days": 90,
+            "reserved_realtime_slots": 1,
             "ui_host": "127.0.0.1",
             "ui_port": 8787,
         },
@@ -150,6 +151,7 @@ def validate_machine_config(data: dict[str, Any]) -> dict[str, Any]:
     _require_pos_int(rt.get("loop_error_threshold", 6), "runtime.loop_error_threshold", allow_zero=True)
     _require_pos_int(rt.get("run_retention_days", 14), "runtime.run_retention_days")
     _require_pos_int(rt.get("db_retention_days", 90), "runtime.db_retention_days")
+    _require_pos_int(rt.get("reserved_realtime_slots", 1), "runtime.reserved_realtime_slots", allow_zero=True)
     _require_pos_int(rt.get("ui_port", 8787), "runtime.ui_port")
 
     agents = _require_mapping(cfg.get("agents"), "config.yaml.agents")
@@ -204,6 +206,13 @@ def validate_repo_config(data: dict[str, Any]) -> dict[str, Any]:
                 raise ConfigError(f"tiers.{tid}.steps[{idx}].model is required")
             if "timeout_seconds" in sm and sm["timeout_seconds"] not in (None, "", 0):
                 _require_pos_int(sm["timeout_seconds"], f"tiers.{tid}.steps[{idx}].timeout_seconds")
+
+    if "cost_policy" in cfg and cfg["cost_policy"] is not None:
+        cp = _require_mapping(cfg["cost_policy"], "scheduler.yaml.cost_policy")
+        if "pools" in cp and cp["pools"] is not None:
+            _require_mapping(cp["pools"], "cost_policy.pools")
+        if "elite" in cp and cp["elite"] is not None:
+            _require_mapping(cp["elite"], "cost_policy.elite")
 
     tasks = cfg.get("tasks", [])
     if not isinstance(tasks, list):

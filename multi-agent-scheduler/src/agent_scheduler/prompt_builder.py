@@ -176,11 +176,8 @@ def build_prompt(
         runtime_lines.append("- Immutable Upstream Step Outputs (read directly for cross-checking):")
         for dep_id, dep_path in step_inputs.items():
             runtime_lines.append(f"  - `{dep_id}`: `{dep_path}`")
-    if isinstance(timeout_seconds, int) and timeout_seconds > 0:
-        mins = max(1, round(timeout_seconds / 60))
-        runtime_lines.append(
-            f"- Soft Time Budget: ~{mins}m ({timeout_seconds}s ceiling). Flush incremental progress to `OUTPUT_PATH` early and wrap up cleanly before budget expires."
-        )
+    # F01: Never inject countdown/Soft Time Budget text; flush incremental work units naturally.
+    _ = timeout_seconds
     if role_hint.strip():
         runtime_lines.append(f"- Role Focus: {role_hint.strip()}")
     if dynamic_vars:

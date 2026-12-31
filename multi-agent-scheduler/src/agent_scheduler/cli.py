@@ -16,6 +16,7 @@ from .pipeline import run_task, run_workflow_spec
 from .process import spawn_detached_cli
 from .workflow import scaffold_workflow, validate_workflow_spec
 from .schema import (
+    ConfigError,
     SUPPORTED_AGENTS,
     default_machine_config,
     default_repo_config,
@@ -168,6 +169,8 @@ def _cmd_exec(args: argparse.Namespace) -> int:
                 "timeout_seconds": args.timeout,
                 "idle_timeout_seconds": args.idle_timeout,
                 "allow_timeout_recovery": bool(args.allow_timeout_recovery),
+                "budget_scope_id": args.budget_scope_id or "",
+                "allow_elite": True if args.allow_elite else None,
             },
         )
         tick_args = ["tick", "--sync"] + (["--home", str(args.home)] if args.home else [])
@@ -200,6 +203,8 @@ def _cmd_exec(args: argparse.Namespace) -> int:
         timeout_seconds=args.timeout,
         idle_timeout_seconds=args.idle_timeout,
         allow_timeout_recovery=bool(args.allow_timeout_recovery),
+        budget_scope_id=args.budget_scope_id or "",
+        allow_elite=True if args.allow_elite else None,
     )
     return _emit(res, args.json)
 
@@ -234,12 +239,16 @@ def _cmd_workflow(args: argparse.Namespace) -> int:
         store.add_oneshot(
             job_id=jid, repo_id=repo_id, title=str(spec.get("name") or spec.get("id") or jid),
             run_at_utc=parse_schedule_time(run_now=True),
-            payload={"workflow_spec": spec, "resume_from": args.resume_from or ""},
+            payload={"workflow_spec": spec, "resume_from": args.resume_from or "", "budget_scope_id": args.budget_scope_id or "", "allow_elite": True if args.allow_elite else None},
         )
         tick_args = ["tick", "--sync"] + (["--home", str(args.home)] if args.home else [])
         pid = spawn_detached_cli(tick_args)
         return _emit({"ok": True, "status": "queued", "job_id": jid, "worker_pid": pid, "warnings": chk["warnings"]}, args.json)
-    res = run_workflow_spec(repo_root=repo_root, spec=spec, home_dir=args.home, trigger_kind="workflow", resume_from=args.resume_from or "")
+    res = run_workflow_spec(
+        repo_root=repo_root, spec=spec, home_dir=args.home, trigger_kind="workflow",
+        resume_from=args.resume_from or "", budget_scope_id=args.budget_scope_id or "",
+        allow_elite=True if args.allow_elite else None,
+    )
     return _emit(res, args.json)
 
 
@@ -259,6 +268,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         slot_key=args.slot or "",
         tier_override=args.tier or "",
         resume_from=args.resume_from or "",
+        budget_scope_id=args.budget_scope_id or "",
+        allow_elite=True if args.allow_elite else None,
     )
     return _emit(res, args.json)
 
@@ -402,14 +413,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--timeout", type=int, default=None)
     p_exec.add_argument("--idle-timeout", dest="idle_timeout", type=int, default=None)
     p_exec.add_argument("--allow-timeout-recovery", dest="allow_timeout_recovery", action="store_true")
+    p_exec.add_argument("--budget-scope-id", dest="budget_scope_id", default="")
+    p_exec.add_argument("--allow-elite", dest="allow_elite", action="store_true")
     p_exec.add_argument("--async", dest="async_mode", action="store_true")
     p_exec.add_argument("--dry-run", action="store_true")
 
     p_run = _add(sub, "run", "Run a declared task from scheduler.yaml", _cmd_run)
     p_run.add_argument("--repo", default=".")
     p_run.add_argument("--task", required=True)
-    for flag, default in (("--tier", ""), ("--slot", ""), ("--trigger", "manual"), ("--resume-from", "")):
+    for flag, default in (("--tier", ""), ("--slot", ""), ("--trigger", "manual"), ("--resume-from", ""), ("--budget-scope-id", "")):
         p_run.add_argument(flag, default=default)
+    p_run.add_argument("--allow-elite", dest="allow_elite", action="store_true")
     p_run.add_argument("--dry-run", action="store_true")
 
     p_wf = sub.add_parser("workflow", help="Scaffold, validate, and run multi-step workflows (parallel / relay / review)")
@@ -422,6 +436,8 @@ def build_parser() -> argparse.ArgumentParser:
     wfr.add_argument("--repo", default=".")
     wfr.add_argument("--spec", required=True)
     wfr.add_argument("--resume-from", dest="resume_from", default="")
+    wfr.add_argument("--budget-scope-id", dest="budget_scope_id", default="")
+    wfr.add_argument("--allow-elite", dest="allow_elite", action="store_true")
     wfr.add_argument("--async", dest="async_mode", action="store_true")
     wfr.add_argument("--dry-run", action="store_true")
 
@@ -466,6 +482,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
+    except ConfigError as exc:
+        _emit({"ok": False, "error": str(exc)}, bool(getattr(args, "json", False)))
+        return 2
     except Exception as exc:
         return _emit({"ok": False, "error": str(exc)}, bool(getattr(args, "json", False)))
 

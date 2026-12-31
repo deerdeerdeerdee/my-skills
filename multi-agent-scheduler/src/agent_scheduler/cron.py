@@ -226,6 +226,8 @@ def run_tick(
             res = run_workflow_spec(
                 repo_root=rpath, spec=dict(payload["workflow_spec"]), home_dir=home_dir,
                 trigger_kind="once", resume_from=str(payload.get("resume_from") or ""),
+                budget_scope_id=str(payload.get("budget_scope_id") or ""),
+                allow_elite=payload.get("allow_elite"),
                 adapters=adapters, now_utc=now,
             )
             st = str(res.get("status") or ("succeeded" if res.get("ok") else "failed"))
@@ -235,6 +237,8 @@ def run_tick(
             res = run_task(
                 repo_root=rpath, task_id=str(payload["task_id"]), home_dir=home_dir,
                 trigger_kind="once", resume_from=str(payload.get("resume_from") or ""),
+                budget_scope_id=str(payload.get("budget_scope_id") or ""),
+                allow_elite=payload.get("allow_elite"),
                 adapters=adapters, now_utc=now,
             )
             st = str(res.get("status") or ("succeeded" if res.get("ok") else "failed"))
@@ -259,6 +263,8 @@ def run_tick(
                 timeout_seconds=payload.get("timeout_seconds"),
                 idle_timeout_seconds=payload.get("idle_timeout_seconds"),
                 allow_timeout_recovery=bool(payload.get("allow_timeout_recovery", False)),
+                budget_scope_id=str(payload.get("budget_scope_id") or ""),
+                allow_elite=payload.get("allow_elite"),
                 adapters=adapters, now_utc=now,
             )
             st = str(res.get("status") or ("succeeded" if res.get("ok") else "failed"))

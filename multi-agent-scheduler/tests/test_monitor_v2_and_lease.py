@@ -252,13 +252,19 @@ class MonitorV2AndLeaseTests(unittest.TestCase):
 
         now = [1000.0]
 
-        # 1. Healthy multi-step batch: 40 unique tool_call + ok tool_result pairs with max_steps_without_output=25 must NOT trigger zero_yield_drift
-        mon_batch = StreamMonitor(idle_timeout_seconds=120.0, max_steps_without_output=25, clock=lambda: now[0])
-        for i in range(40):
-            now[0] += 5.0
-            mon_batch.feed(StreamEvent(kind="tool_call", step=i + 1, tool="run_code", args_hash=short_args_hash({"lead": i})))
-            mon_batch.feed(StreamEvent(kind="tool_result", step=i + 1, is_error=False))
-            self.assertEqual(mon_batch.check_abort(), ("", ""))
+        # 1. Healthy multi-step batch: flushing verified work units to watch_paths resets drift counter (F03)
+        with tempfile.TemporaryDirectory() as td_batch:
+            out_batch = Path(td_batch) / "batch.json"
+            mon_batch = StreamMonitor(idle_timeout_seconds=120.0, max_steps_without_output=25, watch_paths=(out_batch,), clock=lambda: now[0])
+            units: list[dict[str, Any]] = []
+            for i in range(40):
+                now[0] += 5.0
+                mon_batch.feed(StreamEvent(kind="tool_call", step=i + 1, tool="run_code", args_hash=short_args_hash({"lead": i})))
+                if i % 5 == 0:
+                    units.append({"id": f"item-{i}"})
+                    out_batch.write_text(f'{{"items": {units!r}}}'.replace("'", '"'), encoding="utf-8")
+                mon_batch.feed(StreamEvent(kind="tool_result", step=i + 1, is_error=False))
+                self.assertEqual(mon_batch.check_abort(), ("", ""))
 
         # 2. Handshake events (codex thread.started / claude system:init / agy init / dsh start) preserve first_event_grace_seconds
         cx_ev = CodexAdapter().parse_stream_line('{"type":"thread.started","thread_id":"t1"}')

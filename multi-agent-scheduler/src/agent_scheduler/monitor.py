@@ -1,4 +1,4 @@
-"""Real-time 4-signal stream monitor v2: multi-source liveness, sliding-window loop guard, zero-yield drift, and forward-progress."""
+"""Real-time 4-signal stream monitor v3: WorkUnitProgressVerifier, drift guard, lease-lost abort, and loop defense."""
 from __future__ import annotations
 
 from collections import deque
@@ -30,29 +30,179 @@ def short_args_hash(payload: Any) -> str:
     return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:12]
 
 
-def _snapshot_path(path: Path) -> tuple[bool, int, int]:
-    try:
-        if path.is_file():
+_COLLECTION_KEYS: tuple[str, ...] = (
+    "prospects", "ratings", "candidates", "items", "results", "reviews", "findings",
+    "records", "leads", "companies", "cards", "decisions", "raw_items", "reprocessed_items",
+)
+_UNIT_ID_KEYS: tuple[str, ...] = (
+    "prospect_id", "lead_id", "cell_id", "sku_id", "triage_key", "job_id",
+    "post_id", "id", "domain", "website", "url", "email", "company", "name",
+)
+_CURSOR_KEYS: tuple[str, ...] = ("cursor", "cursor_json", "page", "next_page_token", "offset")
+
+
+class WorkUnitProgressVerifier:
+    """Universal 3-criteria verifier for forward progress across JSON work units, cursors, and artifacts."""
+
+    def __init__(self) -> None:
+        self._seen_unit_ids: set[str] = set()
+        self._seen_cursors: set[str] = set()
+        self._seen_artifact_hashes: set[str] = set()
+        self._file_mtimes: dict[Path, tuple[int, int]] = {}
+
+    @property
+    def seen_unit_ids(self) -> set[str]:
+        return set(self._seen_unit_ids)
+
+    @property
+    def seen_cursors(self) -> set[str]:
+        return set(self._seen_cursors)
+
+    @property
+    def seen_artifact_hashes(self) -> set[str]:
+        return set(self._seen_artifact_hashes)
+
+    def _extract_item_key(self, item: Any, coll_name: str) -> str:
+        if isinstance(item, dict):
+            if not item:
+                return ""
+            for k in _UNIT_ID_KEYS:
+                val = str(item.get(k) or "").strip()
+                if val:
+                    return f"{coll_name}:{k}:{val.lower()}"
+            non_empty = {k: v for k, v in item.items() if v not in (None, "", [], {})}
+            if not non_empty:
+                return ""
+            return f"{coll_name}:hash:{short_args_hash(non_empty)}"
+        if isinstance(item, str) and item.strip():
+            return f"{coll_name}:str:{item.strip().lower()}"
+        return ""
+
+    def _inspect_json_payload(self, path: Path, raw_bytes: bytes, obj: Any) -> bool:
+        if isinstance(obj, dict):
+            has_structured = False
+            grew = False
+            for ck in _COLLECTION_KEYS:
+                vals = obj.get(ck)
+                if isinstance(vals, list):
+                    has_structured = True
+                    for item in vals:
+                        ukey = self._extract_item_key(item, ck)
+                        if ukey and ukey not in self._seen_unit_ids:
+                            self._seen_unit_ids.add(ukey)
+                            grew = True
+            for ck in ("completed_cells",):
+                vals = obj.get(ck)
+                if isinstance(vals, list):
+                    has_structured = True
+                    for cid in vals:
+                        s = str(cid or "").strip()
+                        if s:
+                            key = f"completed:{s}"
+                            if key not in self._seen_cursors:
+                                self._seen_cursors.add(key)
+                                grew = True
+            in_prog = obj.get("in_progress_cells")
+            if isinstance(in_prog, list):
+                has_structured = True
+                for cp in in_prog:
+                    if isinstance(cp, dict):
+                        cid = str(cp.get("cell_id") or "").strip()
+                        cur_val = cp.get("cursor") if "cursor" in cp else cp.get("cursor_json")
+                        if cid and cur_val not in (None, "", {}):
+                            csig = f"cell:{cid}:{short_args_hash(cur_val)}"
+                            if csig not in self._seen_cursors:
+                                self._seen_cursors.add(csig)
+                                grew = True
+            for cur_k in _CURSOR_KEYS:
+                if cur_k in obj:
+                    has_structured = True
+                    cur_v = obj.get(cur_k)
+                    if cur_v not in (None, "", {}):
+                        csig = f"top:{path.name}:{cur_k}:{short_args_hash(cur_v)}"
+                        if csig not in self._seen_cursors:
+                            self._seen_cursors.add(csig)
+                            grew = True
+            if has_structured:
+                return grew
+            if not obj:
+                return False
+        elif isinstance(obj, list):
+            if not obj:
+                return False
+            grew = False
+            for item in obj:
+                ukey = self._extract_item_key(item, path.name)
+                if ukey and ukey not in self._seen_unit_ids:
+                    self._seen_unit_ids.add(ukey)
+                    grew = True
+            return grew
+
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        key = f"{path.name}:{digest}"
+        if key not in self._seen_artifact_hashes:
+            self._seen_artifact_hashes.add(key)
+            return True
+        return False
+
+    def inspect_file(self, path: Path) -> bool:
+        try:
+            if not path.is_file():
+                return False
             st = path.stat()
-            return (True, int(st.st_mtime_ns), int(st.st_size))
-        if path.is_dir():
-            cnt, max_m, tot_s = 0, 0, 0
-            for child in path.iterdir():
+            sig = (int(st.st_mtime_ns), int(st.st_size))
+            if self._file_mtimes.get(path) == sig:
+                return False
+            self._file_mtimes[path] = sig
+            raw = path.read_bytes()
+        except OSError:
+            return False
+        if not raw or not raw.strip():
+            return False
+        if path.suffix.lower() == ".json":
+            try:
+                parsed = json.loads(raw.decode("utf-8-sig"))
+                return self._inspect_json_payload(path, raw, parsed)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return False
+        digest = hashlib.sha256(raw).hexdigest()
+        key = f"{path.name}:{digest}"
+        if key not in self._seen_artifact_hashes:
+            self._seen_artifact_hashes.add(key)
+            return True
+        return False
+
+    def seed_paths(self, paths: Iterable[Path]) -> None:
+        """Record initial file state without counting pre-existing files as new progress."""
+        for p in paths:
+            if p.is_file():
+                self.inspect_file(p)
+            elif p.is_dir():
                 try:
-                    st = child.stat()
-                    cnt += 1
-                    max_m = max(max_m, int(st.st_mtime_ns))
-                    tot_s += int(st.st_size)
+                    for ch in p.iterdir():
+                        if ch.is_file():
+                            self.inspect_file(ch)
                 except OSError:
-                    continue
-            return (True, max_m, cnt * 1_000_000_000 + tot_s)
-    except OSError:
-        pass
-    return (False, 0, 0)
+                    pass
+
+    def check_paths(self, paths: Iterable[Path]) -> bool:
+        grew = False
+        for p in paths:
+            try:
+                if p.is_file():
+                    if self.inspect_file(p):
+                        grew = True
+                elif p.is_dir():
+                    for ch in p.iterdir():
+                        if ch.is_file() and self.inspect_file(ch):
+                            grew = True
+            except OSError:
+                continue
+        return grew
 
 
 class StreamMonitor:
-    """Thread-safe 4-signal observer for a running Agent CLI stream."""
+    """Thread-safe 4-signal observer with WorkUnitProgressVerifier and lease-lost hard abort."""
 
     def __init__(
         self,
@@ -82,30 +232,34 @@ class StreamMonitor:
         self._max_no_out, self._max_cost_usd = max(0, int(max_steps_without_output)), max(0.0, float(max_cost_usd))
         self._on_progress, self._clock, self._lock = on_progress, clock or time.monotonic, threading.Lock()
         self._started = self._last_activity = self._last_progress_at = self._clock()
-        self._received_any_event, self._progress_count, self._steps_without_output, self._est_cost_usd = False, 0, 0, 0.0
-        self._last_call_unique = False
+        self._received_any_event, self._progress_count, self._last_lease_grant_count = False, 0, 0
+        self._steps_without_output, self._est_cost_usd = 0, 0.0
         self.last_step, self.last_tool, self._last_sig, self._prev_err_sig = 0, "", "", ""
         self._call_window: deque[str] = deque(maxlen=max(4, int(window_size)))
         self._err_window: deque[bool] = deque(maxlen=self._err_rate_win)
         self._same_err_streak = self._total_err_streak = 0
         self._watch_paths: tuple[Path, ...] = tuple(Path(p) for p in (watch_paths or ()))
-        self._watch_snaps: dict[Path, tuple[bool, int, int]] = {p: _snapshot_path(p) for p in self._watch_paths}
+        self._verifier = WorkUnitProgressVerifier()
+        self._verifier.seed_paths(self._watch_paths)
         self.stop_reason = self.stop_detail = ""
+
+    def abort(self, reason: str, detail: str = "") -> None:
+        """Immediately latch an abort reason (e.g. `lease_lost`) so run_process_tree kills the child tree."""
+        with self._lock:
+            if not self.stop_reason:
+                self.stop_reason = str(reason or "aborted")
+                self.stop_detail = str(detail or reason or "aborted")
 
     def _poll_watch_paths_locked(self, now: float) -> bool:
         if not self._watch_paths:
             return False
-        changed = False
-        for p in self._watch_paths:
-            snap = _snapshot_path(p)
-            if snap != self._watch_snaps.get(p):
-                self._watch_snaps[p] = snap
-                changed = changed or snap[0]
-        if changed:
+        if self._verifier.check_paths(self._watch_paths):
             self._last_activity = self._last_progress_at = now
-            self._received_any_event, self._steps_without_output = True, 0
+            self._received_any_event = True
+            self._steps_without_output = 0
             self._progress_count += 1
-        return changed
+            return True
+        return False
 
     def poll_watch_paths(self) -> bool:
         with self._lock:
@@ -129,7 +283,29 @@ class StreamMonitor:
         with self._lock:
             now = self._clock()
             self._poll_watch_paths_locked(now)
-            return (not self.stop_reason) and self._progress_count > 0 and (now - self._last_progress_at) <= max(1.0, float(window_seconds))
+            return (
+                (not self.stop_reason)
+                and self._progress_count > 0
+                and (now - self._last_progress_at) <= max(1.0, float(window_seconds))
+            )
+
+    def consume_lease_progress(self, window_seconds: float = 300.0) -> bool:
+        """Require fresh verified work-unit/cursor/artifact progress since the previous lease grant."""
+        with self._lock:
+            now = self._clock()
+            self._poll_watch_paths_locked(now)
+            if self.stop_reason:
+                return False
+            fresh = (
+                self._progress_count > self._last_lease_grant_count
+                and (now - self._last_progress_at) <= max(1.0, float(window_seconds))
+            )
+            if fresh:
+                self._last_lease_grant_count = self._progress_count
+                return True
+            self.stop_reason = "lease_expired"
+            self.stop_detail = "lease_expired: no new verified work units, cursor advance, or unseen artifact hash during lease window"
+            return False
 
     def feed(self, ev: StreamEvent | None) -> None:
         notify: tuple[int, str] | None = None
@@ -158,22 +334,16 @@ class StreamMonitor:
                     self._last_sig = sig
                     self._call_window.append(sig)
                     win_cnt = sum(1 for s in self._call_window if s == sig)
-                    self._last_call_unique = win_cnt == 1
-                    if win_cnt == 1:
-                        self._last_progress_at = now
-                        self._progress_count += 1
                     if self._rep_lim and win_cnt >= self._rep_lim:
                         self.stop_reason = "loop_detected"
                         self.stop_detail = f"loop detected: repeated '{tname}' with identical args {win_cnt}x in last {len(self._call_window)} calls (step {self.last_step})"
                         return
-                else:
-                    self._last_call_unique = False
                 if self._max_no_out > 0 and self._steps_without_output > self._max_no_out:
                     self.stop_reason, self.stop_detail = "zero_yield_drift", f"zero_yield_drift: {self._steps_without_output} tool steps with zero output growth (last={tname})"
             elif ev.kind == "tool_result":
+                self._poll_watch_paths_locked(now)
                 self._err_window.append(bool(ev.is_error))
                 if ev.is_error:
-                    self._last_call_unique = False
                     self._total_err_streak += 1
                     cur_sig = self._last_sig or self.last_tool or "tool"
                     self._same_err_streak = (self._same_err_streak + 1) if cur_sig == self._prev_err_sig else 1
@@ -188,12 +358,9 @@ class StreamMonitor:
                         pct = int(round(100 * sum(self._err_window) / len(self._err_window)))
                         self.stop_reason, self.stop_detail = "loop_detected", f"loop detected: {pct}% tool error rate over last {len(self._err_window)} results (step {self.last_step})"
                 else:
+                    # F03 fix: read-only unique tool successes NEVER zero _steps_without_output or forge lease progress!
                     self._same_err_streak = self._total_err_streak = 0
-                    self._prev_err_sig, self._last_progress_at = "", now
-                    self._progress_count += 1
-                    if self._last_call_unique:
-                        self._steps_without_output = 0
-                    self._last_call_unique = False
+                    self._prev_err_sig = ""
             elif ev.kind == "final":
                 self._same_err_streak = self._total_err_streak = 0
                 self._call_window.clear()

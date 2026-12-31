@@ -317,6 +317,8 @@ def run_relay_step(
     concurrency_wait_seconds: float | None, now_utc: Any, try_parse_json: Any,
     step_liveness: dict[str, Any] | None = None, step_watch_paths: list[Path] | None = None,
     step_max_cost_usd: float = 0.0, renew_locks: list[str] | None = None,
+    renew_lock_leases: list[tuple[str, int]] | None = None, allow_elite: bool | None = None,
+    budget_scope_id: str = "", priority: str = "normal", parent_deadline_utc: Any = None,
 ) -> dict[str, Any]:
     """Execute a serial relay step with 5-field handoff gate, retry/escalation, and early DONE_ALL exit."""
     step_tier = str(step.get("tier") or default_tier)
@@ -328,6 +330,7 @@ def run_relay_step(
     baton_records: list[dict[str, Any]] = []
     stopped_early = False
     last_winner = ""
+    adopted_families: set[str] = set()
 
     for b_idx, baton in enumerate(raw_batons, 1):
         b_id = str(baton.get("id") or f"r{b_idx}")
@@ -383,6 +386,8 @@ def run_relay_step(
                 concurrency_wait_seconds=concurrency_wait_seconds, kind="relay", allow_timeout_recovery=step_recover,
                 idle_timeout_seconds=b_idle,
                 liveness=b_liveness, watch_paths=b_watch, max_cost_usd=b_max_cost, renew_locks=renew_locks,
+                renew_lock_leases=renew_lock_leases, allow_elite=allow_elite, budget_scope_id=budget_scope_id,
+                priority=priority, parent_deadline_utc=parent_deadline_utc,
                 progress_callback=lambda lbl, bi=b_idx, bt=len(raw_batons): store.update_run_progress(run_id, f"接力 {sid}：第 {bi}/{bt} 棒 · {lbl}"),
                 now_utc=now_utc,
             )
@@ -407,16 +412,18 @@ def run_relay_step(
             return {"ok": False, "error": f"relay '{sid}:{b_id}' handoff gate failed: {'; '.join(gate_errs)}"}
 
         last_winner = str((baton_res.get("winner") or {}).get("agent") or last_winner)
+        if (baton_res.get("winner") or {}).get("family"):
+            adopted_families.add(str(baton_res["winner"]["family"]))
         prev_handoff = baton_ho
         baton_records.append({"baton_id": b_id, "status": "succeeded", "winner": baton_res.get("winner"), "handoff": baton_ho, "output_path": str(b_ws.output_path)})
         if baton_ho["control"] == "NEEDS_HUMAN" or baton_res.get("status") == "needs_human":
-            return {"ok": True, "status": "needs_human", "baton_id": b_id, "last_winner": last_winner, "payload": {"status": "NEEDS_HUMAN", "batons": baton_records, "last_handoff": baton_ho}}
+            return {"ok": True, "status": "needs_human", "baton_id": b_id, "last_winner": last_winner, "adopted_families": sorted(adopted_families), "payload": {"status": "NEEDS_HUMAN", "batons": baton_records, "last_handoff": baton_ho}}
         if baton_ho["control"] == "DONE_ALL":
             stopped_early = True
             break
 
     return {
-        "ok": True, "status": "succeeded", "last_winner": last_winner, "step_tier": step_tier,
+        "ok": True, "status": "succeeded", "last_winner": last_winner, "adopted_families": sorted(adopted_families), "step_tier": step_tier,
         "completed_batons": len(baton_records), "stopped_early": stopped_early,
         "payload": {"status": "OK", "stopped_early": stopped_early, "completed_batons": len(baton_records), "planned_batons": len(raw_batons), "last_handoff": prev_handoff, "batons": baton_records},
     }
